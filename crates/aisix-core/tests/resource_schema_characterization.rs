@@ -9,9 +9,11 @@
 
 use aisix_core::models::schema::{
     resource_root_schema, unknown_field_paths, validate_apikey, validate_cache_policy,
-    validate_guardrail, validate_guardrail_attachment, validate_observability_exporter,
-    validate_provider_key, validate_rate_limit_policy, RESOURCES,
+    validate_guardrail, validate_guardrail_attachment, validate_guardrail_lenient, validate_model,
+    validate_model_lenient, validate_observability_exporter, validate_provider_key,
+    validate_rate_limit_policy, RESOURCES,
 };
+use aisix_core::Model;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -49,6 +51,63 @@ fn check(
                 "expected REJECT for `{label}`, but it was accepted"
             );
         }
+    }
+}
+
+#[test]
+fn mid_conversation_system_is_a_direct_generation_model_setting() {
+    let direct = json!({
+        "display_name": "direct",
+        "provider": "openai",
+        "model_name": "chat",
+        "provider_key_id": "key"
+    });
+    let mut configured = direct.clone();
+    for policy in ["preserve", "as_user"] {
+        configured["mid_conversation_system"] = json!(policy);
+        validate_model(&configured).unwrap();
+        validate_model_lenient(&configured).unwrap();
+    }
+    configured["mid_conversation_system"] = json!("unsupported");
+    assert!(validate_model(&configured).is_err());
+    assert!(validate_model_lenient(&configured).is_err());
+
+    let mut embedding = direct;
+    embedding["embedding"] = json!({"dimensions": 128});
+    for mut model in [
+        embedding,
+        json!({
+            "display_name": "routing",
+            "routing": {"strategy": "failover", "targets": [{"model": "direct"}]}
+        }),
+        json!({
+            "display_name": "ensemble",
+            "ensemble": {"panel": [{"model": "direct"}], "judge": {"model": "direct"}}
+        }),
+        json!({
+            "display_name": "semantic",
+            "semantic": {
+                "embedding_model": "embedding",
+                "routes": [{"name": "chat", "target": "direct", "examples": ["hi"]}],
+                "default": "direct",
+                "match": {"threshold": 0.5}
+            }
+        }),
+    ] {
+        validate_model(&model).unwrap();
+        model["mid_conversation_system"] = json!("preserve");
+        let error = validate_model(&model).unwrap_err();
+        assert!(
+            error.message.contains("`mid_conversation_system`"),
+            "{error}"
+        );
+        validate_model_lenient(&model).unwrap();
+        let mut loaded: Model = serde_json::from_value(model).unwrap();
+        assert_eq!(
+            loaded.strip_kind_inapplicable(),
+            ["mid_conversation_system"]
+        );
+        assert!(loaded.mid_conversation_system.is_none());
     }
 }
 
@@ -615,6 +674,38 @@ fn observability_exporter_corpus() {
 }
 
 #[test]
+fn headroom_endpoint_is_required_only_on_writes() {
+    use aisix_core::models::guardrail::{Guardrail, GuardrailKind};
+
+    let stored = json!({"name": "headroom", "kind": "headroom", "hook_point": "input"});
+    validate_guardrail(&stored).expect_err("writes must supply the base URL");
+    validate_guardrail_lenient(&stored).expect("the stored guardrail must still enforce");
+    let guardrail: Guardrail = serde_json::from_value(stored).expect("the loader can read the row");
+    let GuardrailKind::Headroom(config) = &guardrail.config else {
+        panic!("expected a Headroom guardrail")
+    };
+    assert!(config.api_base.is_empty());
+    assert!(serde_json::to_value(&guardrail)
+        .unwrap()
+        .get("api_base")
+        .is_none());
+}
+
+#[test]
+fn projected_headroom_carrier_is_a_known_lenient_guardrail_property() {
+    let projected = json!({
+        "name": "headroom",
+        "kind": "pii",
+        "enabled": false,
+        "hook_point": "input",
+        "headroom": { "api_base": "http://headroom.internal", "ccr_retrieval": false }
+    });
+    validate_guardrail(&projected).expect_err("the compatibility row is only projected");
+    validate_guardrail_lenient(&projected).expect("the projected row must load");
+    assert!(aisix_core::models::unknown_field_paths("guardrail", &projected).is_empty());
+}
+
+#[test]
 fn guardrail_corpus() {
     check(
         "guardrail",
@@ -702,6 +793,26 @@ fn guardrail_corpus() {
                 "bad hook_point",
                 false,
                 json!({"name": "k", "kind": "keyword", "patterns": [], "hook_point": "sideways"}),
+            ),
+            (
+                "headroom registered input configuration",
+                true,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://login:password@headroom.internal/compress", "hook_point": "input"}),
+            ),
+            (
+                "headroom cannot run on output",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "http://headroom.internal", "hook_point": "output"}),
+            ),
+            (
+                "headroom cannot use non-HTTP endpoints",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "ftp://headroom.internal", "hook_point": "input"}),
+            ),
+            (
+                "headroom does not accept monitor mode",
+                false,
+                json!({"name": "h", "kind": "headroom", "api_base": "https://headroom.internal", "hook_point": "input", "enforcement_mode": "monitor"}),
             ),
             // bedrock
             (
@@ -856,6 +967,51 @@ fn guardrail_attachment_corpus() {
                 "env scope null scope_id",
                 true,
                 json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0}),
+            ),
+            (
+                "positive model tag",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "model_tag": {"key": "pool", "value": "sg"}}),
+            ),
+            (
+                "null selectors on regular attachment",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "model", "scope_id": "mid", "priority": 0, "model_tag": null, "exclusion": null}),
+            ),
+            (
+                "positive model tag and null exclusion",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "model_tag": {"key": "pool", "value": "sg"}, "exclusion": null}),
+            ),
+            (
+                "disabled envelope with enabled exclusion",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "api_key", "scope_id": "kid"}}),
+            ),
+            (
+                "exclusion with explicit null in both selector positions",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "model_tag": null, "exclusion": {"scope_type": "model_tag", "scope_id": null, "model_tag": {"key": "pool", "value": "sg"}}}),
+            ),
+            (
+                "exclusion by ID with null nested model tag",
+                true,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "model", "scope_id": "mid", "model_tag": null}}),
+            ),
+            (
+                "simultaneous positive and exclusion selectors",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "model_tag": {"key": "pool", "value": "sg"}, "exclusion": {"scope_type": "model", "scope_id": "mid"}}),
+            ),
+            (
+                "exclusion without a disabled envelope",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "exclusion": {"scope_type": "api_key", "scope_id": "kid"}}),
+            ),
+            (
+                "model tag exclusion with both references",
+                false,
+                json!({"guardrail_id": "gid", "scope_type": "env", "scope_id": null, "priority": 0, "enabled": false, "exclusion": {"scope_type": "model_tag", "scope_id": "mid", "model_tag": {"key":"pool","value":"sg"}}}),
             ),
             (
                 "model scope",
@@ -1070,6 +1226,8 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/10/properties/allow_threshold/default",
             "/oneOf/10/properties/deny_threshold/default",
             "/oneOf/11/properties/script/default",
+            "/oneOf/12/required",
+            "/oneOf/6/properties/headroom",
         ],
     ),
     (
@@ -1138,6 +1296,21 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/3/not/anyOf",
             "/properties/effort_mapping/additionalProperties/minLength",
             "/properties/effort_mapping/properties//minLength",
+            "/properties/tags/additionalProperties/maxLength",
+            "/properties/tags/additionalProperties/minLength",
+            "/properties/tags/maxProperties",
+            "/properties/tags/propertyNames",
+            "/properties/tags/type",
+        ],
+    ),
+    (
+        "provider_key",
+        &[
+            "/properties/tags/additionalProperties/maxLength",
+            "/properties/tags/additionalProperties/minLength",
+            "/properties/tags/maxProperties",
+            "/properties/tags/propertyNames",
+            "/properties/tags/type",
         ],
     ),
     (

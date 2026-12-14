@@ -362,6 +362,25 @@
       },
       "type": "object"
     },
+    "MidConversationSystem": {
+      "description": "Handling of instructions after the opening messages when translating to Chat Completions.",
+      "oneOf": [
+        {
+          "description": "Keep system-level instructions at their position in the conversation.",
+          "enum": [
+            "preserve"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Send each mid-conversation instruction as an annotated user message.",
+          "enum": [
+            "as_user"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "ModelCost": {
       "additionalProperties": false,
       "description": "Per-token price. Both values are per 1,000 tokens, in the organization's currency.",
@@ -1318,6 +1337,11 @@
             "required": [
               "effort_mapping"
             ]
+          },
+          {
+            "required": [
+              "mid_conversation_system"
+            ]
           }
         ]
       },
@@ -1347,6 +1371,12 @@
             "required": [
               "embedding",
               "effort_mapping"
+            ]
+          },
+          {
+            "required": [
+              "embedding",
+              "mid_conversation_system"
             ]
           }
         ]
@@ -1434,6 +1464,11 @@
             "required": [
               "effort_mapping"
             ]
+          },
+          {
+            "required": [
+              "mid_conversation_system"
+            ]
           }
         ]
       },
@@ -1502,6 +1537,11 @@
           {
             "required": [
               "effort_mapping"
+            ]
+          },
+          {
+            "required": [
+              "mid_conversation_system"
             ]
           }
         ]
@@ -1591,6 +1631,15 @@
       ],
       "description": "Ensemble configuration for panel calls and judge synthesis."
     },
+    "mid_conversation_system": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/MidConversationSystem"
+        }
+      ],
+      "default": "preserve",
+      "description": "How to send mid-conversation system and developer instructions when translating to OpenAI-compatible Chat Completions. The selected direct model supplies this setting, including when reached through a routing, semantic, or ensemble model or a wildcard alias. Use `as_user` only for upstreams that require system instructions at the start of the conversation."
+    },
     "model_name": {
       "description": "Upstream model identifier sent in provider requests. Routing and ensemble models leave this field unset.",
       "minLength": 1,
@@ -1649,6 +1698,19 @@
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"
+    },
+    "tags": {
+      "additionalProperties": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "description": "Tags on this model, including direct, routing, ensemble, semantic and embedding models. Wildcard requests use the matched model entry’s tags.",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      },
+      "type": "object"
     },
     "timeout": {
       "description": "End-to-end timeout in milliseconds for non-streaming upstream calls. Absent falls back to the group's `timeout`, then to the deployment-wide `upstream.timeout_ms` default. `0` disables the non-streaming timeout for this model.",

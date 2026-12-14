@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -10,12 +11,9 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// E2E regression for #597: Claude Code/cc-switch send a non-spec
-// `role: "system"` entry inside `messages[]` on /v1/messages. The
-// inbound parser used to reject the whole request with
-//   400 "messages[i] role \"system\" is not 'user' or 'assistant'"
-// when the model routed to an OpenAI-protocol upstream. Post-fix the
-// gateway keeps the turn as a native OpenAI system message.
+// Claude Code and cc-switch send system turns inside Messages history.
+// The custom Chat Completions upstream receives the original system instruction
+// at the same position by default.
 
 const CALLER_PLAINTEXT = "sk-issue-597-system-role";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -69,6 +67,8 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
       key_hash: CALLER_KEY_HASH,
       allowed_models: ["issue597-model"],
     });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
   afterAll(async () => {
@@ -96,24 +96,11 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     });
   }
 
-  test("system turn inside messages[] is preserved, not a 400", async (ctx) => {
+  test("system turn inside messages[] reaches the custom Chat endpoint in its original place", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {
       ctx.skip();
       return;
     }
-
-    // Wait until the model/key config reached the DP. A pre-fix binary
-    // keeps answering 400 here, so distinguish "config not propagated"
-    // (404/401) from the regression itself.
-    await waitConfigPropagation(async () => {
-      try {
-        const probe = await postMessages();
-        return probe.status !== 404 && probe.status !== 401 && probe.status !== 403;
-      } catch {
-        return false;
-      }
-    });
-    upstream.receivedRequests.length = 0;
 
     const resp = await postMessages();
     expect(resp.status).toBe(200);
@@ -124,8 +111,6 @@ describe("anthropic /v1/messages with system role in messages[] (#597)", () => {
     expect(body.type).toBe("message");
     expect(body.content[0]?.text).toBe("Bonjour!");
 
-    // The translated upstream request must keep the system turn in
-    // place — dropping it silently (LiteLLM behavior) loses content.
     const sent = upstream.receivedRequests.find((r) =>
       r.path.endsWith("/chat/completions"),
     );

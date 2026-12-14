@@ -35,10 +35,13 @@ pub mod content_part;
 pub mod credential;
 pub mod dns_cache;
 pub mod gemini;
+pub mod headroom;
 pub mod hub;
+pub mod instructions;
 pub mod media_fetch;
 pub mod response_tap;
 pub mod sse;
+pub mod sse_observe;
 pub mod ssrf;
 pub mod structured_output;
 pub mod tool_calls;
@@ -86,7 +89,7 @@ pub use upstream_headers::{
     UpstreamHeaderContext,
 };
 pub use upstream_http::{
-    client_builder, error_with_causes, json_body, log_body_read_causes, send_error,
+    client_builder, error_with_causes, json_body, log_body_read_causes, redact_url, send_error,
     transport_error_message, upstream_body_read_error, UpstreamHttpConfig,
 };
 pub use upstream_tls::TlsSettings;

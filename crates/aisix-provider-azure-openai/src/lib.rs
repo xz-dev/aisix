@@ -70,10 +70,15 @@
 
 mod aad_token_mint;
 mod bridge;
+mod cohere;
 mod endpoint;
 mod wire;
 
 pub use bridge::{
-    held_route_http_error, resolve_credential, AzureCredential, AzureOpenAiBridge, AzureUpstreamRef,
+    held_route_http_error, resolve_credential, uses_entra_credentials, AzureCredential,
+    AzureOpenAiBridge, AzureUpstreamRef,
 };
-pub use endpoint::{auth_header, dated_api_version, endpoint_url, uses_v1_route, AzureOperation};
+pub use endpoint::{
+    auth_header, cohere_auth_header, cohere_endpoint_url, dated_api_version, endpoint_url,
+    uses_v1_route, AzureOperation, CohereOperation,
+};

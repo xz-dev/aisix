@@ -25,6 +25,7 @@
 //! `https://aiplatform.<region>.rep.googleapis.com` for a multi-region
 //! location such as `us` or `eu`)
 
+use aisix_gateway::instructions;
 use aisix_gateway::{
     chat::ChatChoice,
     gemini::{finish_with_tool_calls, map_gemini_finish_reason, GeminiUsageMetadata},
@@ -83,9 +84,10 @@ use aisix_provider_anthropic::wire::{
 // chat-completions shim, so reuse the OpenAI request serializer +
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
-    build_request as build_openai_request, messages_from as openai_messages_from,
+    build_request as build_openai_request, messages_with_system_policy,
     response_into_chat_response as openai_response_into_chat_response,
-    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks, DeveloperRoleMode,
+    stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks,
+    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
@@ -99,7 +101,7 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, ServiceTier, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames,
+    apply_param_renames_tracking,
 };
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
@@ -240,21 +242,26 @@ impl VertexBridge {
         }
         if let Some(b) = ctx_api_base.map(str::trim).filter(|s| !s.is_empty()) {
             if !(b.starts_with("https://") || b.starts_with("http://")) {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must use http:// or https:// scheme, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must use http:// or https:// scheme",
+                    b,
+                    None,
+                ));
             }
             if b.contains('?') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must not contain a query string (the bridge \
-                     appends `?alt=sse` on streaming; an operator query would silently merge), \
-                     got {b:?}",
-                )));
+                     appends `?alt=sse` on streaming; an operator query would silently merge)",
+                    b,
+                    None,
+                ));
             }
             if b.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "vertex provider_key api_base must not contain a fragment, got {b:?}",
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "vertex provider_key api_base must not contain a fragment",
+                    b,
+                    None,
+                ));
             }
             // Reject an embedded path component — only `scheme://host[:port]`
             // is a valid origin. A bare trailing slash is fine (trimmed
@@ -270,10 +277,12 @@ impl VertexBridge {
                 .unwrap_or(b)
                 .trim_end_matches('/');
             if after_scheme.contains('/') || after_scheme.contains('\\') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
+                return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must be a bare origin \
-                     (scheme://host[:port]) with no path, got {b:?}",
-                )));
+                     (scheme://host[:port]) with no path",
+                    b,
+                    None,
+                ));
             }
             return Ok(b.trim_end_matches('/').to_string());
         }
@@ -567,7 +576,7 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         || value.contains("..")
     {
         return Err(BridgeError::Config(format!(
-            "vertex {name} {value:?} contains URL-control characters — \
+            "vertex {name} contains URL-control characters — \
              reject `/`, `\\`, `?`, `#`, `%`, space, control characters, and `..`"
         )));
     }
@@ -681,7 +690,7 @@ fn parse_vertex_openai_stream_payload(
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     serde_json::from_str(data).map_err(|e| {
         aisix_gateway::capture_in_band_error(data, aisix_gateway::UpstreamWire::Vertex)
-            .unwrap_or_else(|| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+            .unwrap_or_else(|| BridgeError::upstream_json_decode(context, &e))
     })
 }
 
@@ -705,7 +714,7 @@ fn parse_vertex_gemini_stream_payload(
             return Err(e);
         }
     }
-    serde_json::from_str(data).map_err(|e| BridgeError::UpstreamDecode(format!("{context}: {e}")))
+    serde_json::from_str(data).map_err(|e| BridgeError::upstream_json_decode(context, &e))
 }
 
 #[async_trait]
@@ -1073,16 +1082,16 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         with_shared_request_type(&mut headers, shared_request_type);
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Gemini,
+            upstream_id,
+        )
+        .await?;
         let started = Instant::now();
 
         with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+            let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -1168,7 +1177,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, false)?;
@@ -1202,16 +1211,17 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         retain_vertex_betas(&mut headers)?;
         let client = self.client_for(ctx);
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body_value),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+        )
+        .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body_value)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+        with_deadline(deadline, started, async move {
+            let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -1288,7 +1298,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_value = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(upstream_id), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req =
                 build_anthropic_request(&req, upstream_id, system, messages, true)?;
@@ -1322,17 +1332,16 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         retain_vertex_betas(&mut headers)?;
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body_value),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+        )
+        .await?;
         let started = Instant::now();
 
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body_value)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
-        .await?;
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
@@ -1363,7 +1372,7 @@ impl VertexBridge {
                 // after the last events were returned.
                 let (events, eof) = match byte_stream.next().await {
                     Some(item) => {
-                        let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                        let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                         (decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?, false)
                     }
                     None => (
@@ -1375,9 +1384,7 @@ impl VertexBridge {
                     let SseEvent::Data(data) = event else { continue };
                     let parsed: AnthropicStreamEvent =
                         serde_json::from_str(&data).map_err(|e| {
-                            BridgeError::UpstreamDecode(format!(
-                                "vertex anthropic stream chunk parse: {e}"
-                            ))
+                            BridgeError::upstream_json_decode("vertex anthropic stream chunk parse", &e)
                         })?;
                     if let AnthropicStreamEvent::Error { error } = &parsed {
                         Err(aisix_provider_anthropic::wire::stream_error_into_bridge_error(error))?;
@@ -1449,38 +1456,33 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
-            let typed = build_openai_request(&req, upstream_id, &messages, false);
-            let mut body = serde_json::to_value(&typed).map_err(|e| {
-                BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
-            })?;
-            // Apply the per-ProviderKey override pipeline (#339). The shim
-            // speaks the OpenAI wire, so renames / clamps / default fields all
-            // apply directly; the model id is kept in the body.
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            upstream_id,
+        )
+        .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+        with_deadline(deadline, started, async move {
+            let resp = outbound.send().await?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
             let parsed: OpenAiResponse =
@@ -1517,17 +1519,7 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
-            let typed = build_openai_request(&req, upstream_id, &messages, true);
-            let mut body = serde_json::to_value(&typed).map_err(|e| {
-                BridgeError::Config(format!("serialize OpenAI shim request body: {e}"))
-            })?;
-            // Apply the per-ProviderKey override pipeline (#339); `stream: true`
-            // stays in the body.
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1536,27 +1528,29 @@ impl VertexBridge {
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            upstream_id,
+        )
+        .await?;
         let started = Instant::now();
 
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
-        .await?;
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
@@ -1567,7 +1561,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1682,36 +1676,33 @@ impl VertexBridge {
         // OpenAI chat-completions body — same serializer the OpenAI-shim
         // (Llama/MaaS) rail uses. The model is KEPT in the body (Mistral /
         // AI21 on Vertex expect it in both the URL and the body).
-        let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
-            let typed = build_openai_request(&req, upstream_id, &messages, false);
-            let mut body = serde_json::to_value(&typed)
-                .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
-            // Apply the per-ProviderKey override pipeline (#339). The model id
-            // is kept in the body (Mistral / AI21 expect it in both URL + body).
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            upstream_id,
+        )
+        .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+        with_deadline(deadline, started, async move {
+            let resp = outbound.send().await?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
             let parsed: OpenAiResponse =
@@ -1765,16 +1756,7 @@ impl VertexBridge {
             },
         )?;
 
-        let body = {
-            let messages = openai_messages_from(&req, DeveloperRoleMode::MapToSystem);
-            let typed = build_openai_request(&req, upstream_id, &messages, true);
-            let mut body = serde_json::to_value(&typed)
-                .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
-            // Apply the per-ProviderKey override pipeline (#339); `stream: true`
-            // stays in the body (model id rides in both URL + body).
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
-        };
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1783,27 +1765,29 @@ impl VertexBridge {
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            upstream_id,
+        )
+        .await?;
         let started = Instant::now();
 
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
-        .await?;
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
@@ -1814,7 +1798,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     match event {
                         SseEvent::Data(data) => {
@@ -1922,17 +1906,16 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         with_shared_request_type(&mut headers, shared_request_type);
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Gemini,
+            upstream_id,
+        )
+        .await?;
         let started = Instant::now();
 
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
-        .await?;
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
@@ -1963,7 +1946,7 @@ impl VertexBridge {
             let mut byte_stream = Box::pin(byte_stream);
 
             while let Some(item) = byte_stream.next().await {
-                let bytes: Bytes = item.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                let bytes: Bytes = item.map_err(|e| BridgeError::http_transport(&e))?;
                 for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                     if let SseEvent::Data(data) = event {
                         let parsed = parse_vertex_gemini_stream_payload(
@@ -2260,7 +2243,7 @@ fn build_request_headers(
     let rid = HeaderValue::from_str(request_id)
         .map_err(|_| BridgeError::Config("request_id contains invalid header characters".into()))?;
     headers.insert(HeaderName::from_static("x-aisix-request-id"), rid);
-    apply_request_headers(&mut headers, hdr);
+    apply_request_headers(&mut headers, hdr).note_auth_source("authorization");
     Ok(headers)
 }
 
@@ -2296,6 +2279,24 @@ fn with_shared_request_type(headers: &mut HeaderMap, tier: Option<&'static str>)
     }
 }
 
+fn openai_chat_body(
+    req: &ChatFormat,
+    ctx: &BridgeContext,
+    upstream_id: &str,
+    stream: bool,
+) -> Result<(bytes::Bytes, bool), BridgeError> {
+    let messages =
+        messages_with_system_policy(req, DeveloperRoleMode::MapToSystem, true, &ctx.model);
+    let typed = build_openai_request(req, upstream_id, &messages, stream);
+    let mut body = serde_json::to_value(&typed)
+        .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
+    let messages_field = apply_body_overrides(&mut body, ctx);
+    Ok((
+        outbound_bytes(&body)?,
+        translated_chat_has_mid_instruction(req, &body, messages_field),
+    ))
+}
+
 /// The wire bytes of an outbound body. Called where the `Value` is a
 /// temporary, so it is gone before the upstream is awaited — see
 /// [`aisix_gateway::json_body`].
@@ -2315,9 +2316,13 @@ fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError>
 /// shaping (e.g. the Anthropic `model`/`stream` strip), so the rail-invariant
 /// shaping always has the final say and the override block can never
 /// reintroduce a URL-borne `model` into a `:rawPredict` body.
-fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+fn apply_body_overrides<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+) -> Option<&'a str> {
+    let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
-        apply_param_renames(body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
@@ -2331,6 +2336,7 @@ fn apply_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
     {
         apply_content_list_to_string(body);
     }
+    messages_field
 }
 
 // ─── Gemini wire shapes ────────────────────────────────────────────────
@@ -2801,9 +2807,8 @@ fn build_gemini_request(
 /// `generateContent` body.
 ///
 /// Translation rules:
-/// - System and developer messages → top-level `systemInstruction`
-///   (concatenated with `\n\n` if multiple). They do NOT appear in
-///   `contents`.
+/// - Leading system and developer messages → top-level `systemInstruction`.
+///   Later instructions become annotated user turns.
 /// - User messages → `{"role":"user","parts":[{"text":...}]}`
 /// - Assistant messages → `{"role":"model","parts":[{"text":...}]}`
 ///   (Gemini uses `"model"` not `"assistant"`)
@@ -2836,29 +2841,54 @@ fn build_gemini_request_with(
     upstream_model: &str,
     fetched: &FetchedMedia,
 ) -> Result<GeminiGenerateContentRequest, BridgeError> {
-    let mut system_parts: Vec<String> = Vec::new();
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut contents: Vec<GeminiContent> = Vec::new();
     let mut tool_responses: Vec<GeminiPart> = Vec::new();
+    let mut previous_role: Option<Role> = None;
     let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
-    for (index, m) in req.messages.iter().enumerate() {
+    let conversation = conversation.iter().enumerate().filter(|(_, m)| {
+        // Replayed reasoning alone has no wire slot, but generated images do.
+        !m.is_reasoning_only()
+            || m.extra.get("images").is_some_and(|images| {
+                !images.is_null() && !images.as_array().is_some_and(Vec::is_empty)
+            })
+    });
+    for (index, m) in instructions::tool_results_first(conversation) {
+        let index = prefix.len() + index;
         let replayed_images = gemini_replayed_image_parts(m, index)?;
-        // `generateContent` has no slot for replayed reasoning; a turn that
-        // holds only that would become an empty `model` turn.
-        if m.is_reasoning_only() && replayed_images.is_empty() {
-            continue;
-        }
-        if matches!(m.role, Role::User | Role::Assistant) && !tool_responses.is_empty() {
+        if !matches!(m.role, Role::Tool | Role::Function) && !tool_responses.is_empty() {
             contents.push(GeminiContent {
                 role: "user",
                 parts: std::mem::take(&mut tool_responses),
             });
         }
         match m.role {
-            Role::System | Role::Developer => system_parts.push(m.content_str().to_string()),
-            Role::User => contents.push(GeminiContent {
-                role: "user",
-                parts: gemini_user_parts(m, index, fetched)?,
-            }),
+            Role::User | Role::System | Role::Developer => {
+                let is_instruction = m.role.is_instruction();
+                let parts = if is_instruction {
+                    let mut parts: Vec<_> = instructions::text_parts(m)
+                        .map(|(text, _)| GeminiPart::text(text))
+                        .collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    instructions::annotate_user(&mut parts, GeminiPart::text);
+                    parts
+                } else {
+                    gemini_user_parts(m, index, fetched)?
+                };
+                // Keep any preceding functionResponse group as its own content.
+                let extend_user = previous_role.is_some_and(Role::is_instruction)
+                    || (is_instruction && previous_role == Some(Role::User));
+                if let Some(previous) = contents.last_mut().filter(|_| extend_user) {
+                    previous.parts.extend(parts);
+                } else {
+                    contents.push(GeminiContent {
+                        role: "user",
+                        parts,
+                    });
+                }
+            }
             Role::Tool | Role::Function => {
                 check_tool_result_parts(m, index).map_err(BridgeError::InvalidRequest)?;
                 tool_responses.push(GeminiPart::Raw(function_response_part(
@@ -2906,6 +2936,7 @@ fn build_gemini_request_with(
                 });
             }
         }
+        previous_role = Some(m.role);
     }
     if !tool_responses.is_empty() {
         contents.push(GeminiContent {
@@ -2923,14 +2954,24 @@ fn build_gemini_request_with(
             parts: vec![GeminiPart::text(" ")],
         });
     }
-    let system_instruction = if system_parts.is_empty() {
-        None
-    } else {
-        Some(GeminiContent {
-            role: "user", // Gemini ignores `role` inside systemInstruction; "user" is the convention.
-            parts: vec![GeminiPart::text(system_parts.join("\n\n"))],
-        })
-    };
+    let system_instruction = (!prefix.is_empty()).then(|| GeminiContent {
+        role: "user",
+        parts: if prefix.iter().all(|m| m.content_blocks.is_none()) {
+            vec![GeminiPart::text(
+                prefix
+                    .iter()
+                    .map(ChatMessage::content_str)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )]
+        } else {
+            prefix
+                .iter()
+                .flat_map(instructions::text_parts)
+                .map(|(text, _)| GeminiPart::text(text))
+                .collect()
+        },
+    });
     let tools = match req.extra.get("tools") {
         Some(tools) => gemini_tools(tools, upstream_model)?,
         None => None,
@@ -3460,14 +3501,14 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("expected error for api_base={bad:?}"));
             match err {
-                BridgeError::InvalidUpstreamConfig(msg) => {
+                BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                     assert!(
                         msg.contains("http"),
                         "error message should name the http(s) requirement; got: {msg}"
                     );
                 }
                 other => panic!(
-                    "expected InvalidUpstreamConfig error for api_base={bad:?}, got {other:?}"
+                    "expected invalid upstream endpoint error for api_base={bad:?}, got {other:?}"
                 ),
             }
         }
@@ -3498,10 +3539,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("query") || msg.contains('?'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3513,10 +3554,10 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(msg.contains("fragment") || msg.contains('#'));
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3531,13 +3572,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 
@@ -3563,13 +3604,13 @@ mod tests {
             .err()
             .unwrap();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("bare origin") && msg.contains("no path"),
                     "expected a bare-origin/no-path rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint error, got {other:?}"),
         }
     }
 

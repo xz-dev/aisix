@@ -2232,6 +2232,7 @@ fn add_variant_titles(doc: &mut Value) {
                 "Presidio",
                 "Semantic Screening",
                 "Custom Script",
+                "Headroom Context Compression",
             ],
         ),
         (
@@ -2251,6 +2252,10 @@ fn add_variant_titles(doc: &mut Value) {
             &["MCP 2026-07-28"],
         ),
         (
+            "/components/schemas/MidConversationSystem/oneOf",
+            &["Preserve", "Send as user"],
+        ),
+        (
             // Model's top-level direct/routing/ensemble/semantic
             // mutual-exclusion `oneOf` (injected by
             // `aisix_core::models::schema::model_root_schema`). Order must
@@ -2262,6 +2267,14 @@ fn add_variant_titles(doc: &mut Value) {
                 "Ensemble model",
                 "Semantic router",
             ],
+        ),
+        (
+            "/components/schemas/ConditionNode/anyOf",
+            &["Condition", "Condition group"],
+        ),
+        (
+            "/components/schemas/ConditionValue/anyOf",
+            &["Single value", "List of values"],
         ),
         ("/components/schemas/DistanceMetric/oneOf", &["Cosine"]),
         ("/components/schemas/Aggregation/oneOf", &["Max"]),
@@ -3183,6 +3196,7 @@ mod tests {
             ("presidio", "Presidio"),
             ("semantic", "Semantic Screening"),
             ("custom", "Custom Script"),
+            ("headroom", "Headroom Context Compression"),
         ];
 
         let parsed: serde_json::Value =

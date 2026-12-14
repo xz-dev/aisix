@@ -34,6 +34,49 @@ use crate::metrics::UsageEventLabels;
 use aisix_core::{AppliedGuardrail, GuardrailEnforcedHit, GuardrailMonitorHit, GuardrailScore};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageAdmission {
+    /// Send the original telemetry format without an admission UUID.
+    Legacy,
+    Granted,
+    Suppressed,
+}
+
+/// The identity and first recorded time of a logical request for control-plane usage admission.
+#[derive(Debug)]
+pub struct UsageRequest {
+    pub id: Uuid,
+    occurred_at: OnceLock<String>,
+    // Keep related rows on the same delivery path across rolling upgrades.
+    admission: OnceLock<UsageAdmission>,
+}
+
+impl Default for UsageRequest {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            occurred_at: OnceLock::new(),
+            admission: OnceLock::new(),
+        }
+    }
+}
+
+impl UsageRequest {
+    pub fn occurred_at(&self) -> Option<&str> {
+        self.occurred_at.get().map(String::as_str)
+    }
+
+    pub fn admission(&self) -> Option<UsageAdmission> {
+        self.admission.get().copied()
+    }
+
+    pub fn note_admission(&self, decision: UsageAdmission) {
+        self.admission.get_or_init(|| decision);
+    }
+}
 
 /// Which gateway subsystem made an internal model call while serving a
 /// caller's request. An event carrying one is a CHILD event: the call the
@@ -51,6 +94,7 @@ pub enum InternalCallPurpose {
     SemanticRouteDecision,
     SemanticCacheEmbedding,
     GuardrailEmbedding,
+    HeadroomRedrive,
 }
 
 impl InternalCallPurpose {
@@ -60,6 +104,7 @@ impl InternalCallPurpose {
             Self::SemanticRouteDecision => "semantic_route_decision",
             Self::SemanticCacheEmbedding => "semantic_cache_embedding",
             Self::GuardrailEmbedding => "guardrail_embedding",
+            Self::HeadroomRedrive => "headroom_redrive",
         }
     }
 }
@@ -79,9 +124,12 @@ impl InternalCallPurpose {
 /// the cp-api parser expects.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageEvent {
-    /// DP-supplied request id (idempotency key). Use the same id the
-    /// `x-aisix-call-id` response header carries so logs join.
+    /// Request correlation ID, which the caller may supply in an inbound header.
     pub request_id: String,
+
+    // Only the control-plane sender puts this identity on its wire.
+    #[serde(skip)]
+    pub usage_request: Option<Arc<UsageRequest>>,
 
     /// The W3C trace id every OTLP span of this request shares, as 32
     /// lowercase-hex chars (AISIX-Cloud#1279). The public correlation key
@@ -116,6 +164,11 @@ pub struct UsageEvent {
     /// Empty when auth failed before resolution.
     #[serde(default)]
     pub api_key_id: String,
+
+    /// Resource ID of the Provider Key selected for this event's upstream
+    /// attempt. Omitted when the event has no attributable upstream call.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider_key_id: String,
 
     /// Display name of the ApiKey `api_key_id` names, snapshotted at request
     /// time so a later rename does not rewrite who made the call.
@@ -168,6 +221,10 @@ pub struct UsageEvent {
     /// body, its headers) sets a tag. Omitted when empty.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tags: std::collections::BTreeMap<String, String>,
+
+    /// Tags on the resolved resources that this event describes.
+    #[serde(default, skip_serializing_if = "ResourceTags::is_empty")]
+    pub resource_tags: ResourceTags,
 
     /// The model alias exactly as the client sent it in the request
     /// body (`model` field) — a Model-Group name for routed requests,
@@ -1017,6 +1074,33 @@ pub struct EstimatedCounts {
     pub completion: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ResourceTags {
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub requested_model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub route_target_model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub model: aisix_core::models::Tags,
+    #[serde(skip_serializing_if = "aisix_core::models::Tags::is_empty")]
+    pub provider_key: aisix_core::models::Tags,
+}
+
+impl ResourceTags {
+    fn is_empty(&self) -> bool {
+        self.maps().into_iter().all(|(_, tags)| tags.is_empty())
+    }
+
+    pub(crate) fn maps(&self) -> [(&'static str, &aisix_core::Tags); 4] {
+        [
+            ("requested_model", &self.requested_model),
+            ("route_target_model", &self.route_target_model),
+            ("model", &self.model),
+            ("provider_key", &self.provider_key),
+        ]
+    }
+}
+
 impl UsageEvent {
     /// The current time in the one `occurred_at` format every emitter
     /// writes. Millisecond precision because the control plane orders a
@@ -1167,10 +1251,9 @@ fn is_zero_f64(n: &f64) -> bool {
 /// - dropped (reason=sink_closed): worker shut down
 /// - dropped (reason=sink_disabled): no sink wired (legacy / dev mode)
 ///
-/// The sender worker adds two more reasons to the SAME counter for events
-/// it accepted here and then could not deliver to the control plane —
-/// `send_failed` and `retry_budget_exhausted` (see aisix-server's
-/// `telemetry` module). They carry only the member pair off the event, so
+/// The sender reports `send_failed`, `retry_budget_exhausted` and intentional
+/// `quota_suppressed` events on the same counter. These reasons carry only
+/// the member pair off the event, so
 /// "delivered" reads as "reached the control plane" in aggregate, and the
 /// per-model slice of the invariant covers the queue side only.
 #[derive(Debug, Clone)]
@@ -1288,6 +1371,10 @@ fn log_provider_call(handler: &'static str, event: &UsageEvent) {
 }
 
 impl UsageSink {
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     /// Events waiting in the queue to the control plane, not counting a
     /// batch the reporter has already taken off it.
     pub fn queued(&self) -> u64 {
@@ -1416,6 +1503,11 @@ impl UsageSink {
             return;
         };
 
+        event
+            .usage_request
+            .get_or_insert_with(Default::default)
+            .occurred_at
+            .get_or_init(|| event.occurred_at.clone());
         if let Err(err) = tx.try_send(event) {
             // `Full` = worker is overloaded; `Closed` = worker shut
             // down cleanly. Either way the event is gone — record the

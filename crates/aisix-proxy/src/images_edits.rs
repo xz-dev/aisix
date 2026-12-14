@@ -376,7 +376,7 @@ async fn dispatch(
         .map(|s| s.trim().to_string())
         .ok_or_else(|| ProxyError::InvalidRequest("`model` field missing from form".into()))?;
 
-    let snapshot = &**snapshot_out.insert(state.snapshot.load());
+    let snapshot = &**snapshot_out.insert(state.load_dispatch_snapshot());
     crate::usage_attr::note_failure_request(snapshot, || captured_edit_fields(&fields));
     let model_entry = crate::model_resolve::resolve_model(snapshot, &model_name)
         .ok_or_else(|| ProxyError::ModelNotFound(model_name.clone()))?;
@@ -414,6 +414,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -512,6 +513,7 @@ async fn dispatch(
         auth,
         &mut reservation,
         client_ctx,
+        crate::dispatch::CredentialSurface::OpenAiOperation,
         &model_name,
         &model_entry,
         routing_out,
@@ -633,7 +635,7 @@ async fn dispatch(
                 // boundary). Reserved auth headers are protected by
                 // `apply_request_headers`.
                 let mut headers = axum::http::HeaderMap::new();
-                headers.insert(auth.0, auth.1);
+                headers.insert(auth.0.clone(), auth.1);
                 let rid_hv = header::HeaderValue::from_str(request_id).map_err(|e| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
                         "request_id contains invalid header chars: {e}"
@@ -652,7 +654,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                );
+                )
+                .note_auth_source(auth.0.as_str());
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());

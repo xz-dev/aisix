@@ -137,18 +137,45 @@ pub(crate) async fn send_with_deadline(
     deadline: Option<Duration>,
     started: Instant,
 ) -> Result<reqwest::Response, BridgeError> {
+    resolve_send(
+        async {
+            req.send()
+                .await
+                .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started))
+        },
+        deadline,
+        started,
+    )
+    .await
+}
+
+pub(crate) async fn send_prepared(
+    request: aisix_gateway::headroom::Prepared,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> Result<reqwest::Response, BridgeError> {
+    resolve_send(
+        request.send_with(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        deadline,
+        started,
+    )
+    .await
+}
+
+async fn resolve_send(
+    send: impl std::future::Future<Output = Result<reqwest::Response, BridgeError>>,
+    deadline: Option<Duration>,
+    started: Instant,
+) -> Result<reqwest::Response, BridgeError> {
     let sent = match deadline {
-        Some(d) => match tokio::time::timeout(d, req.send()).await {
-            Ok(res) => res.map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        Some(d) => match tokio::time::timeout(d, send).await {
+            Ok(res) => res,
             Err(_) => Err(BridgeError::Timeout {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cause: String::new(),
             }),
         },
-        None => req
-            .send()
-            .await
-            .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        None => send.await,
     };
     sent.map(aisix_gateway::tap_upstream_response)
 }
@@ -325,8 +352,7 @@ pub(crate) async fn send_with_upload_deadline(
             .await
             .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
     };
-    let resp = sent?;
-    aisix_gateway::note_upstream_response(resp.headers());
+    let resp = aisix_gateway::tap_upstream_response(sent?);
     let until = deadline.map(|d| match progress.done_ms.load(Ordering::Relaxed) {
         0 => tokio::time::Instant::now() + d,
         done => progress.start + Duration::from_millis(done - 1) + d,
@@ -535,6 +561,80 @@ mod tests {
                 assert!(matches!(&e, BridgeError::Timeout { cause, .. } if cause.is_empty()));
             }
             other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_deadline_taps_sse_once_before_the_reader_and_preserves_frames() {
+        use aisix_core::{snapshot::SnapshotHandle, AisixSnapshot};
+        use aisix_gateway::response_tap::{
+            scope, ResponseHeaderTap, SseHttpTap, UpstreamBodyFormat,
+        };
+        use aisix_gateway::sse_observe::{SseEnd, SseRecorder};
+        use wiremock::{matchers::body_string, Mock, MockServer, ResponseTemplate};
+
+        const SSE: &str = ": ping\n\ndata: [DONE]\n\n";
+        let server = MockServer::start().await;
+        Mock::given(body_string("upload"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("request-id", "one")
+                    .set_body_raw(SSE, "text/event-stream"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        for deadline in [None, Some(Duration::from_secs(5))] {
+            let calls = Arc::new(AtomicU64::new(0));
+            let mut tap = ResponseHeaderTap::new(Vec::new(), Some(1024), String::new());
+            tap.set_sse_observer(
+                Arc::new({
+                    let calls = calls.clone();
+                    move |status, encoded, protected, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        SseHttpTap::new(
+                            SseRecorder::new(Instant::now(), status, encoded, protected, vec![]),
+                            SnapshotHandle::new(AisixSnapshot::new()),
+                        )
+                    }
+                }),
+                None,
+            );
+            let tap = Arc::new(tap);
+            scope(tap.clone(), async {
+                let (response, _) = send_with_upload_deadline(
+                    reqwest::Client::new().post(server.uri()),
+                    ProgressBody::from_bytes(Bytes::from_static(b"upload")),
+                    deadline,
+                    Instant::now(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                let mut stream = aisix_gateway::upstream_sse_stream(response);
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                assert_eq!(bytes, SSE.as_bytes());
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let mut capture = tap.take();
+            assert_eq!(capture.request_id, "one");
+            let body = capture.take_body().unwrap();
+            assert_eq!(body.format, UpstreamBodyFormat::Sse);
+            assert!(!body.truncated);
+            assert_eq!(body.bytes, SSE.as_bytes());
+            let summary = capture.sse.unwrap().take().unwrap().summary;
+            assert_eq!(summary.end, SseEnd::Eof);
+            assert_eq!(summary.bytes, SSE.len() as u64);
+            assert_eq!(
+                (summary.frames, summary.data_frames, summary.comment_frames),
+                (2, 1, 1)
+            );
+            assert_eq!(summary.terminal, Some("success"));
+            assert!(tap.take().is_empty());
         }
     }
 }

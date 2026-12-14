@@ -27,12 +27,17 @@
 //! [`OpenAiBridge`](crate::OpenAiBridge) only until a sibling crate
 //! needs them.
 
+use std::borrow::Cow;
+
+use aisix_core::models::{MidConversationSystem, Model};
+use aisix_gateway::instructions;
 use aisix_gateway::{
-    ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
-    UsageStats,
+    BridgeError, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
+    FinishReason, Role, UsageStats,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenAiRequest<'a> {
@@ -125,8 +130,19 @@ pub struct OpenAiMessage<'a> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum OpenAiContent<'a> {
-    Text(&'a str),
+    Text(Cow<'a, str>),
     Blocks(&'a [serde_json::Value]),
+    AnnotatedBlocks(
+        #[serde(serialize_with = "serialize_annotated_blocks")] &'a [serde_json::Value],
+    ),
+}
+
+fn serialize_annotated_blocks<S: serde::Serializer>(
+    parts: &&[serde_json::Value],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let note = serde_json::json!({"type": "text", "text": instructions::USER_ANNOTATION});
+    serializer.collect_seq(std::iter::once(&note).chain(parts.iter()))
 }
 
 /// Build the upstream request from the gateway's normalised format.
@@ -168,29 +184,181 @@ pub fn messages_from(
     req: &ChatFormat,
     developer_role_mode: DeveloperRoleMode,
 ) -> Vec<OpenAiMessage<'_>> {
-    req.messages
-        .iter()
-        .map(|m| OpenAiMessage {
-            role: role_str(m.role, developer_role_mode),
-            // Vision / multimodal callers send `content` as an array
-            // of typed blocks; OpenAI accepts the array form natively
-            // (no translation needed for OpenAI / Gemini-OpenAI-compat /
-            // DeepSeek-OpenAI-compat upstreams). When present forward
-            // the raw blocks verbatim; otherwise forward the bare
-            // string. See `ChatMessage::content_blocks` doc.
-            content: match (m.content_blocks.as_deref(), m.content.as_deref()) {
-                (Some(blocks), _) => Some(OpenAiContent::Blocks(blocks)),
-                // No blocks: the text is the stored string.
-                (None, Some(text)) => Some(OpenAiContent::Text(text)),
-                // An assistant's `content: null` goes out as `null`.
-                (None, None) if m.role == Role::Assistant => None,
-                (None, None) => Some(OpenAiContent::Text("")),
-            },
-            name: m.name.as_deref(),
-            tool_call_id: m.tool_call_id.as_deref(),
-            extra: &m.extra,
+    encode_messages(
+        req,
+        developer_role_mode,
+        false,
+        MidConversationSystem::Preserve,
+    )
+}
+
+/// Translate instructions with the policy of the model selected for this attempt.
+pub fn messages_with_system_policy<'a>(
+    req: &'a ChatFormat,
+    developer_role_mode: DeveloperRoleMode,
+    compact_text_instructions: bool,
+    model: &Model,
+) -> Vec<OpenAiMessage<'a>> {
+    encode_messages(
+        req,
+        developer_role_mode,
+        compact_text_instructions,
+        model.mid_conversation_system.unwrap_or_default(),
+    )
+}
+
+fn encode_messages(
+    req: &ChatFormat,
+    developer_role_mode: DeveloperRoleMode,
+    compact_text_instructions: bool,
+    policy: MidConversationSystem,
+) -> Vec<OpenAiMessage<'_>> {
+    if !req.translated_from_other_api {
+        return req
+            .messages
+            .iter()
+            .map(|message| message_from(message, developer_role_mode))
+            .collect();
+    }
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
+    let mut messages = Vec::with_capacity(req.messages.len());
+    let placed = prefix.iter().map(|message| (false, message)).chain(
+        instructions::tool_results_first(conversation.iter().enumerate())
+            .map(|(_, message)| (true, message)),
+    );
+    for (mid_conversation, message) in placed {
+        let mut wire = message_from(message, developer_role_mode);
+        if mid_conversation
+            && message.role.is_instruction()
+            && policy == MidConversationSystem::AsUser
+        {
+            wire.content = Some(match wire.content {
+                Some(OpenAiContent::Blocks(parts)) if has_non_text_part(parts) => {
+                    OpenAiContent::AnnotatedBlocks(parts)
+                }
+                _ => {
+                    let text = message.content_str();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    OpenAiContent::Text(Cow::Owned(format!(
+                        "{}{text}",
+                        instructions::USER_ANNOTATION,
+                    )))
+                }
+            });
+            wire.role = "user";
+        } else if compact_text_instructions
+            && message.role.is_instruction()
+            && matches!(wire.content.as_ref(), Some(OpenAiContent::Blocks(parts))
+                if !has_non_text_part(parts))
+        {
+            wire.content = Some(OpenAiContent::Text(message.content_str()));
+        }
+        messages.push(wire);
+    }
+    messages
+}
+
+/// Inspect the body after request overrides. Chat compression preserves roles
+/// and positions, and a retrieval continuation appends only calls and results.
+pub fn translated_chat_has_mid_instruction(
+    req: &ChatFormat,
+    body: &Value,
+    messages_field: Option<&str>,
+) -> bool {
+    let is_instruction =
+        |message: &Value| matches!(message["role"].as_str(), Some("system" | "developer"));
+    req.translated_from_other_api
+        && messages_field
+            .and_then(|key| body.get(key))
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .skip_while(|message| is_instruction(message))
+                    .any(is_instruction)
+            })
+}
+
+/// The hint is operator-facing. Keep the upstream message and envelope for the caller.
+pub fn with_system_placement_hint(
+    mut error: BridgeError,
+    has_mid_instruction: bool,
+    model: &Model,
+) -> BridgeError {
+    if let (
+        true,
+        BridgeError::UpstreamStatus {
+            status: 400,
+            message,
+            diagnostic,
+            ..
+        },
+    ) = (has_mid_instruction, &mut error)
+    {
+        if diagnostic.is_none() && is_system_placement_error(message) {
+            *diagnostic = Some(format!(
+                "upstream returned HTTP 400: {message} (Set mid_conversation_system to as_user in Advanced settings for the target model {:?}.)",
+                model.display_name,
+            ));
+        }
+    }
+    error
+}
+
+fn is_system_placement_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    if message.contains("system role is only allowed in the first message")
+        || message.contains("developer role is only allowed in the first message")
+    {
+        return true;
+    }
+    ["system message", "developer message"]
+        .into_iter()
+        .any(|role| {
+            message.match_indices(role).any(|(start, _)| {
+                let suffix = &message[start + role.len()..];
+                let suffix = suffix.strip_prefix('s').unwrap_or(suffix);
+                [
+                    " must be at the beginning",
+                    " must be at the start",
+                    " must be the first message",
+                    " must appear at the beginning",
+                    " is only allowed at the beginning",
+                    " are only allowed at the beginning",
+                    " is not allowed in the middle",
+                    " are not allowed in the middle",
+                ]
+                .into_iter()
+                .any(|rule| suffix.starts_with(rule))
+            })
         })
-        .collect()
+}
+
+fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
+    parts.iter().any(|part| part["type"] != "text")
+}
+
+fn message_from(
+    message: &ChatMessage,
+    developer_role_mode: DeveloperRoleMode,
+) -> OpenAiMessage<'_> {
+    OpenAiMessage {
+        role: role_str(message.role, developer_role_mode),
+        content: match (
+            message.content_blocks.as_deref(),
+            message.content.as_deref(),
+        ) {
+            (Some(blocks), _) => Some(OpenAiContent::Blocks(blocks)),
+            (None, Some(text)) => Some(OpenAiContent::Text(Cow::Borrowed(text))),
+            (None, None) if message.role == Role::Assistant => None,
+            (None, None) => Some(OpenAiContent::Text(Cow::Borrowed(""))),
+        },
+        name: message.name.as_deref(),
+        tool_call_id: message.tool_call_id.as_deref(),
+        extra: &message.extra,
+    }
 }
 
 fn role_str(role: Role, developer_role_mode: DeveloperRoleMode) -> &'static str {
@@ -903,6 +1071,8 @@ pub struct OpenAiEmbedRequest<'a> {
     pub encoding_format: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<&'a str>,
     /// The caller's other fields (`user`, …).
     #[serde(flatten)]
     pub extra: &'a serde_json::Map<String, serde_json::Value>,
@@ -983,6 +1153,7 @@ pub fn embed_request_body<'a>(
         input,
         encoding_format: req.encoding_format.as_deref(),
         dimensions: req.dimensions,
+        input_type: None,
         extra: &req.extra,
     }
 }
@@ -1071,7 +1242,9 @@ mod tests {
         assert_eq!(messages[0].role, "developer");
         assert!(matches!(
             messages[0].content,
-            Some(OpenAiContent::Text("Follow application instructions"))
+            Some(OpenAiContent::Text(Cow::Borrowed(
+                "Follow application instructions"
+            )))
         ));
         assert_eq!(messages[1].role, "user");
     }
@@ -1090,7 +1263,9 @@ mod tests {
         assert_eq!(messages[0].role, "system");
         assert!(matches!(
             messages[0].content,
-            Some(OpenAiContent::Text("Follow application instructions"))
+            Some(OpenAiContent::Text(Cow::Borrowed(
+                "Follow application instructions"
+            )))
         ));
         assert_eq!(messages[1].role, "user");
     }
@@ -1914,6 +2089,7 @@ mod tests {
     #[test]
     fn build_request_sets_stream_flag_and_propagates_params() {
         let req = ChatFormat {
+            translated_from_other_api: false,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -1947,6 +2123,7 @@ mod tests {
     #[test]
     fn build_request_injects_include_usage_on_streaming() {
         let req = ChatFormat {
+            translated_from_other_api: false,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -1990,6 +2167,7 @@ mod tests {
             let mut extra = serde_json::Map::new();
             extra.insert("stream_options".into(), client.clone());
             let req = ChatFormat {
+                translated_from_other_api: false,
                 gateway_strict_schema: false,
                 top_k: None,
                 thinking_budget_tokens: None,
@@ -2015,6 +2193,7 @@ mod tests {
     #[test]
     fn build_request_omits_stream_options_when_not_streaming() {
         let req = ChatFormat {
+            translated_from_other_api: false,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2038,6 +2217,7 @@ mod tests {
         extra.insert("seed".into(), serde_json::json!(42));
         extra.insert("presence_penalty".into(), serde_json::json!(0.1));
         let req = ChatFormat {
+            translated_from_other_api: false,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2074,6 +2254,7 @@ mod tests {
         ]"#;
         let messages: Vec<ChatMessage> = serde_json::from_str(history_json).unwrap();
         let req = ChatFormat {
+            translated_from_other_api: false,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,

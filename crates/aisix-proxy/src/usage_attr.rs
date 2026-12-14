@@ -201,6 +201,7 @@ pub(crate) const UNKNOWN_PK: &str = "unknown";
 /// a per-emit lookup without saying so.
 pub(crate) struct ResolvedPk<'a> {
     id: &'a str,
+    usage_key_known: bool,
     /// `display_name`, control-char stripped and length-capped via
     /// [`sanitize_tag`]; [`UNKNOWN_PK`] when the id is empty, unresolved
     /// or names a row with a blank display name. Borrowed in the
@@ -244,6 +245,7 @@ impl<'a> ResolvedPk<'a> {
             .unwrap_or(aisix_gateway::UPSTREAM_PROTOCOL_UNKNOWN);
         Self {
             id,
+            usage_key_known: true,
             name,
             protocol,
             entry,
@@ -257,10 +259,16 @@ impl<'a> ResolvedPk<'a> {
     pub(crate) fn unresolved() -> ResolvedPk<'static> {
         ResolvedPk {
             id: "",
+            usage_key_known: false,
             name: Cow::Borrowed(UNKNOWN_PK),
             protocol: aisix_gateway::UPSTREAM_PROTOCOL_UNKNOWN,
             entry: None,
         }
+    }
+
+    pub(crate) fn with_usage_key_if(mut self, known: bool) -> Self {
+        self.usage_key_known &= known;
+        self
     }
 
     /// The ProviderKey dimensions of the metric label set.
@@ -588,6 +596,55 @@ pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -
     }
 }
 
+/// A route can already know its rejection before it needs the request body.
+/// Under full export, keep the available prefix without letting the read or
+/// its result change that rejection.
+pub(crate) async fn note_rejected_request_body(
+    snap: &AisixSnapshot,
+    body: axum::body::Body,
+    request_body_limit: usize,
+) {
+    let Some(cap) = content_cap(snap).map(|cap| cap as usize) else {
+        return;
+    };
+    if let Some(captured) = capture_rejected_request_body(body, cap, request_body_limit).await {
+        crate::attribution::note_failure_request(captured);
+    }
+}
+
+async fn capture_rejected_request_body(
+    mut body: axum::body::Body,
+    export_cap: usize,
+    request_body_limit: usize,
+) -> Option<aisix_obs::CapturedContent> {
+    use http_body_util::BodyExt;
+
+    let cap = export_cap.min(crate::error::body_read_cap(request_body_limit));
+    let mut prefix = Vec::new();
+    let complete = tokio::time::timeout(crate::REJECTED_BODY_READ_TIMEOUT, async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { return false };
+            if let Ok(data) = frame.into_data() {
+                let available = cap - prefix.len();
+                prefix.extend_from_slice(&data[..data.len().min(available)]);
+                if data.len() > available {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut captured = aisix_obs::CapturedContent::new(&String::from_utf8_lossy(&prefix), "", cap);
+    captured.prompt_truncated |= !complete;
+    captured.truncated = captured.prompt_truncated;
+    Some(captured)
+}
+
 /// Hold the error body the caller is about to be sent, for the terminal
 /// failure row. Only a full-content export reads it.
 pub(crate) fn note_client_error(snap: &AisixSnapshot, err: &ProxyError) {
@@ -774,7 +831,7 @@ pub(crate) fn emit_error_usage_event(
         snap,
         surface,
         event,
-        usage_event_labels(&model, &pk),
+        usage_attribution(&model, &pk),
         client.trace.as_ref(),
     );
 }
@@ -925,7 +982,7 @@ pub(crate) fn emit_failed_attempts_as(
             snap,
             surface,
             event,
-            usage_event_labels(&usage_model, &pk),
+            usage_attribution(&usage_model, &pk),
             None,
             client.trace.as_ref(),
             terminal,
@@ -1081,25 +1138,53 @@ pub(crate) fn usage_event_labels<'a>(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct UsageAttribution<'a> {
+    labels: UsageEventLabels<'a>,
+    provider_key_id: &'a str,
+}
+
+/// Keep the attempt's resource ID separate from the metric label, which
+/// can also name a key on a cache hit or refusal and has a sentinel value.
+pub(crate) fn usage_attribution<'a>(
+    model: &'a str,
+    pk: &'a ResolvedPk<'_>,
+) -> UsageAttribution<'a> {
+    UsageAttribution {
+        labels: usage_event_labels(model, pk),
+        provider_key_id: if pk.usage_key_known && pk.id != UNKNOWN_PK {
+            pk.id
+        } else {
+            ""
+        },
+    }
+}
+
 pub(crate) fn emit_prepared_usage_event(
     state: &ProxyState,
     snap: &AisixSnapshot,
     surface: Surface,
     mut event: UsageEvent,
-    labels: UsageEventLabels<'_>,
+    attribution: UsageAttribution<'_>,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
 ) {
-    // It speaks for no attempt of its own: after the failed attempts of a
-    // single-shot failover whose winner then failed, it follows them.
+    event.provider_key_id = crate::attribution::confirmed_provider_key_id();
+    // Follow any failed attempt rows the handler already emitted.
     event.attempt_index = event
         .attempt_index
         .max(crate::attribution::next_attempt_index());
-    // An error event is the request's terminal emission. Its
-    // builder leaves `upstream_latency_ms` at 0, so no upstream span is
-    // derivable either way — `dispatched: false` states the common case
-    // (most error events never reached a provider).
+    // The error builder carries no attempt timing, even for a direct
+    // relay with a known Provider Key.
     emit_usage(
-        state, snap, surface, event, labels, None, trace, true, false,
+        state,
+        snap,
+        surface,
+        event,
+        attribution,
+        None,
+        trace,
+        true,
+        false,
     );
 }
 
@@ -1121,6 +1206,110 @@ fn stamp_requested_model_id(event: &mut UsageEvent) {
     if let Some(id) = crate::attribution::requested_model_id(&event.requested_model) {
         event.requested_model_id = id;
     }
+}
+
+/// A request retains only the model and credential tags of its dispatch
+/// generation. Streams may use a newer snapshot for exporters and metrics.
+pub(crate) struct ResourceTagSnapshot {
+    generations: (u64, u64),
+    models: std::collections::HashMap<String, (aisix_core::Tags, bool)>,
+    provider_keys: std::collections::HashMap<String, aisix_core::Tags>,
+}
+
+fn concrete_model(model: &aisix_core::Model) -> bool {
+    !(model.is_routing() || model.is_semantic() || model.is_ensemble())
+}
+
+impl ResourceTagSnapshot {
+    pub(crate) fn stamp(&self, event: &mut UsageEvent) {
+        let model = |id: &str, concrete: bool| {
+            self.models
+                .get(id)
+                .filter(|(_, dispatchable)| !concrete || *dispatchable)
+                .map(|(tags, _)| tags.clone())
+                .unwrap_or_default()
+        };
+        event.resource_tags.requested_model = model(&event.requested_model_id, false);
+        event.resource_tags.route_target_model = model(&event.route_target_model_id, false);
+        event.resource_tags.model = model(&event.model_id, true);
+        event.resource_tags.provider_key = self
+            .provider_keys
+            .get(&event.provider_key_id)
+            .cloned()
+            .unwrap_or_default();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveResourceTags {
+    index: arc_swap::ArcSwapOption<ResourceTagSnapshot>,
+}
+
+impl LiveResourceTags {
+    pub(crate) fn for_snapshot(&self, snap: &AisixSnapshot) -> Arc<ResourceTagSnapshot> {
+        let generations = (snap.models.generation(), snap.provider_keys.generation());
+        if let Some(index) = self.index.load_full() {
+            if index.generations == generations {
+                return index;
+            }
+        }
+        let index = Arc::new(ResourceTagSnapshot {
+            generations,
+            models: snap
+                .models
+                .entries()
+                .into_iter()
+                .filter_map(|entry| {
+                    (!entry.value.tags.is_empty()).then(|| {
+                        (
+                            entry.id.clone(),
+                            (entry.value.tags.clone(), concrete_model(&entry.value)),
+                        )
+                    })
+                })
+                .collect(),
+            provider_keys: snap
+                .provider_keys
+                .entries()
+                .into_iter()
+                .filter_map(|entry| {
+                    (!entry.value.tags.is_empty())
+                        .then(|| (entry.id.clone(), entry.value.tags.clone()))
+                })
+                .collect(),
+        });
+        self.index.store(Some(index.clone()));
+        index
+    }
+}
+
+tokio::task_local! {
+    static DETACHED_RESOURCE_TAGS: Arc<ResourceTagSnapshot>;
+}
+
+pub(crate) async fn with_detached_resource_tags<T>(
+    tags: Arc<ResourceTagSnapshot>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    DETACHED_RESOURCE_TAGS.scope(tags, future).await
+}
+
+/// Stamp the resolved identities of this row. The dispatchable filter
+/// keeps a legacy ensemble summary's group id out of its concrete model tags.
+fn stamp_resource_tags(state: &ProxyState, snap: &AisixSnapshot, event: &mut UsageEvent) {
+    if event.requested_model_id.is_empty()
+        && event.route_target_model_id.is_empty()
+        && event.model_id.is_empty()
+        && event.provider_key_id.is_empty()
+    {
+        return;
+    }
+    DETACHED_RESOURCE_TAGS
+        .try_with(Arc::clone)
+        .ok()
+        .or_else(crate::attribution::resource_tags)
+        .unwrap_or_else(|| state.resource_tags.for_snapshot(snap))
+        .stamp(event);
 }
 
 /// THE emission chokepoint (AISIX-Cloud#1279): every usage event leaves
@@ -1151,7 +1340,7 @@ pub(crate) fn emit_usage(
     snap: &AisixSnapshot,
     surface: Surface,
     mut event: UsageEvent,
-    labels: UsageEventLabels<'_>,
+    attribution: UsageAttribution<'_>,
     content: Option<&aisix_obs::CapturedContent>,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
     terminal: bool,
@@ -1168,6 +1357,12 @@ pub(crate) fn emit_usage(
         event.client_type = crate::attribution::client_type();
     }
     event.is_final_attempt = terminal;
+    if terminal && crate::attribution::headroom_compression_started() {
+        event.applied_guardrails.push(aisix_core::AppliedGuardrail {
+            kind: "headroom".to_owned(),
+            hook: "input".to_owned(),
+        });
+    }
     event.drop_total_beside_estimate();
     stamp_requested_model_id(&mut event);
     if event.route_target_model_id.is_empty() {
@@ -1207,12 +1402,27 @@ pub(crate) fn emit_usage(
     } else {
         Default::default()
     };
+    let sse_request = crate::attribution::sse_request();
+    let upstream_sse = response.sse.take().or_else(|| {
+        sse_request.as_ref()?;
+        if !dispatched && !keeps_failure_body {
+            crate::attribution::take_attempt_upstream_response(event.attempt_index).sse
+        } else {
+            crate::attribution::take_in_flight_sse(event.attempt_index)
+        }
+    });
     let upstream_body = if keeps_failure_body {
         response.take_body()
     } else {
         None
     };
+    if response.caller_credential {
+        event.provider_key_id.clear();
+    }
     if dispatched {
+        if event.provider_key_id.is_empty() && response.received && !response.caller_credential {
+            event.provider_key_id = attribution.provider_key_id.to_owned();
+        }
         // A surface that runs detached from the request scope (`/v1/realtime`)
         // read its own off the upgrade response.
         if event.upstream_response_headers.is_empty() {
@@ -1232,6 +1442,7 @@ pub(crate) fn emit_usage(
         event.upstream_latency_ms = 0;
         event.upstream_ttft_ms = 0;
     }
+    stamp_resource_tags(state, snap, &mut event);
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one
@@ -1290,14 +1501,18 @@ pub(crate) fn emit_usage(
     // no-op outside a request scope, which is where the detached stream
     // emitters and the cancel guard itself both run.
     crate::attribution::note_usage_emitted(terminal, event.attempt_index);
+    let labels = attribution.labels;
     let provider_key_id = labels.provider_key_id;
+    if state.usage_sink.is_enabled() {
+        event.usage_request = Some(crate::attribution::usage_request());
+    }
     state
         .usage_sink
         .try_emit(surface.handler, event.clone(), labels);
     let exporters = live_exporters(state, snap);
     if exporters.is_empty() {
         if terminal {
-            emit_internal_calls(state, snap, surface, &event, trace);
+            emit_internal_calls(state, snap, surface, &event, trace, false);
         }
         return;
     }
@@ -1355,18 +1570,65 @@ pub(crate) fn emit_usage(
                 },
             })
         });
-    state.otlp_fan_out.fan_out(
-        &event,
-        content,
-        emission.as_ref(),
-        facts.as_ref(),
-        exporters.iter().map(|e| &e.value),
-    );
+    let protected = aisix_gateway::response_tap::upstream_output_is_protected();
+    if let Some(sse_request) = sse_request.filter(|_| terminal || upstream_sse.is_some()) {
+        if terminal {
+            let children = emit_internal_calls(state, snap, surface, &event, trace, true);
+            let fan_out = state.otlp_fan_out.clone();
+            let live = state.snapshot.clone();
+            let exported = event.clone();
+            let exported_content = content.cloned();
+            sse_request.deliver_at_end(Box::new(move |request, downstream| {
+                let diagnostics = request.export(
+                    upstream_sse.as_deref(),
+                    downstream,
+                    exported.guardrail_blocked,
+                    protected,
+                );
+                let exporters = live.load().observability_exporters.entries();
+                fan_out.fan_out_with_sse(
+                    &exported,
+                    exported_content.as_ref(),
+                    emission.as_ref(),
+                    facts.as_ref(),
+                    diagnostics.as_ref(),
+                    exporters.iter().map(|e| &e.value),
+                );
+                for child in children {
+                    child.deliver(&fan_out, &exporters);
+                }
+            }));
+            return;
+        } else {
+            let diagnostics = sse_request.export(
+                upstream_sse.as_deref(),
+                None,
+                event.guardrail_blocked,
+                protected,
+            );
+            state.otlp_fan_out.fan_out_with_sse(
+                &event,
+                content,
+                emission.as_ref(),
+                facts.as_ref(),
+                diagnostics.as_ref(),
+                exporters.iter().map(|e| &e.value),
+            );
+        }
+    } else {
+        state.otlp_fan_out.fan_out(
+            &event,
+            content,
+            emission.as_ref(),
+            facts.as_ref(),
+            exporters.iter().map(|e| &e.value),
+        );
+    }
     // The gateway's own model calls for this request go out after its one
     // terminal event, once every attempt and the stream have settled, and
     // inherit that event's caller identity.
     if terminal {
-        emit_internal_calls(state, snap, surface, &event, trace);
+        emit_internal_calls(state, snap, surface, &event, trace, false);
     }
 }
 
@@ -1407,6 +1669,28 @@ pub(crate) fn stamp_client_disconnect(status: u16, class: &mut String, message: 
     }
 }
 
+struct InternalCallExport {
+    event: UsageEvent,
+    emission: Option<aisix_obs::trace::TraceEmission>,
+    facts: Option<Arc<aisix_obs::SpanFacts>>,
+}
+
+impl InternalCallExport {
+    fn deliver(
+        self,
+        fan_out: &aisix_obs::OtlpHttpFanOut,
+        exporters: &[Arc<ResourceEntry<aisix_core::ObservabilityExporter>>],
+    ) {
+        fan_out.fan_out(
+            &self.event,
+            None,
+            self.emission.as_ref(),
+            self.facts.as_ref(),
+            exporters.iter().map(|e| &e.value),
+        );
+    }
+}
+
 /// Emit the child usage events of the internal calls this request made
 /// ([`crate::attribution::InternalCall`]), each carrying `parent`'s request
 /// id, trace id and caller identity.
@@ -1422,14 +1706,17 @@ fn emit_internal_calls(
     surface: Surface,
     parent: &UsageEvent,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
-) {
+    defer_export: bool,
+) -> Vec<InternalCallExport> {
     let calls = crate::attribution::take_internal_calls();
+    let mut deferred = Vec::new();
     if calls.is_empty() {
-        return;
+        return deferred;
     }
     let exporters = live_exporters(state, snap);
     for mut call in calls {
         let provider_key_id = std::mem::take(&mut call.provider_key_id);
+        let attributable = call.dispatched && !call.caller_credential;
         // Each child is a span of the request's own trace, under its SERVER span.
         let emission = trace.map(|bundle| {
             bundle.internal_call_emission(
@@ -1439,6 +1726,15 @@ fn emit_internal_calls(
         });
         let pk = ResolvedPk::resolve(snap, &provider_key_id);
         let mut event = internal_call_event(call, parent);
+        if attributable {
+            event.provider_key_id = provider_key_id.clone();
+        } else {
+            event.resource_tags.provider_key.clear();
+        }
+        if event.internal_call_purpose == Some(aisix_obs::InternalCallPurpose::HeadroomRedrive) {
+            event.drop_total_beside_estimate();
+            stamp_resource_tags(state, snap, &mut event);
+        }
         apply_pk_telemetry(&mut event, &pk);
         let model = usage_event_model_label(snap, &event.requested_model);
         state.usage_sink.try_emit(
@@ -1465,14 +1761,18 @@ fn emit_internal_calls(
                     ..Default::default()
                 })
             });
-        state.otlp_fan_out.fan_out(
-            &event,
-            None,
-            emission.as_ref(),
-            facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
-        );
+        let export = InternalCallExport {
+            event,
+            emission,
+            facts,
+        };
+        if defer_export {
+            deferred.push(export);
+        } else {
+            export.deliver(&state.otlp_fan_out, &exporters);
+        }
     }
+    deferred
 }
 
 /// The child event of `call`: the call's own model, tokens and outcome,
@@ -1510,6 +1810,7 @@ fn internal_call_event(
         internal_call_purpose: call.purpose,
         operation: call.operation.to_string(),
         request_id: parent.request_id.clone(),
+        usage_request: parent.usage_request.clone(),
         trace_id: parent.trace_id.clone(),
         requested_model_id: call.model_id.clone(),
         model_id: call.model_id,
@@ -1543,12 +1844,81 @@ fn internal_call_event(
         ..Default::default()
     };
     event.occurred_at = completed_at;
+    event.resource_tags.requested_model = call.model_tags.clone();
+    event.resource_tags.model = call.model_tags;
+    event.resource_tags.provider_key = call.provider_key_tags;
+    if let Some(headroom) = call.headroom {
+        event.requested_model_id = headroom.requested_model_id;
+        event.route_target_model_id = headroom.route_target_model_id;
+        event.service_tier = headroom.service_tier;
+        headroom.accounting.apply(&mut event);
+    }
     event
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{Body, Bytes};
+
+    #[tokio::test]
+    async fn rejected_request_capture_stops_at_the_smaller_cap() {
+        for (export_cap, body_limit) in [(4, 8), (8, 4)] {
+            let frames = [
+                Ok::<_, std::io::Error>(Bytes::from_static(b"abc")),
+                Ok(Bytes::from_static(b"def")),
+            ];
+            let body = Body::from_stream(futures::stream::iter(frames));
+            let captured = capture_rejected_request_body(body, export_cap, body_limit)
+                .await
+                .unwrap();
+            assert_eq!(captured.prompt, "abcd");
+            assert!(captured.prompt_truncated);
+            assert!(captured.truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_request_capture_distinguishes_end_from_a_read_failure() {
+        let complete = capture_rejected_request_body(Body::from("abcd"), 4, 8)
+            .await
+            .unwrap();
+        assert_eq!(complete.prompt, "abcd");
+        assert!(!complete.prompt_truncated);
+        assert!(!complete.truncated);
+
+        let frames = [
+            Ok(Bytes::from_static(b"ab")),
+            Err(std::io::Error::other("request body interrupted")),
+        ];
+        let body = Body::from_stream(futures::stream::iter(frames));
+        let partial = capture_rejected_request_body(body, 4, 8).await.unwrap();
+        assert_eq!(partial.prompt, "ab");
+        assert!(partial.prompt_truncated);
+        assert!(partial.truncated);
+        assert!(capture_rejected_request_body(Body::empty(), 4, 8)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_request_capture_keeps_a_prefix_when_the_body_stalls() {
+        use futures::StreamExt;
+
+        let frames = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"ab"))])
+            .chain(futures::stream::pending());
+        let body = Body::from_stream(frames);
+        let captured = tokio::time::timeout(
+            crate::REJECTED_BODY_READ_TIMEOUT + std::time::Duration::from_secs(1),
+            capture_rejected_request_body(body, 4, 8),
+        )
+        .await
+        .expect("capture ends within its read deadline")
+        .expect("capture keeps the bytes it has read");
+        assert_eq!(captured.prompt, "ab");
+        assert!(captured.prompt_truncated);
+        assert!(captured.truncated);
+    }
 
     /// Routes name their failures, so no request drives this fallback. It is
     /// the chokepoint's own guarantee for one that forgets, read at the sink
@@ -1586,7 +1956,7 @@ mod tests {
                 &snap,
                 crate::operation::CHAT,
                 event,
-                usage_event_labels("m", &ResolvedPk::unresolved()),
+                usage_attribution("m", &ResolvedPk::unresolved()),
                 None,
                 None,
                 true,
@@ -1651,6 +2021,7 @@ mod tests {
                     ..Default::default()
                 });
             let mut call = guard.settle();
+            call.dispatched = true;
             call.status_code = 200;
             call.prompt_tokens = 7;
             guard.record(call);
@@ -1673,7 +2044,7 @@ mod tests {
                     &snap,
                     crate::operation::CHAT,
                     event,
-                    usage_event_labels("router", &ResolvedPk::unresolved()),
+                    usage_attribution("router", &ResolvedPk::unresolved()),
                     None,
                     None,
                     terminal,
@@ -1703,6 +2074,7 @@ mod tests {
             assert_eq!(child.team_id, "team-1");
             assert_eq!(child.client_type, "codex");
             assert_eq!(child.model_id, "m-embed");
+            assert_eq!(child.provider_key_id, "pk-embed");
             assert_eq!(child.requested_model, "embed");
             assert_eq!(child.requested_model_id, "m-embed");
             assert_eq!(child.operation, "embeddings");

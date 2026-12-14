@@ -1097,6 +1097,41 @@ fn default_custom_stream_processing_mode() -> String {
 /// Provider discriminator. The kind drives which `*_config` block is
 /// expected. Serde's `tag = "kind"` keeps us honest at parse time.
 ///
+/// Connection and retrieval settings for input context compression.
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct HeadroomConfig {
+    /// HTTP(S) base URL of the Headroom service.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(regex(pattern = "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?:/[^?#]*)?$"))]
+    pub api_base: String,
+    /// Optional bearer token sent to the Headroom service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub api_key: Option<String>,
+    /// Maximum time in milliseconds for each Headroom call.
+    #[serde(default = "default_headroom_timeout_ms")]
+    #[schemars(range(min = 1, max = 4_294_967_295u32))]
+    pub timeout_ms: u32,
+    /// Permit the gateway to retrieve compressed context during buffered generation.
+    /// Route both halves of each turn to the same Headroom replica. Disable retrieval
+    /// when the Headroom deployment cannot guarantee affinity within a turn.
+    #[serde(default = "default_enabled")]
+    pub ccr_retrieval: bool,
+}
+
+impl std::fmt::Debug for HeadroomConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadroomConfig")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("ccr_retrieval", &self.ccr_retrieval)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_headroom_timeout_ms() -> u32 {
+    60_000
+}
+
 /// The per-kind configs deliberately carry no `#[serde(deny_unknown_fields)]`:
 /// `Guardrail` flattens this enum, so a type-level guard here also applies to
 /// the etcd loader, which deserialises the same types — and a guardrail row
@@ -1162,6 +1197,8 @@ pub enum GuardrailKind {
     /// protocol. The script can allow, block, or rewrite content. Applies
     /// on input, output, or both, including streaming output.
     Custom(CustomConfig),
+    /// Input context compression through a customer-operated Headroom service.
+    Headroom(HeadroomConfig),
 }
 
 impl GuardrailKind {
@@ -1183,6 +1220,7 @@ impl GuardrailKind {
             GuardrailKind::Presidio(_) => "presidio",
             GuardrailKind::Semantic(_) => "semantic",
             GuardrailKind::Custom(_) => "custom",
+            GuardrailKind::Headroom(_) => "headroom",
         }
     }
 }
@@ -1600,6 +1638,34 @@ pub enum GuardrailScopeType {
     PassthroughRoute,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct GuardrailModelTag {
+    #[schemars(regex(pattern = r"^[a-z][a-z0-9_]{0,62}$"))]
+    pub key: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailExclusionScope {
+    ApiKey,
+    Model,
+    ModelTag,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct GuardrailExclusion {
+    pub scope_type: GuardrailExclusionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tag: Option<GuardrailModelTag>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
 /// Guardrail attachment that scopes one guardrail to an environment, model,
 /// MCP server, caller API key, or team. AISIX loads attachments with the
 /// guardrail definitions and uses `scope_type` plus `scope_id` to decide which
@@ -1617,6 +1683,17 @@ pub struct GuardrailAttachment {
     /// team / passthrough_route). `None` when `scope_type` is `Env`
     /// (applies to all requests).
     pub scope_id: Option<String>,
+
+    /// Apply this guardrail when the addressed model entry has this tag.
+    /// The attachment uses the environment scope envelope for compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tag: Option<GuardrailModelTag>,
+
+    /// Exclude matching requests from this guardrail regardless of which
+    /// positive attachments match. The enclosing environment attachment is
+    /// disabled so gateways that ignore exclusions skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion: Option<GuardrailExclusion>,
 
     /// Higher number = higher precedence. When the same guardrail appears
     /// via multiple matching scopes, the highest-priority attachment wins

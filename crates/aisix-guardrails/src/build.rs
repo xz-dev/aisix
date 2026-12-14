@@ -24,7 +24,7 @@ use aisix_core::{ConfigStatus, IncomingRejection, SnapshotHandle};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 
-use crate::index::{GuardrailIndex, RequestContext, ScopeKind};
+use crate::index::{GuardrailIndex, IndexedGuardrail, RequestContext, ScopeKind};
 use crate::keyword::{KeywordBlocklist, KeywordRule};
 use crate::pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule};
 use crate::{
@@ -318,6 +318,7 @@ fn build_one_inner(
     embedder: &GuardrailEmbedderSlot,
 ) -> Result<Option<Arc<dyn Guardrail>>, BuildError> {
     match &row.config {
+        GuardrailKind::Headroom(_) => Ok(None),
         GuardrailKind::Keyword(cfg) => {
             if cfg.patterns.is_empty() {
                 return Ok(None);
@@ -1357,6 +1358,7 @@ fn build_index_from_snapshot_reported(
     instances: &mut GuardrailInstances,
 ) -> (GuardrailIndex, Vec<GuardrailBuildRejection>, BuildReuse) {
     let mut entries = Vec::new();
+    let mut exclusions = std::collections::HashMap::<_, Vec<_>>::new();
     let mut rejected = BTreeMap::<String, GuardrailBuildRejection>::new();
     let mut reuse = BuildReuse::default();
 
@@ -1371,6 +1373,20 @@ fn build_index_from_snapshot_reported(
 
     for attachment_arc in attachment_entries.iter() {
         let attachment = &attachment_arc.value;
+        if let Some(exclusion) = &attachment.exclusion {
+            if exclusion.enabled
+                && !attachment.enabled
+                && attachment.scope_type == GuardrailScopeType::Env
+                && attachment.scope_id.is_none()
+                && attachment.model_tag.is_none()
+            {
+                exclusions
+                    .entry(attachment.guardrail_id.clone())
+                    .or_default()
+                    .push(exclusion.clone());
+            }
+            continue;
+        }
         if !attachment.enabled {
             continue;
         }
@@ -1396,18 +1412,39 @@ fn build_index_from_snapshot_reported(
         // One instance per ROW, shared by all its attachments: `build_one`
         // reads only the row, and everything the attachment contributes
         // (scope, priority) lands on the index entry below.
-        let runtime_guardrail =
-            match instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse) {
-                Ok(Some(g)) => g,
-                Ok(None) => continue, // inert (e.g. empty keyword list)
-                Err(rejection) => {
-                    rejected.entry(gid.clone()).or_insert(rejection);
-                    continue;
+        let runtime_guardrail = match &row.config {
+            GuardrailKind::Headroom(config)
+                if row.hook_point == GuardrailHookPoint::Input
+                    && row.enforcement_mode == "block"
+                    && row.input_messages == GuardrailInputMessages::All =>
+            {
+                IndexedGuardrail::Headroom(Arc::new(aisix_gateway::headroom::Policy::new(
+                    gid,
+                    guardrail_arc.revision,
+                    &row.name,
+                    row.fail_open,
+                    config,
+                )))
+            }
+            GuardrailKind::Headroom(_) => continue,
+            _ => {
+                match instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse)
+                {
+                    Ok(Some(g)) => IndexedGuardrail::Content(g),
+                    Ok(None) => continue, // inert (e.g. empty keyword list)
+                    Err(rejection) => {
+                        rejected.entry(gid.clone()).or_insert(rejection);
+                        continue;
+                    }
                 }
-            };
+            }
+        };
 
         let scope_kind = match attachment.scope_type {
-            GuardrailScopeType::Env => ScopeKind::Env,
+            GuardrailScopeType::Env => attachment
+                .model_tag
+                .as_ref()
+                .map_or(ScopeKind::Env, |tag| ScopeKind::ModelTag(tag.clone())),
             GuardrailScopeType::Model => ScopeKind::Model,
             GuardrailScopeType::McpServer => ScopeKind::McpServer,
             GuardrailScopeType::ApiKey => ScopeKind::ApiKey,
@@ -1429,7 +1466,7 @@ fn build_index_from_snapshot_reported(
 
     instances.retain_present(guardrails);
     (
-        GuardrailIndex::from_entries(entries),
+        GuardrailIndex::from_entries(entries, exclusions),
         rejected.into_values().collect(),
         reuse,
     )
@@ -3119,6 +3156,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -3183,6 +3221,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -3230,6 +3269,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -3285,6 +3325,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "any",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "any",
             team_id: None,
@@ -3642,6 +3683,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "any-model",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "any-key",
             team_id: None,
@@ -3787,6 +3829,7 @@ mod tests {
         RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -3864,6 +3907,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -4297,6 +4341,7 @@ mod tests {
         let chain = live.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4381,6 +4426,7 @@ mod tests {
         let ctx = RequestContext {
             passthrough_route_id: "",
             model_id: "m1",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k1",
             team_id: None,
@@ -4613,6 +4659,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-A",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4664,6 +4711,7 @@ mod tests {
         let matched = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "mcp-A",
             api_key_id: "k",
             team_id: None,
@@ -4673,6 +4721,7 @@ mod tests {
         let other_server = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "",
+            model_tags: None,
             mcp_server_id: "mcp-B",
             api_key_id: "k",
             team_id: None,
@@ -4682,6 +4731,7 @@ mod tests {
         let llm = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-A",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,
@@ -4724,6 +4774,7 @@ mod tests {
         let chain = index.resolve(&RequestContext {
             passthrough_route_id: "",
             model_id: "m-OTHER",
+            model_tags: None,
             mcp_server_id: "",
             api_key_id: "k",
             team_id: None,

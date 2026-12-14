@@ -1,11 +1,69 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "BudgetCondition": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "dimension": {
+                "enum": [
+                  "api_key",
+                  "team",
+                  "member",
+                  "provider_key"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "format": "uuid"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "dimension": {
+          "oneOf": [
+            {
+              "enum": [
+                "api_key",
+                "team",
+                "member",
+                "provider_key"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^(tag|model_tag|provider_key_tag):[a-z][a-z0-9_]{0,62}$",
+              "type": "string"
+            }
+          ]
+        },
+        "operator": {
+          "$ref": "#/definitions/BudgetOperator"
+        },
+        "value": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "dimension",
+        "operator",
+        "value"
+      ],
+      "type": "object"
+    },
     "BudgetExhausted": {
       "description": "The budget is exhausted for everything it applies to.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone in standalone mode and UTC in managed mode.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
           "type": "string"
         },
         "period_start": {
@@ -30,7 +88,7 @@
       "description": "One member's share of a `team_member` budget is exhausted.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone in standalone mode and UTC in managed mode.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
           "type": "string"
         },
         "period_start": {
@@ -52,11 +110,18 @@
       ],
       "type": "object"
     },
+    "BudgetOperator": {
+      "enum": [
+        "=="
+      ],
+      "type": "string"
+    },
     "BudgetPeriod": {
       "enum": [
         "day",
         "week",
-        "month"
+        "month",
+        "quarter"
       ],
       "type": "string"
     },
@@ -141,10 +206,96 @@
         "value"
       ],
       "type": "object"
+    },
+    "ConditionalBudget": {
+      "properties": {
+        "conditions": {
+          "description": "All conditions must match. A missing dimension does not match.",
+          "items": {
+            "$ref": "#/definitions/BudgetCondition"
+          },
+          "maxItems": 16,
+          "minItems": 2,
+          "type": "array"
+        },
+        "exhausted": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BudgetExhausted"
+            }
+          ],
+          "description": "Exhaustion state for requests that satisfy the conditions."
+        }
+      },
+      "required": [
+        "conditions"
+      ],
+      "type": "object"
+    },
+    "QuarterlyBudgetState": {
+      "description": "Exhaustion state for a calendar quarter.",
+      "properties": {
+        "exhausted": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/BudgetExhausted"
+            }
+          ],
+          "description": "Set while the budget is exhausted for everything it applies to."
+        },
+        "exhausted_members": {
+          "additionalProperties": {
+            "$ref": "#/definitions/BudgetMemberExhausted"
+          },
+          "description": "Members of the team who have exhausted their own share of a `team_member` budget, keyed by member id.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ResourceTagBudget": {
+      "properties": {
+        "exhausted": {
+          "$ref": "#/definitions/BudgetExhausted"
+        },
+        "key": {
+          "pattern": "^[a-z][a-z0-9_]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ResourceTagBudgetKind"
+        },
+        "value": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "kind",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ResourceTagBudgetKind": {
+      "enum": [
+        "model",
+        "provider_key"
+      ],
+      "type": "string"
     }
   },
   "description": "A hard-stop spend cap that applies in this environment, and whether it is currently exhausted.\n\nThe document's id is the budget's id. Only hard-stop budgets are present: a budget that only warns never blocks a request, so it has no document.",
   "properties": {
+    "conditional": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ConditionalBudget"
+        }
+      ],
+      "description": "A shared spend cap for requests that match every condition. When set, this supplies the budget's match and exhaustion state in place of the scope and exhaustion fields used for older gateways."
+    },
     "exhausted": {
       "allOf": [
         {
@@ -166,7 +317,30 @@
           "$ref": "#/definitions/BudgetPeriod"
         }
       ],
-      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, and a month on the 1st at 00:00."
+      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00 on January 1, April 1, July 1, or October 1."
+    },
+    "quarterly": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/QuarterlyBudgetState"
+        }
+      ],
+      "description": "When present, selects a calendar quarter and supplies the current exhaustion state in place of the top-level marks. Conditional and resource tag budgets use their own exhaustion state."
+    },
+    "resource_tag": {
+      "anyOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResourceTagBudget"
+            }
+          ],
+          "description": "Tags on the resolved model or upstream credential. When set, this is the budget's match and exhaustion state. The organization scope is a compatibility envelope for gateways that do not read this field."
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "scope": {
       "allOf": [

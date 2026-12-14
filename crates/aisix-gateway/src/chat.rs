@@ -531,6 +531,9 @@ pub struct ChatFormat {
     /// who asked, for a target that returns thoughts only on request.
     #[serde(skip)]
     pub thoughts_requested: bool,
+    /// The gateway decoded this request from another API protocol.
+    #[serde(skip)]
+    pub translated_from_other_api: bool,
 }
 
 /// Whether a `reasoning_effort` or `reasoning.effort` value, as the caller
@@ -555,6 +558,7 @@ impl ChatFormat {
             top_k: None,
             thinking_budget_tokens: None,
             thoughts_requested: false,
+            translated_from_other_api: false,
         }
     }
 
@@ -787,18 +791,36 @@ impl CacheCreationTtl {
             return Self::NONE;
         };
         let count = |key: &str| {
-            Some(
-                split
-                    .get(key)
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
-            )
+            split
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
         };
         Self {
             cache_creation_5m_tokens: count("ephemeral_5m_input_tokens"),
             cache_creation_1h_tokens: count("ephemeral_1h_input_tokens"),
             ..Self::NONE
         }
+    }
+
+    pub fn anthropic_details(self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("ephemeral_5m_input_tokens", self.cache_creation_5m_tokens),
+            ("ephemeral_1h_input_tokens", self.cache_creation_1h_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| count.map(|n| (key.to_owned(), n.into())))
+        .collect()
+    }
+
+    pub fn openai_cache_write_details(self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("ttl_30m_tokens", self.cache_write_30m_tokens),
+            ("ttl_12h_tokens", self.cache_write_12h_tokens),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| count.map(|n| (key.to_owned(), n.into())))
+        .collect()
     }
 
     /// Bedrock Converse `cacheDetails[]`, given as `(ttl, inputTokens)`
@@ -1931,6 +1953,7 @@ mod tests {
     #[test]
     fn chat_format_round_trips_through_json() {
         let f = ChatFormat {
+            translated_from_other_api: true,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -1949,6 +1972,8 @@ mod tests {
 
         let json = serde_json::to_string(&f).unwrap();
         let back: ChatFormat = serde_json::from_str(&json).unwrap();
+        assert!(!json.contains("translated_from_other_api"));
+        assert!(!back.translated_from_other_api);
         assert_eq!(back.model, "my-gpt4");
         assert_eq!(back.messages.len(), 2);
         assert_eq!(back.temperature, Some(0.2));
@@ -2386,6 +2411,13 @@ mod tests {
         );
         assert!(CacheCreationTtl::from_anthropic(None).is_empty());
         assert!(CacheCreationTtl::from_anthropic(Some(&serde_json::Value::Null)).is_empty());
+        let short_only = serde_json::json!({"ephemeral_5m_input_tokens": 0});
+        assert_eq!(
+            serde_json::Value::Object(
+                CacheCreationTtl::from_anthropic(Some(&short_only)).anthropic_details()
+            ),
+            short_only
+        );
 
         assert_eq!(
             CacheCreationTtl::from_converse_details([("5m", 20), ("1h", 300)], 320),

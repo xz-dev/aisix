@@ -19,6 +19,7 @@
 //! point at a private deployment / VPC endpoint.
 
 use aisix_gateway::aws_auth::{AssumeRole, AwsAuth, AwsAuthMode, AwsAuthSpec};
+use aisix_gateway::instructions;
 use aisix_gateway::structured_output::{
     response_into_fake_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
 };
@@ -634,7 +635,13 @@ pub(crate) fn auth_headers(
         headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         aws_sigv4::http_request::SignableBody::Bytes(body),
     )
-    .map_err(|e| BridgeError::InvalidUpstreamConfig(format!("bedrock endpoint {url:?}: {e}")))?;
+    .map_err(|e| {
+        BridgeError::invalid_upstream_endpoint(
+            "bedrock endpoint URL is invalid",
+            url,
+            Some(&e.to_string()),
+        )
+    })?;
     let (instructions, _) = aws_sigv4::http_request::sign(signable, &params)
         .map_err(|e| BridgeError::Config(format!("bedrock: sign request: {e}")))?
         .into_parts();
@@ -1235,6 +1242,42 @@ impl Bridge for BedrockBridge {
             .map(|stream| legacy.reply_stream(stream))
     }
 
+    async fn rerank(
+        &self,
+        request: &serde_json::Value,
+        ctx: &BridgeContext,
+    ) -> Result<bytes::Bytes, BridgeError> {
+        let model_id = upstream_model(ctx)?;
+        validate_model_id_chars(model_id)?;
+        if !strip_region_prefix(capability_id(model_id)).starts_with("cohere.rerank-") {
+            return Err(BridgeError::InvalidRequest(
+                "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
+            ));
+        }
+        let mut body = aisix_provider_openai::cohere::native_rerank_body(
+            request,
+            ctx.provider_key.request.as_ref(),
+        );
+        // InvokeModel selects the model in the URL and takes the Cohere
+        // version as a number in the JSON body.
+        // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
+        body["api_version"] = 2.into();
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?;
+        let client = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now();
+        let response = client
+            .invoke_model()
+            .model_id(model_id)
+            .content_type("application/json")
+            .accept("application/json")
+            .body(Blob::new(body))
+            .send()
+            .await
+            .map_err(|e| crate::errors::sdk_error(e, started, ctx.deadline))?;
+        Ok(bytes::Bytes::from(response.body.into_inner()))
+    }
+
     /// Native Bedrock embeddings (#723), LiteLLM `litellm/llms/bedrock/embed/`
     /// parity: `amazon.titan-embed-*` (Titan G1/V2 — the model embeds ONE
     /// text per InvokeModel, so batch inputs loop; LiteLLM iterates the
@@ -1284,7 +1327,9 @@ impl Bridge for BedrockBridge {
                     .await
                     .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
                 let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                    .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                    .map_err(|e| {
+                        BridgeError::upstream_json_decode("Bedrock Titan embedding response", &e)
+                    })?;
                 if let Some(token_count) = parsed.input_text_token_count {
                     prompt_tokens += token_count;
                 } else {
@@ -1307,9 +1352,21 @@ impl Bridge for BedrockBridge {
                 embedding_types: Option<serde_json::Value>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 output_dimension: Option<u32>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                truncate: Option<&'a serde_json::Value>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                max_tokens: Option<&'a serde_json::Value>,
             }
-            // `encoding_format` names the embedding type when the caller
-            // gave no `embedding_types`; base64 is served from floats.
+            // Encode float32 vectors for the standard API and preserve
+            // requests for other native vector representations.
+            // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
+            let encode_base64 = req.encoding_format.as_deref() == Some("base64")
+                && req.embedding_types.as_ref().is_none_or(|types| {
+                    types
+                        .as_array()
+                        .is_some_and(|types| types.as_slice() == ["float"])
+                });
+            let embed_v4 = base_id.contains("embed-v4");
             let embedding_types = req.embedding_types.clone().or_else(|| {
                 req.encoding_format.as_deref().map(|f| {
                     let f = if f == "base64" { "float" } else { f };
@@ -1323,7 +1380,9 @@ impl Bridge for BedrockBridge {
                     input_type: req.input_type.as_deref().unwrap_or("search_document"),
                     embedding_types,
                     // Embed v4 takes a vector length; v3 has a fixed one.
-                    output_dimension: req.dimensions.filter(|_| base_id.contains("embed-v4")),
+                    output_dimension: req.dimensions.filter(|_| embed_v4),
+                    truncate: req.extra.get("truncate"),
+                    max_tokens: req.extra.get("max_tokens").filter(|_| embed_v4),
                 })
                 .map_err(|e| BridgeError::Config(format!("serialize Cohere embed body: {e}")))?,
             );
@@ -1337,12 +1396,23 @@ impl Bridge for BedrockBridge {
                 .await
                 .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
             let parsed: CohereEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                .map_err(|e| {
+                    BridgeError::upstream_json_decode("Bedrock Cohere embedding response", &e)
+                })?;
             for (i, values) in parsed.embeddings.into_vectors().into_iter().enumerate() {
+                let embedding = if encode_base64 {
+                    let bytes: Vec<_> = values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    EmbeddingVector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+                } else {
+                    EmbeddingVector::Float(values)
+                };
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding: EmbeddingVector::Float(values),
+                    embedding,
                 });
             }
             // Cohere reports billed tokens under `meta.billed_units` when it
@@ -1520,7 +1590,7 @@ impl BedrockBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body_bytes = {
-            let (system, messages) = split_system_with(&req, urls, &fetched)
+            let (system, messages) = split_system_with(&req, Some(anthropic_model), urls, &fetched)
                 .map_err(|e| BridgeError::InvalidRequest(format!("{e}")))?;
             let mut anthropic_req = build_request(&req, anthropic_model, system, messages, false)?;
             apply_auto_prompt_caching(&mut anthropic_req, &ctx.model);
@@ -1544,14 +1614,20 @@ impl BedrockBridge {
                     serde_json::Value::String(BEDROCK_ANTHROPIC_VERSION.to_string()),
                 );
             }
-            Vec::from(aisix_gateway::json_body(&body_value).map_err(|e| {
+            aisix_gateway::json_body(&body_value).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body bytes: {e}"))
-            })?)
+            })?
         };
 
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let body_bytes = aisix_gateway::headroom::marker_free_body(
+            aisix_gateway::headroom::Wire::Messages,
+            upstream_id,
+            body_bytes,
+        )
+        .await?;
         let started = Instant::now();
         let deadline = ctx.deadline;
         let mut call = client
@@ -1559,7 +1635,7 @@ impl BedrockBridge {
             .model_id(upstream_id)
             .content_type("application/json")
             .accept("application/json")
-            .body(Blob::new(body_bytes));
+            .body(Blob::new(Vec::from(body_bytes)));
         // InvokeModel takes the Bedrock-native blocks as request headers.
         if let Some(g) = native.guardrail.as_ref() {
             let field = |k: &str| g.get(k).and_then(|v| v.as_str()).map(str::to_string);
@@ -1587,7 +1663,7 @@ impl BedrockBridge {
             .to_string();
 
         let parsed: AnthropicResponse = serde_json::from_slice(resp.body().as_ref())
-            .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+            .map_err(|e| BridgeError::upstream_json_decode("Bedrock Anthropic response", &e))?;
         let mut chat = response_into_chat_response(parsed);
         if chat.id.is_empty() {
             chat.id = request_id;
@@ -1692,7 +1768,7 @@ impl BedrockBridge {
             _ => None,
         };
         let tool_config = build_tool_config(&req, json_tool_schema, publisher, upstream_id)?;
-        let parts = ConverseParts::build(
+        let mut parts = ConverseParts::build(
             &req,
             upstream_id,
             &fetched,
@@ -1700,6 +1776,7 @@ impl BedrockBridge {
             native.guardrail.is_some(),
             ctx,
         )?;
+        parts.compress(upstream_id).await?;
 
         let started = Instant::now();
         let deadline = ctx.deadline;
@@ -1791,7 +1868,7 @@ impl BedrockBridge {
         // `chat_stream` diverts the tool route before it gets here,
         // because a tool call cannot be streamed before it is complete.
         let tool_config = build_tool_config(&req, None, publisher, upstream_id)?;
-        let parts = ConverseParts::build(
+        let mut parts = ConverseParts::build(
             &req,
             upstream_id,
             &fetched,
@@ -1799,6 +1876,7 @@ impl BedrockBridge {
             native.guardrail.is_some(),
             ctx,
         )?;
+        parts.compress(upstream_id).await?;
 
         let started = Instant::now();
         let deadline = ctx.deadline;
@@ -1897,6 +1975,72 @@ struct ConverseParts {
 }
 
 impl ConverseParts {
+    async fn compress(&mut self, model: &str) -> Result<(), BridgeError> {
+        use aisix_gateway::headroom;
+        use serde_json::{json, Value};
+        if !headroom::is_active() {
+            return Ok(());
+        }
+        // Project just the textual slots and tool/cache structure. The SDK
+        // serializes and signs the original typed request with these slots
+        // updated, keeping media and other blocks in their original forms.
+        let messages = self
+            .messages
+            .iter()
+            .map(|row| {
+                let content = row
+                    .content()
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text(text) => json!({"text": text}),
+                        ContentBlock::ToolUse(tool) => json!({"toolUse": {
+                            "toolUseId": tool.tool_use_id(), "name": tool.name(),
+                        }}),
+                        ContentBlock::ToolResult(tool) => json!({"toolResult": {
+                            "toolUseId": tool.tool_use_id(),
+                            "content": tool.content().iter().map(|part| match part {
+                                ToolResultContentBlock::Text(text) => json!({"text": text}),
+                                _ => json!({}),
+                            }).collect::<Vec<_>>(),
+                        }}),
+                        ContentBlock::CachePoint(_) => json!({"cachePoint": {}}),
+                        _ => json!({}),
+                    })
+                    .collect::<Vec<_>>();
+                json!({"role": row.role().as_str(), "content": content})
+            })
+            .collect::<Vec<_>>();
+        let projected = json!({"messages": messages});
+        let body = aisix_gateway::json_body(&projected)
+            .map_err(|_| BridgeError::Config("could not encode Converse context".into()))?;
+        let body = headroom::marker_free_body(headroom::Wire::Converse, model, body).await?;
+        let compressed: Value = serde_json::from_slice(&body)
+            .map_err(|_| BridgeError::Config("could not decode Converse context".into()))?;
+        for (i, message) in self.messages.iter_mut().enumerate() {
+            for (j, block) in message.content.iter_mut().enumerate() {
+                let from = &compressed["messages"][i]["content"][j];
+                match block {
+                    ContentBlock::Text(text) => {
+                        if let Some(value) = from["text"].as_str() {
+                            *text = value.to_owned();
+                        }
+                    }
+                    ContentBlock::ToolResult(tool) => {
+                        for (k, part) in tool.content.iter_mut().enumerate() {
+                            if let (ToolResultContentBlock::Text(text), Some(value)) =
+                                (part, from["toolResult"]["content"][k]["text"].as_str())
+                            {
+                                *text = value.to_owned();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         req: &ChatFormat,
         upstream_id: &str,
@@ -1967,24 +2111,43 @@ fn build_converse_inputs(
 ) -> Result<(Vec<SystemContentBlock>, Vec<BedrockMessage>), BridgeError> {
     let claude = publisher == Some(BedrockPublisher::Anthropic);
     let cache = CachePoints::for_publisher(publisher);
-    let mut systems: Vec<SystemContentBlock> = Vec::new();
+    let (prefix, conversation) = instructions::split_leading(&req.messages);
+    let mut systems = Vec::new();
+    for msg in prefix {
+        let before = systems.len();
+        if marked_text_parts(msg, cache).is_some() {
+            for (text, point) in converse_instruction_parts(msg, cache) {
+                systems.push(SystemContentBlock::Text(text.to_string()));
+                if let Some(point) = point {
+                    systems.push(SystemContentBlock::CachePoint(point));
+                }
+            }
+        } else {
+            let text = msg.content_str();
+            if !text.trim().is_empty() {
+                systems.push(SystemContentBlock::Text(text.into_owned()));
+            }
+        }
+        if let Some(point) = cache.point(message_cache_control(msg)) {
+            if systems.len() > before && matches!(systems.last(), Some(SystemContentBlock::Text(_)))
+            {
+                systems.push(SystemContentBlock::CachePoint(point));
+            }
+        }
+    }
     let mut messages: Vec<BedrockMessage> = Vec::new();
-    // #560: buffer for coalescing consecutive `role:"tool"` results
-    // (parallel tool calls) into ONE Converse user message — Converse
-    // rejects two consecutive user messages.
+    // Parallel tool calls return in one Converse user message.
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
 
-    for (index, msg) in req.messages.iter().enumerate() {
-        // Converse has no slot for replayed reasoning, and a turn that
-        // holds only that would become a blank text block, which Converse
-        // rejects. Skipped before the flush below, so tool results on
-        // either side of it still coalesce as if it were not there.
-        if msg.is_reasoning_only() {
-            continue;
-        }
-        // Flush buffered tool results as one user message before any
-        // non-tool message opens.
-        if !matches!(msg.role, Role::Tool) && !pending_tool_results.is_empty() {
+    // Converse has no slot for replayed reasoning, so skip reasoning-only
+    // turns before grouping adjacent tool results.
+    let conversation = conversation
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| !msg.is_reasoning_only());
+    for (index, msg) in instructions::tool_results_first(conversation) {
+        let index = prefix.len() + index;
+        if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
             messages.push(build_message(
                 ConversationRole::User,
                 std::mem::take(&mut pending_tool_results),
@@ -1992,33 +2155,19 @@ fn build_converse_inputs(
         }
         match msg.role {
             Role::System | Role::Developer => {
-                let before = systems.len();
-                match marked_text_parts(msg, cache) {
-                    Some(parts) => {
-                        for part in parts {
-                            if let Some(text) = part_text(part) {
-                                systems.push(SystemContentBlock::Text(text.to_string()));
-                            }
-                            if let Some(point) = cache.point(part.get("cache_control")) {
-                                if matches!(systems.last(), Some(SystemContentBlock::Text(_))) {
-                                    systems.push(SystemContentBlock::CachePoint(point));
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let content = msg.content_str();
-                        if !content.is_empty() {
-                            systems.push(SystemContentBlock::Text(content.to_string()));
-                        }
+                let mut blocks = Vec::new();
+                for (text, point) in converse_instruction_parts(msg, cache) {
+                    blocks.push(ContentBlock::Text(text.to_string()));
+                    if let Some(point) = point {
+                        blocks.push(ContentBlock::CachePoint(point));
                     }
                 }
-                if let Some(point) = cache.point(message_cache_control(msg)) {
-                    if systems.len() > before
-                        && matches!(systems.last(), Some(SystemContentBlock::Text(_)))
-                    {
-                        systems.push(SystemContentBlock::CachePoint(point));
-                    }
+                instructions::annotate_user(&mut blocks, |text| {
+                    ContentBlock::Text(text.to_string())
+                });
+                if !blocks.is_empty() {
+                    mark_end_of_turn(&mut blocks, cache, msg);
+                    messages.push(build_message(ConversationRole::User, blocks)?);
                 }
             }
             Role::User => {
@@ -2074,6 +2223,15 @@ fn build_converse_inputs(
         inject_cache_points(&mut systems, &mut messages, cache, ttl)?;
     }
     Ok((systems, messages))
+}
+
+fn converse_instruction_parts(
+    message: &ChatMessage,
+    cache: CachePoints,
+) -> impl Iterator<Item = (&str, Option<CachePointBlock>)> {
+    instructions::text_parts(message)
+        .filter(|(text, _)| !text.trim().is_empty())
+        .map(move |(text, part)| (text, cache.point(part.and_then(|p| p.get("cache_control")))))
 }
 
 /// Which Converse prompt-cache checkpoints a publisher's models take
@@ -3044,7 +3202,7 @@ fn map_converse_stream_event_error(
     e: SdkError<ConverseStreamOutputError, aws_smithy_types::event_stream::RawMessage>,
 ) -> BridgeError {
     let Some(svc) = e.as_service_error() else {
-        return BridgeError::Transport(format!("bedrock converse-stream: {e}"));
+        return crate::errors::stream_transport_error("converse-stream", &e);
     };
     let status: Option<u16> = match svc {
         ConverseStreamOutputError::InternalServerException(_) => Some(500),

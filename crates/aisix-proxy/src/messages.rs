@@ -50,7 +50,7 @@ use futures::{Stream, StreamExt};
 use serde_json::Value;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
-    RoutingTelemetry,
+    RoutingTelemetry, StreamFailure,
 };
 use crate::auth::AuthenticatedKey;
 use crate::chat::sanitize_tag;
@@ -126,7 +126,7 @@ pub async fn messages(
     // One snapshot for the whole request (#941): the handle this already
     // loaded to resolve the model now also serves dispatch, the terminal
     // metric emits and the usage events, instead of each loading its own.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let model_id = crate::model_resolve::resolve_model(&snapshot, &model_name)
         .map(|e| e.id.clone())
         .unwrap_or_default();
@@ -566,6 +566,8 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
 
     // #448 (#22): /v1/messages must run input guardrails like
     // /v1/chat/completions — previously prompts reached the upstream without
@@ -580,6 +582,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -587,6 +590,7 @@ async fn dispatch(
     // Arc so the chain can be cloned into the streaming-response body
     // (which outlives this handler) for end-of-stream output guardrails.
     let resolved_chain = std::sync::Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
+    let headroom = crate::headroom::policy(&resolved_chain, client);
     // Surface the applied `{kind, hook}` set to the caller so the telemetry
     // event records which guardrails governed the request even when the input
     // check below blocks it (#379 / closes the anthropic gap in #519).
@@ -713,11 +717,7 @@ async fn dispatch(
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
-    // `Option` so the winning streaming attempt can `take()` the reservation
-    // and carry it into the end-of-stream guard (#688); non-streaming / failed
-    // attempts leave it in place for the post-dispatch commit or a retry.
-    let mut reservation =
-        Some(crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?);
+    let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
 
     // Resolve the attempt list. For a Model Group (routing model) this
     // walks `routing.targets` and health-filters them; for a direct
@@ -725,12 +725,14 @@ async fn dispatch(
     // so both endpoints dispatch Model Groups identically (#471).
     // A semantic router picks its target here (classifying the newest user
     // text), shared with /v1/chat/completions.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let budget_gate = crate::budget::gate(state, snapshot)
+        .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
         &model_name,
         &model_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::anthropic_prompt(body, blocks),
         crate::routing::RoutingRequest {
@@ -741,6 +743,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -748,14 +751,13 @@ async fn dispatch(
             create_pins: true,
         },
     )
-    .await?;
-    plan.reserve_group(
-        state,
-        snapshot,
-        auth,
-        reservation.get_or_insert_with(Default::default),
-    )
-    .await?;
+    .await;
+    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    plan.reserve_group(state, snapshot, auth, &mut reservation)
+        .await?;
+    // The winning streaming attempt takes the reservation into its
+    // end-of-stream guard. Buffered responses commit it after dispatch.
+    let mut reservation = Some(reservation);
     let attempt_models = &plan.attempts;
 
     let retry_on_429 = plan.retry_on_429(&model_entry.value);
@@ -780,7 +782,11 @@ async fn dispatch(
     // record (#655).
     let n = attempt_models.len();
     let mut last_err: Option<ProxyError> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&model_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&model_entry),
+        &model_name,
+        crate::dispatch::CredentialSurface::Messages,
+    );
     'targets: for (i, target) in attempt_models.iter().enumerate() {
         let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
@@ -815,11 +821,12 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (idx, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &target.model.display_name,
                 target_model: &target_model,
                 model_id: &target.id,
-            });
+            };
+            let (idx, kind) = routing.begin_attempt(attempt_target);
             // Reserve THIS target's own model rate-limit layers before
             // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
             // 429 attempt and move on to the remaining targets in strategy
@@ -834,56 +841,64 @@ async fn dispatch(
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: idx,
-                            kind,
-                            target_model,
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (idx, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;
                 }
             };
             let attempt_started = Instant::now();
-            match dispatch_to_target(
+            let compression = crate::headroom::Attempt {
                 state,
                 snapshot,
-                body,
-                target,
-                timeouts,
-                &model_name,
-                request_id,
-                started,
-                attempt_started,
-                &auth.entry.id,
-                &crate::request_metrics::Owned::from_auth(auth),
-                resolved_chain.clone(),
                 client,
-                AttemptInfo {
-                    index: idx,
-                    kind: kind.to_string(),
-                    model: target_model.clone(),
-                    ..Default::default()
-                },
-                &mut reservation,
-                &mut member_reservation,
-                redactions_out.clone(),
-                monitor_hits_out.clone(),
+                auth,
+                target_gate: &target_gate,
+                model: &target.model,
+                model_id: &target.id,
+                provider_key_id: &pk_id,
+                reservations: [reservation.as_ref(), member_reservation.as_ref()],
+                streaming: body["stream"] == true,
+            }
+            .bind(headroom.as_ref());
+            match crate::headroom::scope(
+                compression,
+                dispatch_to_target(
+                    state,
+                    snapshot,
+                    body,
+                    target,
+                    timeouts,
+                    &model_name,
+                    request_id,
+                    started,
+                    attempt_started,
+                    &auth.entry.id,
+                    &crate::request_metrics::Owned::from_auth(auth),
+                    resolved_chain.clone(),
+                    client,
+                    AttemptInfo {
+                        index: idx,
+                        kind: kind.to_string(),
+                        model: target_model.clone(),
+                        ..Default::default()
+                    },
+                    &mut reservation,
+                    &mut member_reservation,
+                    redactions_out.clone(),
+                    monitor_hits_out.clone(),
+                ),
             )
             .await
             {
@@ -1347,7 +1362,8 @@ async fn anthropic_passthrough_dispatch(
             aisix_gateway::apply_request_headers(
                 &mut headers,
                 &crate::dispatch::upstream_header_ctx(pk_value, pk_id, model, model_id, client_ctx),
-            );
+            )
+            .note_auth_source("x-api-key");
             forward_client_anthropic_beta(&mut headers, client_ctx);
 
             let client = crate::http_client::client_for(pk_value.upstream_connection().as_ref());
@@ -1364,21 +1380,24 @@ async fn anthropic_passthrough_dispatch(
                     req_builder = req_builder.timeout(d);
                 }
             }
-            let upstream_resp = crate::stream_timeout::send_with_deadline(
+            let outbound = aisix_gateway::headroom::prepare(
                 req_builder,
-                connect_deadline,
-                send_started,
+                aisix_gateway::headroom::Wire::Messages,
+                &upstream_model,
             )
-            .await
-            .map_err(|be| {
-                crate::cooldown::note_failure(
-                    &state.runtime_status,
-                    model_id,
-                    model.cooldown.as_ref(),
-                    be,
-                )
-            })
-            .map_err(ProxyError::Bridge)?;
+            .await?;
+            let upstream_resp =
+                crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
+                    .await
+                    .map_err(|be| {
+                        crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            model_id,
+                            model.cooldown.as_ref(),
+                            be,
+                        )
+                    })
+                    .map_err(ProxyError::Bridge)?;
 
             let status = upstream_resp.status();
 
@@ -1490,7 +1509,7 @@ async fn anthropic_passthrough_dispatch(
     if is_stream {
         // For SSE streaming: pass through the response body as a streaming
         // `text/event-stream` response.
-        let (content_type, upstream_bytes) = answer.into_sse();
+        let (content_type, upstream_bytes, native_failure) = answer.into_sse();
         // #554: enforce the per-chunk read timeout on the forwarded bytes.
         // When a `stream_timeout` is configured, peek the first byte so a
         // slow/erroring first token fails over (the caller loops to the next
@@ -1619,11 +1638,14 @@ async fn anthropic_passthrough_dispatch(
         // reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::AnthropicWire(body_bytes.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::AnthropicWire(body_bytes.clone())
+            }),
         );
         let parsed_stream = build_anthropic_passthrough_stream(
             body_stream,
             read_timeout,
+            native_failure,
             started,
             attempt_started,
             stream_guardrail,
@@ -1983,6 +2005,7 @@ async fn anthropic_passthrough_dispatch(
             )))
         });
 
+        crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json_body);
         Ok(DispatchOutcome {
             response: Json(json_body).into_response(),
             provider_label,
@@ -2039,16 +2062,14 @@ enum Upstream {
     Native(aisix_gateway::NativeMessages),
 }
 
+type AnthropicSseStream = futures::stream::BoxStream<'static, reqwest::Result<Bytes>>;
+type NativeFailure = Arc<OnceLock<StreamFailure>>;
+
 impl Upstream {
     /// The SSE body and the content type to answer it under. A platform
     /// stream's transport failure becomes an Anthropic `error` frame — the
     /// stream it interrupts is already committed.
-    fn into_sse(
-        self,
-    ) -> (
-        HeaderValue,
-        std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    ) {
+    fn into_sse(self) -> (HeaderValue, AnthropicSseStream, Option<NativeFailure>) {
         let sse = HeaderValue::from_static("text/event-stream");
         match self {
             Self::Http(resp) => {
@@ -2057,25 +2078,32 @@ impl Upstream {
                     .get(axum::http::header::CONTENT_TYPE)
                     .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
                     .unwrap_or(sse);
-                (ct, Box::pin(aisix_gateway::upstream_sse_stream(resp)))
+                (ct, Box::pin(aisix_gateway::upstream_sse_stream(resp)), None)
             }
             Self::Native(aisix_gateway::NativeMessages::Stream(frames)) => {
+                let failure = Arc::new(OnceLock::new());
+                let native_failure = Arc::clone(&failure);
                 let frames = async_stream::stream! {
                     futures::pin_mut!(frames);
                     while let Some(item) = frames.next().await {
                         match item {
                             Ok(bytes) => yield Ok(bytes),
                             Err(e) => {
+                                let _ = native_failure.set(StreamFailure::from_bridge(&e));
+                                let message = match &e {
+                                    aisix_gateway::BridgeError::Transport(_) => "upstream stream failed".to_owned(),
+                                    other => other.stream_frame_message(),
+                                };
                                 yield Ok(aisix_provider_anthropic::platform::error_frame(
                                     "api_error",
-                                    &e.stream_frame_message(),
+                                    &message,
                                 ));
                                 break;
                             }
                         }
                     }
                 };
-                (sse, Box::pin(frames))
+                (sse, Box::pin(frames), Some(failure))
             }
             Self::Native(aisix_gateway::NativeMessages::Json(_)) => {
                 unreachable!("a JSON answer takes the buffered branch")
@@ -2125,7 +2153,7 @@ async fn fill_missing_anthropic_metrics(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::token_estimate::PromptInput::Anthropic(prompt()),
+        crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::Anthropic(prompt())),
     );
     let filled = crate::token_estimate::fill_missing_recorded(
         est,
@@ -2172,7 +2200,7 @@ fn estimated_usage_into_anthropic_body(body: &mut Value, metrics: &AnthropicUsag
 /// of the streaming accumulation. (`anthropic_response_text` below stays
 /// text-only: it feeds content capture, whose shape is an established
 /// contract.)
-fn anthropic_estimation_output_text(body: &Value) -> String {
+pub(crate) fn anthropic_estimation_output_text(body: &Value) -> String {
     let Some(blocks) = body.get("content").and_then(Value::as_array) else {
         return String::new();
     };
@@ -2571,7 +2599,9 @@ async fn cross_provider_dispatch(
         // an end-of-stream Drop.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::Anthropic(body.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Anthropic(body.clone())
+            }),
         );
         let sse_body = build_anthropic_sse_stream(
             upstream,
@@ -2872,6 +2902,7 @@ async fn cross_provider_dispatch(
             &json,
         )))
     });
+    crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json);
     Ok(DispatchOutcome {
         response: Json(json).into_response(),
         provider_label,
@@ -3839,7 +3870,7 @@ fn emit_anthropic_usage_event(
         snap,
         crate::operation::MESSAGES,
         event.clone(),
-        crate::usage_attr::usage_event_labels(&usage_model, pk),
+        crate::usage_attr::usage_attribution(&usage_model, pk),
         content.as_ref(),
         client.trace.as_ref(),
         terminal,
@@ -4206,9 +4237,13 @@ fn update_anthropic_usage(
 /// ([`anthropic_metrics_from_response_json`]), shared with passthrough routes
 /// relaying the same envelope. `None` when the body carries no `usage`.
 pub(crate) fn anthropic_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    body.get("usage")?;
+    let usage = body.get("usage")?;
     let m = anthropic_metrics_from_response_json(body);
     Some(aisix_gateway::UsageStats {
+        reported: aisix_gateway::ReportedCounts {
+            prompt: usage["input_tokens"].is_u64(),
+            completion: usage["output_tokens"].is_u64(),
+        },
         cache_creation_ttl: m.cache_creation_ttl,
         ..aisix_gateway::UsageStats::with_cache(
             m.prompt_tokens,
@@ -4427,6 +4462,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     upstream: S,
     // Set when `upstream` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
+    native_failure: Option<NativeFailure>,
     // Request clock — what the CALLER waited for
     // (`downstream_latency_ms`), spanning every earlier attempt.
     started: Instant,
@@ -4490,6 +4526,11 @@ where
             (hold_policy.is_none() && output_guardrail.is_some()).then(Vec::new);
         while let Some(item) = upstream.next().await {
             if let Ok(bytes) = &item {
+                // A native bridge rendered this error frame for the caller.
+                // Record its typed cause before the SSE parser sees the bytes.
+                if let Some(failure) = native_failure.as_ref().and_then(|slot| slot.get()) {
+                    guard.usage().failure.get_or_insert_with(|| failure.clone());
+                }
                 // Accumulate, then drain every COMPLETE frame — restamped
                 // with the caller's model name — into `forward`. The client
                 // receives whole frames, never a partial one; `buf` keeps the
@@ -5061,6 +5102,45 @@ mod stream_failure_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn native_stream_keeps_typed_failure_before_rendering_anthropic_sse() {
+        use super::*;
+
+        let diagnostic = "diagnostic marker";
+        let frames = futures::stream::iter([Err(aisix_gateway::BridgeError::Transport(
+            diagnostic.to_owned(),
+        ))]);
+        let answer = Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(frames)));
+        let (_, frames, failure) = answer.into_sse();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = build_anthropic_passthrough_stream(
+            frames,
+            Default::default(),
+            failure,
+            Instant::now(),
+            Instant::now(),
+            None,
+            "model".into(),
+            None,
+            None,
+            move |usage| {
+                let _ = tx.send(usage.failure);
+            },
+        );
+        let mut output = stream.collect::<Vec<_>>().await;
+        assert_eq!(output.len(), 1);
+        let output = output.remove(0).unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.contains("upstream stream failed"));
+        assert!(!output.contains(diagnostic));
+        let failure = rx.await.unwrap().unwrap();
+        assert_eq!(failure.status, 502);
+        assert_eq!(failure.error_class, "transport");
+        assert_eq!(
+            failure.error_message,
+            format!("transport error: {diagnostic}")
+        );
+    }
 
     use aisix_core::resource::ResourceEntry;
     use aisix_core::snapshot::SnapshotHandle;
@@ -5685,13 +5765,10 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 3);
     }
 
-    /// #597: Claude Code/cc-switch send `role: "system"` inside
-    /// `messages[]`. The cross-provider path must keep it as an OpenAI
-    /// system message instead of rejecting the request with a 400.
-    /// The wiremock matcher is strict on the translated body — if the
-    /// system turn is dropped or reordered the upstream 404s.
+    /// Claude Code system turns retain their role and position on a
+    /// custom Chat Completions endpoint by default.
     #[tokio::test]
-    async fn non_anthropic_model_preserves_system_role_in_messages() {
+    async fn non_anthropic_model_preserves_instruction_position_in_messages() {
         use aisix_provider_openai::OpenAiBridge;
 
         let upstream = MockServer::builder().start().await;
@@ -7553,6 +7630,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,
@@ -7633,6 +7711,7 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                 .resolve(&aisix_guardrails::RequestContext {
                     passthrough_route_id: "",
                     model_id: "",
+                    model_tags: None,
                     mcp_server_id: "",
                     api_key_id: "",
                     team_id: None,

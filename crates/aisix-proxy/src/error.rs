@@ -304,13 +304,14 @@ pub enum ProxyError {
         router: String,
         reason: crate::semantic::DecisionFailure,
     },
-    /// Every routing candidate was excluded by the runtime status layer
-    /// (all in cooldown or background-unhealthy) and the routing model
-    /// is configured with `when_all_unavailable: fail`. Caller-visible as
-    /// 503 with a Retry-After hint derived from the nearest cooldown
-    /// expiry. See [`aisix_core::WhenAllUnavailablePolicy`].
+    /// Background health checks marked every eligible routing candidate
+    /// unhealthy and the routing model's `when_all_unavailable` policy is
+    /// `fail`. The caller receives 503 with a coarse Retry-After hint.
     #[error("all routing candidates are unavailable")]
-    AllCandidatesUnavailable { retry_after_secs: Option<u64> },
+    AllCandidatesUnavailable {
+        unhealthy_candidates: usize,
+        retry_after_secs: Option<u64>,
+    },
     /// A target the gateway selected for an aggregate model
     /// answered that the model it was sent does not exist. The caller named
     /// a valid model, so this is the gateway's routing failure (502), not a
@@ -656,7 +657,12 @@ impl ProxyError {
         match self {
             ProxyError::RateLimit(e) => e.retry_after_secs(),
             ProxyError::PolicyRateLimit { source, .. } => source.retry_after_secs(),
-            ProxyError::AllCandidatesUnavailable { retry_after_secs } => *retry_after_secs,
+            ProxyError::Bridge(BridgeError::RedriveRateLimited { reset_secs, .. }) => {
+                Some(*reset_secs)
+            }
+            ProxyError::AllCandidatesUnavailable {
+                retry_after_secs, ..
+            } => *retry_after_secs,
             // Source the Retry-After header from the same value the 429
             // body carries (prd-09b §5.8 retry_after_seconds), so the
             // header and body agree — SDKs back off on the header.
@@ -710,27 +716,11 @@ impl ProxyError {
                 *wire,
             );
         }
-        // A timeout's transport cause names the upstream host and the
-        // connection-layer fault it hit. Same rule as the 5xx body below:
-        // that is operator diagnostics, so it reaches the logs and the
-        // per-attempt telemetry through `Display`, while the caller keeps
-        // the bare sentence it has always had — an `api_base` is internal
-        // topology and does not belong in a customer-facing envelope.
-        if let ProxyError::Bridge(aisix_gateway::BridgeError::Timeout { elapsed_ms, .. }) = self {
-            return ErrorEnvelope::new(
-                format!("upstream request timed out after {elapsed_ms}ms"),
-                self.kind(),
-            );
-        }
-        if let ProxyError::Bridge(aisix_gateway::BridgeError::UpstreamBodyUnread {
-            decode_error,
-            ..
-        }) = self
-        {
-            let as_decode = aisix_gateway::BridgeError::UpstreamDecode(decode_error.clone());
-            return ErrorEnvelope::new(as_decode.to_string(), self.kind());
-        }
-        let env = ErrorEnvelope::new(self.to_string(), self.kind());
+        let message = match self {
+            ProxyError::Bridge(err) => err.public_message(),
+            other => other.to_string(),
+        };
+        let env = ErrorEnvelope::new(message, self.kind());
         match self {
             ProxyError::BudgetExceeded(r) => env.with_code("budget_exceeded").with_budget(r),
             ProxyError::BudgetUnverified => env.with_code("budget_unverified"),
@@ -748,6 +738,10 @@ impl ProxyError {
                 policy_name,
                 ..
             } => env.with_policy(policy_id, policy_name),
+            ProxyError::Bridge(BridgeError::RedriveRateLimited {
+                policy: Some(policy),
+                ..
+            }) => env.with_policy(&policy.0, &policy.1),
             // Stable machine-readable code for SDKs to branch on, distinct
             // from the generic `permission_denied` type shared with
             // ModelForbidden (#557 AC-1).
@@ -930,6 +924,18 @@ impl ProxyError {
         match self {
             ProxyError::RateLimit(e) => Some(e.detail()),
             ProxyError::PolicyRateLimit { source, .. } => Some(source.detail()),
+            ProxyError::Bridge(BridgeError::RedriveRateLimited {
+                dimension,
+                limit,
+                remaining,
+                reset_secs,
+                ..
+            }) => Some(aisix_ratelimit::LimitDetail {
+                dimension,
+                limit: *limit,
+                remaining: *remaining,
+                reset_secs: *reset_secs,
+            }),
             _ => None,
         }
     }
@@ -1334,6 +1340,63 @@ pub(crate) fn is_length_limit_error(err: &axum::Error) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn generated_model_errors_share_public_messages_and_keep_the_diagnosis() {
+        let detail = "diagnostic marker";
+        let cases = [
+            (
+                BridgeError::Transport(detail.to_owned()),
+                "upstream communication failed",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                BridgeError::TransportWithDiagnostic {
+                    message: "TLS certificate verification failed",
+                    diagnostic: detail.to_owned(),
+                },
+                "upstream communication failed: TLS certificate verification failed",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                BridgeError::Timeout {
+                    elapsed_ms: 20,
+                    cause: detail.to_owned(),
+                },
+                "upstream request timed out after 20ms",
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                BridgeError::UpstreamDecode(detail.to_owned()),
+                "upstream returned an unparseable body",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                BridgeError::UpstreamBodyUnread {
+                    status: Some(503),
+                    decode_error: detail.to_owned(),
+                    reason: detail.to_owned(),
+                },
+                "upstream returned an unparseable body",
+                StatusCode::BAD_GATEWAY,
+            ),
+        ];
+        for (err, message, status) in cases {
+            assert_eq!(err.stream_frame_message(), message);
+            let err = ProxyError::Bridge(err);
+            assert!(crate::attempt::gateway_error_message(&err).contains(detail));
+            assert_eq!(err.status(), status);
+            assert_eq!(err.envelope().error.message, message);
+            assert_eq!(err.anthropic_envelope().error.message, message);
+            let gemini = err.gemini_response();
+            assert_eq!(gemini.status(), status);
+            let bytes = axum::body::to_bytes(gemini.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["error"]["message"], message);
+        }
+    }
+
     /// AISIX-Cloud#1093 carries the transport cause on a timeout so an
     /// operator can tell a `connect_timeout` from an expired request
     /// budget. That cause names the upstream host, so it must reach the
@@ -1526,6 +1589,7 @@ mod tests {
     #[test]
     fn all_candidates_unavailable_is_503_with_optional_retry_after() {
         let with_hint = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
         assert_eq!(with_hint.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1533,6 +1597,7 @@ mod tests {
         assert_eq!(with_hint.retry_after_secs(), Some(42));
 
         let no_hint = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: None,
         };
         assert_eq!(no_hint.retry_after_secs(), None);
@@ -1821,6 +1886,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_envelope_503_all_candidates_unavailable_maps_to_overloaded_error() {
         let err = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(7),
         };
         let resp = err.into_anthropic_response();
@@ -1834,6 +1900,7 @@ mod tests {
         // The Anthropic envelope renderer must propagate it the same
         // way the OpenAI envelope renderer does.
         let err = ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
         let resp = err.into_anthropic_response();

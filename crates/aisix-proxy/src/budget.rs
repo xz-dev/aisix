@@ -27,8 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::models::{
-    budget_next_period_start, budget_period_start, parse_budget_timezone, Budget, BudgetFailMode,
-    BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope,
+    budget_next_period_start, budget_period_start, parse_budget_timezone, Budget, BudgetExhausted,
+    BudgetFailMode, BudgetPeriod, BudgetPolicy, BudgetReason as DocumentReason, BudgetScope,
+    ConditionInput, ProviderKey, Tags,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::ResourceTable;
@@ -41,6 +42,7 @@ use crate::auth::AuthenticatedKey;
 use crate::error::ProxyError;
 
 type Entry = Arc<ResourceEntry<Budget>>;
+type ResourceTagIndex = HashMap<String, HashMap<String, Vec<Entry>>>;
 
 struct ActiveMark<'a> {
     reason: &'a DocumentReason,
@@ -98,6 +100,10 @@ pub(crate) struct BudgetIndex {
     /// Keyed by tag key; the value is compared per request.
     tag: HashMap<String, Vec<Entry>>,
     provider_key: HashMap<String, Vec<Entry>>,
+    model_tags: ResourceTagIndex,
+    provider_key_tags: ResourceTagIndex,
+    conditional_callers: Vec<Entry>,
+    conditional_attempts: Vec<Entry>,
 }
 
 impl BudgetIndex {
@@ -111,6 +117,10 @@ impl BudgetIndex {
             team_member: HashMap::new(),
             tag: HashMap::new(),
             provider_key: HashMap::new(),
+            model_tags: HashMap::new(),
+            provider_key_tags: HashMap::new(),
+            conditional_callers: Vec::new(),
+            conditional_attempts: Vec::new(),
         };
         let mut entries = table.entries();
         // Deterministic order, so ties between equally specific budgets
@@ -118,6 +128,29 @@ impl BudgetIndex {
         entries.sort_by(|a, b| a.id.cmp(&b.id));
         for entry in entries {
             let budget = &entry.value;
+            if let Some(conditional) = &budget.conditional {
+                let matching_phase = if conditional.requires_attempt() {
+                    &mut index.conditional_attempts
+                } else {
+                    &mut index.conditional_callers
+                };
+                matching_phase.push(entry);
+                continue;
+            }
+            if let Some(tag) = &budget.resource_tag {
+                use aisix_core::models::budget::ResourceTagBudgetKind;
+                let by_tags = match tag.kind {
+                    ResourceTagBudgetKind::Model => &mut index.model_tags,
+                    ResourceTagBudgetKind::ProviderKey => &mut index.provider_key_tags,
+                };
+                by_tags
+                    .entry(tag.key.clone())
+                    .or_default()
+                    .entry(tag.value.clone())
+                    .or_default()
+                    .push(entry);
+                continue;
+            }
             let by_ref = match budget.scope {
                 BudgetScope::Org | BudgetScope::Environment => {
                     index.everyone.push(entry);
@@ -211,7 +244,22 @@ impl Verdict {
     }
 }
 
-/// Everything one request's budget decisions read, taken once.
+/// A known exhausted budget takes precedence over unverified spend.
+pub(crate) fn prefer_exhausted(
+    first: Result<(), ProxyError>,
+    check_next: impl FnOnce() -> Result<(), ProxyError>,
+) -> Result<(), ProxyError> {
+    match first {
+        Ok(()) => check_next(),
+        Err(ProxyError::BudgetUnverified) => match check_next() {
+            Err(error @ ProxyError::BudgetExceeded(_)) => Err(error),
+            _ => Err(ProxyError::BudgetUnverified),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// The budget state at a request or attempt admission point.
 pub(crate) struct BudgetGate {
     index: Arc<BudgetIndex>,
     now: DateTime<Utc>,
@@ -220,16 +268,43 @@ pub(crate) struct BudgetGate {
     /// Strict mode is in force: delivery has been failing for at least the
     /// policy's grace period.
     unverified: bool,
+    credential_surface: crate::dispatch::CredentialSurface,
 }
 
 /// The gate for a request served from `snapshot`.
 pub(crate) fn gate(state: &crate::ProxyState, snapshot: &AisixSnapshot) -> BudgetGate {
+    gate_with_index(state, snapshot, state.budgets.for_table(&snapshot.budgets))
+}
+
+/// Reload budget state at attempt admission. Resource identities and tag
+/// values still come from the request's pinned configuration.
+pub(crate) fn current_resource_gate(state: &crate::ProxyState) -> Option<BudgetGate> {
+    let snapshot = state.snapshot.load();
+    if snapshot.budgets.is_empty() {
+        return None;
+    }
+    let index = state.budgets.for_table(&snapshot.budgets);
+    if index.model_tags.is_empty()
+        && index.provider_key_tags.is_empty()
+        && index.conditional_attempts.is_empty()
+    {
+        return None;
+    }
+    Some(gate_with_index(state, &snapshot, index))
+}
+
+fn gate_with_index(
+    state: &crate::ProxyState,
+    snapshot: &AisixSnapshot,
+    index: Arc<BudgetIndex>,
+) -> BudgetGate {
     let policies = snapshot.budget_policy.entries();
     BudgetGate {
-        index: state.budgets.for_table(&snapshot.budgets),
+        index,
         now: Utc::now(),
         tz: policy_timezone(&policies),
         managed: state.managed,
+        credential_surface: Default::default(),
         unverified: strict_grace(&policies)
             .is_some_and(|grace| state.metrics.usage_delivery().unhealthy_for() >= grace),
     }
@@ -263,6 +338,14 @@ fn strict_grace(policies: &[Arc<ResourceEntry<BudgetPolicy>>]) -> Option<Duratio
 }
 
 impl BudgetGate {
+    pub(crate) fn with_credential_surface(
+        mut self,
+        surface: crate::dispatch::CredentialSurface,
+    ) -> Self {
+        self.credential_surface = surface;
+        self
+    }
+
     /// The key-level budgets for `auth`. When several are exhausted, the
     /// most specific is reported.
     pub(crate) fn key_verdict(&self, auth: &AuthenticatedKey) -> Verdict {
@@ -289,8 +372,19 @@ impl BudgetGate {
             Some((_, _, entry, reason)) => {
                 Verdict::Exceeded(Box::new(self.reason(&entry.value, reason)))
             }
-            None if applies && self.unverified => Verdict::Unverified,
-            None => Verdict::Allow,
+            None => match self.conditional_verdict(
+                &self.index.conditional_callers,
+                &ConditionInput {
+                    api_key: Some(&auth.entry.id),
+                    team: auth.entry.value.team_id.as_deref(),
+                    member: user_id,
+                    tags: Some(&auth.tags),
+                    ..Default::default()
+                },
+            ) {
+                Verdict::Allow if applies && self.unverified => Verdict::Unverified,
+                verdict => verdict,
+            },
         }
     }
 
@@ -311,12 +405,197 @@ impl BudgetGate {
         }
     }
 
-    /// [`Self::provider_key_verdict`] for a model, as an error. A model with
-    /// no provider key has nothing to cap.
-    pub(crate) fn check_model(&self, model: &aisix_core::Model) -> Result<(), ProxyError> {
-        match model.provider_key_id.as_deref() {
-            Some(id) => self.provider_key_verdict(id).into_result(),
-            None => Ok(()),
+    /// Check the caller-addressed model before dispatching. An intermediate
+    /// routing group uses the same check when it becomes a candidate.
+    pub(crate) fn check_entry_model(
+        &self,
+        tags: &Tags,
+        checked_model_tags: &[Option<&Tags>],
+    ) -> Result<(), ProxyError> {
+        self.resource_verdict(&self.index.model_tags, tags, checked_model_tags)
+            .into_result()
+    }
+
+    /// Check a concrete candidate's model and credential before ordering the
+    /// attempts. Conditional model tags see the addressed row (including a
+    /// wildcard row), a semantic route's selected group, and this target.
+    /// Direct and embedding entries are their own target. An ensemble
+    /// checks its panel and judge separately against their shared entry.
+    pub(crate) fn check_model(
+        &self,
+        snapshot: &AisixSnapshot,
+        model: &aisix_core::Model,
+        checked_model_tags: &[Option<&Tags>],
+        client: Option<&crate::client_ip::ClientContext>,
+    ) -> Result<(), ProxyError> {
+        let key = self
+            .checks_selected_provider_key()
+            .then(|| {
+                crate::dispatch::selected_provider_key(
+                    snapshot,
+                    model,
+                    client,
+                    self.credential_surface,
+                )
+            })
+            .flatten();
+        let scoped = self.check_scoped_model(model, checked_model_tags, key.as_deref());
+        self.check_conditional_attempt(scoped, || {
+            let caller = client.map(|client| &client.caller);
+            ConditionInput {
+                api_key: caller.map(|caller| caller.api_key_id.as_str()),
+                team: caller.and_then(|caller| caller.team_id.as_deref()),
+                member: caller.and_then(|caller| caller.user_id.as_deref()),
+                tags: caller.map(|caller| caller.tags.as_ref()),
+                routing_parent_model_tags: checked_model_tags.first().copied().flatten(),
+                routing_group_model_tags: checked_model_tags.get(1).copied().flatten(),
+                model_tags: Some(&model.tags),
+                provider_key_id: key.as_ref().map(|key| key.id.as_str()),
+                provider_key_tags: key.as_ref().map(|key| &key.value.tags),
+                ..Default::default()
+            }
+        })
+    }
+
+    pub(crate) fn check_scoped_model(
+        &self,
+        model: &aisix_core::Model,
+        checked_model_tags: &[Option<&Tags>],
+        selected_key: Option<&ResourceEntry<ProviderKey>>,
+    ) -> Result<(), ProxyError> {
+        let mut result = self.check_entry_model(&model.tags, checked_model_tags);
+        if let Some(id) = model.provider_key_id.as_deref() {
+            result = prefer_exhausted(result, || self.check_provider_key(id));
+        }
+        if let Some(key) = selected_key {
+            result = prefer_exhausted(result, || self.check_provider_key_tags(&key.value.tags));
+        }
+        result
+    }
+
+    fn check_provider_key_tags(&self, tags: &Tags) -> Result<(), ProxyError> {
+        self.resource_verdict(&self.index.provider_key_tags, tags, &[])
+            .into_result()
+    }
+
+    pub(crate) fn checks_selected_provider_key(&self) -> bool {
+        !self.index.provider_key_tags.is_empty() || !self.index.conditional_attempts.is_empty()
+    }
+
+    /// Recheck the live budget against the request's pinned target properties.
+    /// Direct routes check their single-scope model tag budget at entry.
+    pub(crate) fn check_attempt(
+        &self,
+        auth: &AuthenticatedKey,
+        entry_tags: Option<&Tags>,
+        group_tags: Option<&Tags>,
+        target_tags: Option<&Tags>,
+        provider_key: Option<&ResourceEntry<ProviderKey>>,
+        check_target_tag_budget: bool,
+    ) -> Result<(), ProxyError> {
+        let mut scoped =
+            group_tags.map_or(Ok(()), |group| self.check_entry_model(group, &[entry_tags]));
+        if let Some(target) = target_tags.filter(|_| check_target_tag_budget) {
+            scoped = prefer_exhausted(scoped, || {
+                self.check_entry_model(target, &[entry_tags, group_tags])
+            });
+        }
+        if let Some(key) = provider_key {
+            scoped = prefer_exhausted(scoped, || self.check_provider_key_tags(&key.value.tags));
+        }
+        self.check_conditional_attempt(scoped, || ConditionInput {
+            api_key: Some(&auth.entry.id),
+            team: auth.entry.value.team_id.as_deref(),
+            member: auth.entry.value.user_id.as_deref(),
+            tags: Some(&auth.tags),
+            routing_parent_model_tags: entry_tags,
+            routing_group_model_tags: group_tags,
+            model_tags: target_tags,
+            provider_key_id: provider_key.map(|key| key.id.as_str()),
+            provider_key_tags: provider_key.map(|key| &key.value.tags),
+            ..Default::default()
+        })
+    }
+
+    fn check_conditional_attempt<'a>(
+        &self,
+        scoped: Result<(), ProxyError>,
+        input: impl FnOnce() -> ConditionInput<'a>,
+    ) -> Result<(), ProxyError> {
+        if self.index.conditional_attempts.is_empty() {
+            return scoped;
+        }
+        prefer_exhausted(scoped, || {
+            self.conditional_verdict(&self.index.conditional_attempts, &input())
+                .into_result()
+        })
+    }
+
+    fn conditional_verdict(&self, entries: &[Entry], input: &ConditionInput<'_>) -> Verdict {
+        let mut applies = false;
+        for entry in entries {
+            let budget = &entry.value;
+            let Some(conditional) = &budget.conditional else {
+                continue;
+            };
+            if !conditional.matches(input) {
+                continue;
+            }
+            applies = true;
+            if let Some(mark) =
+                self.active_mark(budget.effective_period(), conditional.exhausted.as_ref())
+            {
+                return Verdict::Exceeded(Box::new(self.reason(budget, mark)));
+            }
+        }
+        if applies && self.unverified {
+            Verdict::Unverified
+        } else {
+            Verdict::Allow
+        }
+    }
+
+    fn resource_verdict(
+        &self,
+        by_tags: &ResourceTagIndex,
+        tags: &Tags,
+        already_checked: &[Option<&Tags>],
+    ) -> Verdict {
+        let mut applies = false;
+        let mut denied: Option<(&Entry, ActiveMark<'_>)> = None;
+        for (key, value) in tags {
+            if already_checked
+                .iter()
+                .flatten()
+                .any(|checked| checked.get(key) == Some(value))
+            {
+                continue;
+            }
+            let Some(budgets) = by_tags.get(key).and_then(|values| values.get(value)) else {
+                continue;
+            };
+            applies = true;
+            for entry in budgets {
+                let budget = &entry.value;
+                let Some(tag) = &budget.resource_tag else {
+                    continue;
+                };
+                if let Some(mark) =
+                    self.active_mark(budget.effective_period(), tag.exhausted.as_ref())
+                {
+                    if denied
+                        .as_ref()
+                        .is_none_or(|(current, _)| entry.id < current.id)
+                    {
+                        denied = Some((entry, mark));
+                    }
+                }
+            }
+        }
+        match denied {
+            Some((entry, mark)) => Verdict::Exceeded(Box::new(self.reason(&entry.value, mark))),
+            None if applies && self.unverified => Verdict::Unverified,
+            None => Verdict::Allow,
         }
     }
 
@@ -332,25 +611,35 @@ impl BudgetGate {
         budget: &'a Budget,
         user_id: Option<&str>,
     ) -> Option<ActiveMark<'a>> {
-        if let Some(mark) = &budget.exhausted {
-            if let Some(resets_at) = self.active_until(
-                budget.period,
-                mark.period_start.as_deref(),
-                mark.period_end.as_deref(),
-            ) {
-                return Some(ActiveMark {
-                    reason: &mark.reason,
-                    resets_at,
-                });
-            }
+        let period = budget.effective_period();
+        let (exhausted, exhausted_members) = match &budget.quarterly {
+            Some(state) => (&state.exhausted, &state.exhausted_members),
+            None => (&budget.exhausted, &budget.exhausted_members),
+        };
+        if let Some(mark) = self.active_mark(period, exhausted.as_ref()) {
+            return Some(mark);
         }
         if budget.scope != BudgetScope::TeamMember {
             return None;
         }
-        let mark = budget.exhausted_members.get(user_id?)?;
+        let mark = exhausted_members.get(user_id?)?;
+        let resets_at =
+            self.active_until(period, Some(&mark.period_start), mark.period_end.as_deref())?;
+        Some(ActiveMark {
+            reason: &mark.reason,
+            resets_at,
+        })
+    }
+
+    fn active_mark<'a>(
+        &self,
+        period: BudgetPeriod,
+        mark: Option<&'a BudgetExhausted>,
+    ) -> Option<ActiveMark<'a>> {
+        let mark = mark?;
         let resets_at = self.active_until(
-            budget.period,
-            Some(&mark.period_start),
+            period,
+            mark.period_start.as_deref(),
             mark.period_end.as_deref(),
         )?;
         Some(ActiveMark {
@@ -376,8 +665,12 @@ impl BudgetGate {
             return (start <= self.now && self.now < end).then(|| end.with_timezone(&self.tz));
         }
         // Before managed budgets carried both boundaries the control plane
-        // counted in UTC. A newer policy can arrive before those marks change.
-        let calendar = if self.managed { Tz::UTC } else { self.tz };
+        // counted in UTC. Quarterly marks have always used the policy timezone.
+        let calendar = if self.managed && period != BudgetPeriod::Quarter {
+            Tz::UTC
+        } else {
+            self.tz
+        };
         (start == budget_period_start(self.now, period, calendar))
             .then(|| budget_next_period_start(self.now, period, calendar).with_timezone(&self.tz))
     }
@@ -395,10 +688,18 @@ impl BudgetGate {
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .map(|n| format!("{n:.2}"))
         };
-        let scope = doc
-            .scope
-            .clone()
-            .unwrap_or_else(|| budget.scope.as_str().to_string());
+        let (scope, scope_ref) = if budget.conditional.is_some() {
+            ("conditional".to_owned(), doc.scope_ref.clone())
+        } else if let Some(tag) = &budget.resource_tag {
+            (tag.kind.scope().to_owned(), doc.scope_ref.clone())
+        } else {
+            (
+                doc.scope
+                    .clone()
+                    .unwrap_or_else(|| budget.scope.as_str().to_owned()),
+                doc.scope_ref.clone().or_else(|| budget.scope_ref.clone()),
+            )
+        };
         BudgetReason {
             message: match &doc.message_prefix {
                 Some(prefix) => format!(
@@ -412,12 +713,12 @@ impl BudgetGate {
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| format!("{} budget exceeded", scope.replace('_', " "))),
             },
-            scope_ref: doc.scope_ref.clone().or_else(|| budget.scope_ref.clone()),
+            scope_ref,
             scope: Some(scope),
             limit: amount(&doc.limit),
             spent: amount(&doc.spent),
             remaining: amount(&doc.remaining),
-            period: Some(budget.period.as_str().to_string()),
+            period: Some(budget.effective_period().as_str().to_string()),
             period_resets_at: Some(period_resets_at),
             retry_after_seconds: Some(
                 (resets_at.with_timezone(&Utc) - self.now)
@@ -547,6 +848,7 @@ mod tests {
             now,
             tz: policy_timezone(&snap.budget_policy.entries()),
             managed: false,
+            credential_surface: Default::default(),
             unverified,
         }
     }
@@ -652,6 +954,91 @@ mod tests {
             gate_at(&snap, at(2026, 10, 2, 0), false).key_verdict(&k),
             Verdict::Allow
         ));
+    }
+
+    #[test]
+    fn quarterly_positive_limits_lift_at_local_midnight_and_zero_stays_exhausted() {
+        let snap = snapshot_with(&[
+            (
+                "projected",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-projected", "period": "month",
+                    "exhausted": {"reason": {"message": "compatibility block"}},
+                    "quarterly": {"exhausted": {
+                        "period_start": "2026-10-01T00:00:00+08:00",
+                        "period_end": "2027-01-01T00:00:00+08:00",
+                        "reason": {"limit": "10", "spent": "10"}
+                    }}
+                }),
+            ),
+            (
+                "native",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-native", "period": "quarter",
+                    "exhausted": {
+                        "period_start": "2026-10-01T00:00:00+08:00",
+                        "reason": {"limit": "10", "spent": "10"}
+                    }
+                }),
+            ),
+            (
+                "zero",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-zero", "period": "month",
+                    "quarterly": {"exhausted": {"reason": {"limit": "0"}}}
+                }),
+            ),
+            (
+                "tag-zero",
+                serde_json::json!({
+                    "scope": "org", "scope_ref": "org-1", "period": "month", "quarterly": {},
+                    "resource_tag": {
+                        "kind": "model", "key": "pool", "value": "zero",
+                        "exhausted": {"reason": {"limit": "0"}}
+                    }
+                }),
+            ),
+        ]);
+        insert_policy(&snap, "env-1", Some("Asia/Singapore"));
+        let boundary = Utc.with_ymd_and_hms(2026, 12, 31, 16, 0, 0).unwrap();
+        let mut before = gate_at(&snap, boundary - chrono::Duration::seconds(1), false);
+        before.managed = true;
+        let mut at_boundary = gate_at(&snap, boundary, false);
+        at_boundary.managed = true;
+        for id in ["k-projected", "k-native", "k-zero"] {
+            let key = key(&snap, id, serde_json::json!({}));
+            let Verdict::Exceeded(reason) = before.key_verdict(&key) else {
+                panic!("{id} should be exhausted until the next quarter");
+            };
+            assert_eq!(reason.period.as_deref(), Some("quarter"));
+            assert_eq!(
+                reason.period_resets_at.as_deref(),
+                Some("2027-01-01T00:00:00+08:00")
+            );
+            assert_eq!(reason.retry_after_seconds, Some(1));
+            if id == "k-zero" {
+                let Verdict::Exceeded(reason) = at_boundary.key_verdict(&key) else {
+                    panic!("zero limit remains exhausted in the new quarter");
+                };
+                assert_eq!(
+                    reason.period_resets_at.as_deref(),
+                    Some("2027-04-01T00:00:00+08:00")
+                );
+            } else {
+                assert!(matches!(at_boundary.key_verdict(&key), Verdict::Allow));
+            }
+        }
+        let tags = [("pool".to_owned(), "zero".to_owned())]
+            .into_iter()
+            .collect();
+        let Err(ProxyError::BudgetExceeded(reason)) = at_boundary.check_entry_model(&tags, &[])
+        else {
+            panic!("zero limit on the model tag remains exhausted in the new quarter");
+        };
+        assert_eq!(
+            reason.period_resets_at.as_deref(),
+            Some("2027-04-01T00:00:00+08:00")
+        );
     }
 
     #[test]

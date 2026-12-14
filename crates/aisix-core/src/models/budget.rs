@@ -10,12 +10,14 @@
 //! to the control plane — the only input those counters have — and which
 //! calendar timezone defines budget period boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 
+use super::policy_conditions::{ConditionInput, PolicyDimension};
+use super::tags::{validate_tag_value, TAG_KEY_PATTERN};
 use crate::resource::Resource;
 
 /// A hard-stop spend cap that applies in this environment, and whether it
@@ -50,10 +52,29 @@ pub struct Budget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<BudgetTag>,
 
+    /// Tags on the resolved model or upstream credential. When set, this
+    /// is the budget's match and exhaustion state. The organization scope
+    /// is a compatibility envelope for gateways that do not read this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_tag: Option<ResourceTagBudget>,
+
+    /// A shared spend cap for requests that match every condition. When set,
+    /// this supplies the budget's match and exhaustion state in place of
+    /// the scope and exhaustion fields used for older gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional: Option<ConditionalBudget>,
+
     /// Accounting period. Calendar boundaries follow `budget_policy.timezone`
     /// when configured, or UTC when omitted: a day starts at 00:00, a week on
-    /// Monday at 00:00, and a month on the 1st at 00:00.
+    /// Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00
+    /// on January 1, April 1, July 1, or October 1.
     pub period: BudgetPeriod,
+
+    /// When present, selects a calendar quarter and supplies the current
+    /// exhaustion state in place of the top-level marks. Conditional and
+    /// resource tag budgets use their own exhaustion state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarterly: Option<QuarterlyBudgetState>,
 
     /// Set while the budget is exhausted for everything it applies to.
     /// For scope `team_member` it applies to every member of the team.
@@ -70,6 +91,175 @@ pub struct Budget {
     /// shape.
     #[serde(skip)]
     pub(crate) runtime_id: String,
+}
+
+impl Budget {
+    pub fn effective_period(&self) -> BudgetPeriod {
+        if self.quarterly.is_some() {
+            BudgetPeriod::Quarter
+        } else {
+            self.period
+        }
+    }
+
+    pub fn validate_semantics(&self) -> Result<(), String> {
+        let Some(conditional) = &self.conditional else {
+            return Ok(());
+        };
+        let mut dimensions = HashSet::new();
+        for condition in &conditional.conditions {
+            if !dimensions.insert(&condition.dimension) {
+                return Err("conditional budget dimensions must be distinct".into());
+            }
+            condition.validate_value()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConditionalBudget {
+    /// All conditions must match. A missing dimension does not match.
+    #[schemars(length(min = 2, max = 16))]
+    pub conditions: Vec<BudgetCondition>,
+    /// Exhaustion state for requests that satisfy the conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
+}
+
+impl ConditionalBudget {
+    pub fn requires_attempt(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|condition| match &condition.dimension {
+                BudgetDimension::ProviderKey => true,
+                BudgetDimension::Policy(dimension) => dimension.is_model_property(),
+            })
+    }
+
+    pub fn matches(&self, input: &ConditionInput<'_>) -> bool {
+        self.conditions
+            .iter()
+            .all(|condition| condition.matches(input))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BudgetCondition {
+    #[schemars(schema_with = "budget_dimension_schema")]
+    dimension: BudgetDimension,
+    operator: BudgetOperator,
+    #[schemars(length(min = 1, max = 128))]
+    value: String,
+}
+
+impl BudgetCondition {
+    fn validate_value(&self) -> Result<(), String> {
+        if self.dimension.is_id() {
+            if self.value.len() != 36 || uuid::Uuid::parse_str(&self.value).is_err() {
+                return Err("conditional budget identity conditions require a UUID".into());
+            }
+        } else {
+            validate_tag_value(&self.value)
+                .map_err(|reason| format!("invalid conditional budget tag value: {reason}"))?;
+        }
+        Ok(())
+    }
+
+    fn matches(&self, input: &ConditionInput<'_>) -> bool {
+        let matches = |value: &str| {
+            if self.dimension.is_id() {
+                value.eq_ignore_ascii_case(&self.value)
+            } else {
+                value == self.value
+            }
+        };
+        match &self.dimension {
+            BudgetDimension::ProviderKey => input.provider_key_id.is_some_and(matches),
+            BudgetDimension::Policy(dimension) => input
+                .get(dimension)
+                .into_iter()
+                .chain(input.routing_parents(dimension).into_iter().flatten())
+                .any(matches),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+enum BudgetDimension {
+    ProviderKey,
+    Policy(PolicyDimension),
+}
+
+impl BudgetDimension {
+    fn is_id(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderKey
+                | Self::Policy(
+                    PolicyDimension::ApiKey | PolicyDimension::Team | PolicyDimension::Member
+                )
+        )
+    }
+}
+
+impl TryFrom<String> for BudgetDimension {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value == "provider_key" {
+            return Ok(Self::ProviderKey);
+        }
+        let dimension = value.parse()?;
+        match dimension {
+            PolicyDimension::ApiKey
+            | PolicyDimension::Team
+            | PolicyDimension::Member
+            | PolicyDimension::Tag(_)
+            | PolicyDimension::ModelTag(_)
+            | PolicyDimension::ProviderKeyTag(_) => Ok(Self::Policy(dimension)),
+            _ => Err(format!("unsupported budget dimension `{value}`")),
+        }
+    }
+}
+
+impl From<BudgetDimension> for String {
+    fn from(dimension: BudgetDimension) -> Self {
+        match dimension {
+            BudgetDimension::ProviderKey => "provider_key".to_owned(),
+            BudgetDimension::Policy(dimension) => dimension.name().into_owned(),
+        }
+    }
+}
+
+fn budget_dimension_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            { "type": "string", "enum": ["api_key", "team", "member", "provider_key"] },
+            { "type": "string", "pattern": format!("^(tag|model_tag|provider_key_tag):{}", &TAG_KEY_PATTERN[1..]) }
+        ]
+    }))
+    .expect("budget dimension schema is a valid schema")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+enum BudgetOperator {
+    #[serde(rename = "==")]
+    Equals,
+}
+
+/// Exhaustion state for a calendar quarter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QuarterlyBudgetState {
+    /// Set while the budget is exhausted for everything it applies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
+
+    /// Members of the team who have exhausted their own share of a
+    /// `team_member` budget, keyed by member id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exhausted_members: BTreeMap<String, BudgetMemberExhausted>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -110,10 +300,38 @@ pub struct BudgetTag {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum ResourceTagBudgetKind {
+    Model,
+    ProviderKey,
+}
+
+impl ResourceTagBudgetKind {
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::Model => "model_tag",
+            Self::ProviderKey => "provider_key_tag",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ResourceTagBudget {
+    pub kind: ResourceTagBudgetKind,
+    #[schemars(regex(pattern = r"^[a-z][a-z0-9_]{0,62}$"))]
+    pub key: String,
+    #[schemars(length(min = 1, max = 128))]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted: Option<BudgetExhausted>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum BudgetPeriod {
     Day,
     Week,
     Month,
+    Quarter,
 }
 
 impl BudgetPeriod {
@@ -122,6 +340,7 @@ impl BudgetPeriod {
             Self::Day => "day",
             Self::Week => "week",
             Self::Month => "month",
+            Self::Quarter => "quarter",
         }
     }
 }
@@ -136,8 +355,8 @@ pub struct BudgetExhausted {
     /// Exclusive end of the exhausted period as an RFC 3339 timestamp.
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
-    /// matches the start against the current period in the policy timezone
-    /// in standalone mode and UTC in managed mode.
+    /// matches the start against the current period in the policy timezone.
+    /// For day, week, and month budgets in managed mode it uses UTC instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -152,8 +371,8 @@ pub struct BudgetMemberExhausted {
     /// Exclusive end of the exhausted period as an RFC 3339 timestamp.
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
-    /// matches the start against the current period in the policy timezone
-    /// in standalone mode and UTC in managed mode.
+    /// matches the start against the current period in the policy timezone.
+    /// For day, week, and month budgets in managed mode it uses UTC instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -243,7 +462,7 @@ pub struct BudgetPolicy {
     pub closed_grace_seconds: u64,
 
     /// IANA timezone used for calendar budget period boundaries (`day`,
-    /// `week`, `month`). Absent means UTC.
+    /// `week`, `month`, `quarter`). Absent means UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default = "default_timezone")]
     pub timezone: Option<String>,
@@ -302,6 +521,12 @@ fn budget_period_dates(now: DateTime<Utc>, period: BudgetPeriod, tz: Tz) -> (Nai
             let start = day.with_day(1).expect("the 1st exists in every month");
             (start, start + chrono::Months::new(1))
         }
+        BudgetPeriod::Quarter => {
+            let month = day.month0() / 3 * 3 + 1;
+            let start = NaiveDate::from_ymd_opt(day.year(), month, 1)
+                .expect("the 1st exists in every quarter's starting month");
+            (start, start + chrono::Months::new(3))
+        }
     }
 }
 
@@ -346,11 +571,86 @@ mod tests {
     use chrono_tz::Tz;
     use serde_json::json;
 
-    use super::{budget_next_period_start, budget_period_start, BudgetPeriod, BudgetPolicy};
+    use super::{
+        budget_next_period_start, budget_period_start, Budget, BudgetPeriod, BudgetPolicy,
+    };
+    use crate::models::schema::unknown_field_paths;
     use crate::models::{
         validate_budget, validate_budget_lenient, validate_budget_policy,
         validate_budget_policy_lenient,
     };
+
+    #[test]
+    fn conditional_budget_validates_dimensions_values_and_bounds() {
+        let doc = json!({
+            "scope": "org",
+            "scope_ref": "org-1",
+            "period": "month",
+            "exhausted": {"reason": {"scope": "org"}},
+            "quarterly": {"exhausted": {"reason": {"scope": "org"}}},
+            "conditional": {
+                "conditions": [
+                    {"dimension": "team", "operator": "==", "value": "ede910f0-3d66-47d2-937b-eb669190c5c0"},
+                    {"dimension": "model_tag:pool", "operator": "==", "value": "premium"}
+                ],
+                "exhausted": {"reason": {}}
+            }
+        });
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        assert!(unknown_field_paths("budget", &doc).is_empty());
+        assert!(serde_json::from_value::<Budget>(doc.clone())
+            .unwrap()
+            .validate_semantics()
+            .is_ok());
+
+        for (path, value) in [
+            ("/conditional/conditions", json!([])),
+            (
+                "/conditional/conditions",
+                json!((0..17)
+                    .map(|i| json!({
+                        "dimension": format!("tag:pool{i}"),
+                        "operator": "==",
+                        "value": "premium",
+                    }))
+                    .collect::<Vec<_>>()),
+            ),
+            ("/conditional/conditions/0/operator", json!("in")),
+            ("/conditional/conditions/0/dimension", json!("provider")),
+            (
+                "/conditional/conditions/1/dimension",
+                json!("model_tag:POOL"),
+            ),
+        ] {
+            let mut invalid = doc.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(validate_budget(&invalid).is_err(), "{invalid}");
+            assert!(validate_budget_lenient(&invalid).is_err(), "{invalid}");
+        }
+        for (path, value) in [
+            ("/conditional/conditions/0/value", json!("not-a-uuid")),
+            (
+                "/conditional/conditions/1",
+                json!({
+                    "dimension": "team",
+                    "operator": "==",
+                    "value": "83b11182-4f2c-4bc2-9759-9fe157c64c5d",
+                }),
+            ),
+            ("/conditional/conditions/1/value", json!("premium ")),
+        ] {
+            let mut invalid = doc.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(
+                serde_json::from_value::<Budget>(invalid.clone())
+                    .unwrap()
+                    .validate_semantics()
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
@@ -377,6 +677,10 @@ mod tests {
             json!({"scope": "team", "period": "day"}),
             json!({"scope": "team", "scope_ref": "t", "tag": {"key": "k", "value": "v"}, "period": "day"}),
             json!({"scope": "team", "scope_ref": "t", "period": "day", "exhausted_members": {}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted_members": {}}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted": {"period_end": "2027-01-01T00:00:00Z", "reason": {}}}}),
         ] {
             assert!(validate_budget(&doc).is_err(), "strict accepted {doc}");
             assert!(
@@ -390,9 +694,41 @@ mod tests {
                    "exhausted_members": {"u": {"period_start": "2026-10-01T00:00:00Z", "reason": {}}}}),
             json!({"scope": "provider_key", "scope_ref": "pk", "period": "day",
                    "exhausted": {"reason": {"message": "m", "limit": "0.00"}}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "quarter"}),
+            json!({"scope": "team_member", "scope_ref": "t", "period": "month",
+                   "quarterly": {"exhausted_members": {"u": {"period_start": "2026-10-01T00:00:00Z", "reason": {}}}}}),
         ] {
             assert!(validate_budget(&doc).is_ok(), "strict rejected {doc}");
+            assert!(
+                validate_budget_lenient(&doc).is_ok(),
+                "lenient rejected {doc}"
+            );
         }
+    }
+
+    #[test]
+    fn a_null_resource_tag_keeps_the_legacy_scope() {
+        let mut doc = json!({
+            "scope": "provider_key", "scope_ref": "pk", "period": "day", "resource_tag": null
+        });
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        let budget: super::Budget = serde_json::from_value(doc.clone()).unwrap();
+        assert!(budget.resource_tag.is_none());
+
+        doc["resource_tag"] = json!({"kind": "provider_key", "key": "site", "value": "east"});
+        assert!(validate_budget(&doc).is_err());
+        doc["scope"] = json!("org");
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+
+        doc["period"] = json!("month");
+        doc["quarterly"] = json!({});
+        assert!(validate_budget(&doc).is_ok());
+        assert!(validate_budget_lenient(&doc).is_ok());
+        doc["quarterly"]["exhausted"] = json!({"reason": {}});
+        assert!(validate_budget(&doc).is_err());
+        assert!(validate_budget_lenient(&doc).is_ok());
     }
 
     /// Every release's control plane from the support floor up may have left
@@ -600,6 +936,69 @@ mod tests {
             fmt_rfc3339(budget_next_period_start(new_year, BudgetPeriod::Month, tz)),
             "2027-02-01T00:00:00+08:00"
         );
+    }
+
+    #[test]
+    fn quarterly_boundaries_use_local_midnight_on_the_first_day_of_each_quarter() {
+        let tz = Tz::Asia__Singapore;
+        for (boundary, following) in [
+            (utc(2026, 12, 31, 16, 0, 0), utc(2027, 3, 31, 16, 0, 0)),
+            (utc(2027, 3, 31, 16, 0, 0), utc(2027, 6, 30, 16, 0, 0)),
+            (utc(2027, 6, 30, 16, 0, 0), utc(2027, 9, 30, 16, 0, 0)),
+            (utc(2027, 9, 30, 16, 0, 0), utc(2027, 12, 31, 16, 0, 0)),
+        ] {
+            let before = boundary - chrono::Duration::seconds(1);
+            assert_eq!(
+                budget_next_period_start(before, BudgetPeriod::Quarter, tz),
+                boundary
+            );
+            assert_eq!(
+                budget_period_start(boundary, BudgetPeriod::Quarter, tz),
+                boundary
+            );
+            assert_eq!(
+                budget_next_period_start(boundary, BudgetPeriod::Quarter, tz),
+                following
+            );
+        }
+    }
+
+    #[test]
+    fn quarterly_boundaries_follow_skipped_and_repeated_midnights() {
+        let havana = Tz::America__Havana;
+        // Havana skipped midnight on April 1, 1990.
+        let gap_end = utc(1990, 4, 1, 5, 0, 0);
+        assert_eq!(
+            budget_next_period_start(
+                gap_end - chrono::Duration::seconds(1),
+                BudgetPeriod::Quarter,
+                havana
+            ),
+            gap_end
+        );
+        assert_eq!(
+            fmt_rfc3339(budget_period_start(gap_end, BudgetPeriod::Quarter, havana)),
+            "1990-04-01T01:00:00-04:00"
+        );
+
+        let managua = Tz::America__Managua;
+        // Managua observed midnight twice on October 1, 2006.
+        let first_midnight = utc(2006, 10, 1, 5, 0, 0);
+        let second_midnight = utc(2006, 10, 1, 6, 0, 0);
+        assert_eq!(
+            budget_next_period_start(
+                first_midnight - chrono::Duration::seconds(1),
+                BudgetPeriod::Quarter,
+                managua
+            ),
+            first_midnight
+        );
+        for now in [first_midnight, second_midnight] {
+            assert_eq!(
+                budget_period_start(now, BudgetPeriod::Quarter, managua),
+                first_midnight
+            );
+        }
     }
 
     #[test]

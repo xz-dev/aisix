@@ -229,7 +229,7 @@ pub(crate) async fn serve(
     // the terminal metric emits and the usage events all read this handle
     // instead of loading their own, so a request sees ONE config generation
     // rather than one per emit.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let outcome = dispatch(
         state,
         &snapshot,
@@ -331,6 +331,7 @@ pub(crate) async fn serve(
                 /* terminal_last */
                 false,
                 &audit,
+                true,
             );
             // The streaming path wires the WINNER's telemetry into the SSE
             // stream's on_complete callback (it has to wait for the
@@ -612,6 +613,7 @@ pub(crate) async fn serve(
                 /* terminal_last */
                 charge.is_none(),
                 &audit,
+                true,
             );
             // Terminal event:
             //  - output-blocked (charge present): the WINNING attempt was
@@ -1258,7 +1260,9 @@ async fn estimate_missing_chat_usage(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        crate::headroom::final_prompt(|| {
+            crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+        }),
     );
     crate::token_estimate::fill_missing_recorded(
         est,
@@ -1631,6 +1635,9 @@ async fn dispatch(
     // work when the resolved source IP is outside the model's allowed_cidrs.
     crate::dispatch::check_ip_access(&virtual_entry.value, &client.source_ip)
         .map_err(with_model)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
+            .map_err(with_model)?;
 
     // Resolve the per-request guardrail chain from the index.
     // Done once here; `resolved_chain` is reused for both the input
@@ -1639,11 +1646,17 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_id,
+        model_tags: Some(&virtual_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
     let resolved = state.resolve_output_guardrails(&guardrail_ctx);
+    // Attachments bind the addressed entry, including routing and semantic
+    // models. Ensemble and the Gemini inbound endpoint keep their own paths.
+    let headroom = (client.endpoint == "/v1/chat/completions")
+        .then(|| crate::headroom::policy(&resolved, client))
+        .flatten();
     // Capture the applied `{kind, hook}` set before the concrete chain is
     // erased to `Arc<dyn Guardrail>` (the trait has no `applied()`). Fill the
     // caller's out-param so the failure path can surface it too, and keep a
@@ -1771,7 +1784,13 @@ async fn dispatch(
     // the "which target + which route" decision. `semantic_route` carries
     // the matched route name (None on a fall-through to `default` or a
     // non-semantic request) for the `x-aisix-route` response header.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let credential_surface = if native_body.is_some() {
+        crate::dispatch::CredentialSurface::Gemini
+    } else {
+        crate::dispatch::CredentialSurface::Bridge
+    };
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let bypass_chat_cache = AtomicBool::new(false);
     let gemini_target = |model: &aisix_core::Model| {
         let target = model
@@ -1791,6 +1810,7 @@ async fn dispatch(
         snapshot,
         &req.model,
         &virtual_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::chat_prompt(req, blocks),
         RoutingRequest {
@@ -1801,6 +1821,7 @@ async fn dispatch(
             context_origin: None,
             gemini_target: native_body.is_some().then_some(&gemini_target),
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -1929,7 +1950,11 @@ async fn dispatch(
         // and post-stream token accounting cover the member's limits too
         // (AISIX-Cloud#1087).
         let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-        let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+        let mut target_gate = crate::quota::TargetGate::new(
+            plan.quota_parent(&virtual_entry),
+            &req.model,
+            credential_surface,
+        );
 
         'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
             let model = &attempt.model;
@@ -2003,16 +2028,13 @@ async fn dispatch(
                 } else {
                     String::new()
                 };
-                let (idx, kind) = stream_routing.begin_attempt(crate::attempt::AttemptTarget {
+                let attempt_target = crate::attempt::AttemptTarget {
                     display_name: &model.display_name,
                     target_model: &target_model,
                     model_id: &attempt.id,
-                });
-                // Reserve THIS target's own model rate-limit layers before
-                // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-                // 429 attempt and move on to the remaining targets in strategy
-                // order (same-target retries can't help — the window won't
-                // reset mid-loop).
+                };
+                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
                         state,
@@ -2022,6 +2044,7 @@ async fn dispatch(
                         &model.display_name,
                         &attempt.id,
                         model,
+                        client,
                     )
                     .await
                 {
@@ -2030,43 +2053,26 @@ async fn dispatch(
                         r
                     }
                     Err(e) => {
-                        stream_routing.record(
+                        stream_routing.record_admission_refusal(
                             state,
-                            AttemptRecord {
-                                index: idx,
-                                kind,
-                                target_model,
-                                target_model_id: attempt.id.clone(),
-                                provider_key_id: pk_entry.id.clone(),
-                                status: 429,
-                                success: false,
-                                error_class: "rate_limit_exceeded".to_string(),
-                                error_message: e.to_string(),
-                                latency_ms: 0,
-                                dispatched: false,
-                            },
+                            (idx, kind),
+                            attempt_target,
+                            &pk_entry.id,
+                            &e,
                         );
-                        // Fallback only: `last_reserve_reject` below carries
-                        // the same refusal un-flattened and takes precedence
-                        // at exhaustion. This stays so the loop still has a
-                        // 429-shaped `last_err` if a later target clears the
-                        // reject without recording one of its own.
-                        last_err = Some(BridgeError::upstream_status_with_retry_after(
-                            429,
-                            format!(
-                                "routing target {:?} is over its model rate limit: {e}",
-                                model.display_name
-                            ),
-                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                        ));
-                        // Surface the quota rejection un-flattened. A
-                        // `Bridge` error reads as the PROVIDER's 429 — it
-                        // carries no `error.policy` attribution and no
-                        // `x-ratelimit-*` headers, so a caller refused by this
-                        // gateway's own limiter would see the wire shape of
-                        // somebody else's refusal. `/v1/messages` and
-                        // `/v1/responses` keep theirs too; this arm used to keep
-                        // only the policy layer's.
+                        if matches!(
+                            e,
+                            ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                        ) {
+                            last_err = Some(BridgeError::upstream_status_with_retry_after(
+                                429,
+                                format!(
+                                    "routing target {:?} is over its model rate limit: {e}",
+                                    model.display_name
+                                ),
+                                crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                            ));
+                        }
                         last_reserve_reject = Some(e);
                         continue 'targets;
                     }
@@ -2085,7 +2091,22 @@ async fn dispatch(
                     // request is a whole-request copy, which the bridge drops
                     // once it has built the wire body rather than keeping it
                     // for the upstream wait.
-                    match target.chat_stream(req,&ctx).await {
+                    match crate::headroom::scope(
+                        crate::headroom::Attempt {
+                            state,
+                            snapshot,
+                            client,
+                            auth,
+                            target_gate: &target_gate,
+                            model,
+                            model_id: &attempt.id,
+                            provider_key_id: &pk_entry.id,
+                            reservations: [Some(&reservation), member_reservation.as_ref()],
+                            streaming: true,
+                        }
+                        .bind(headroom.as_ref()),
+                        target.chat_stream(req, &ctx),
+                    ).await {
                         Err(e) => Err(e),
                         Ok(up) => {
                             let up = crate::stream_timeout::with_read_timeout(up, stream_budget);
@@ -2370,7 +2391,9 @@ async fn dispatch(
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
+            }),
         );
         let sse_stream = build_sse_stream(
             wire,
@@ -2704,11 +2727,11 @@ async fn dispatch(
                 CacheScope::ApiKey => Some(auth.entry.id.as_str()),
                 CacheScope::Env => None,
             };
-            Some(CacheKey::from_request(req).with_scope(
-                &entry.id,
-                entry.value.purge_generation,
-                scope_api_key,
-            ))
+            Some(
+                CacheKey::from_request(req)
+                    .with_scope(&entry.id, entry.value.purge_generation, scope_api_key)
+                    .with_context_compression(headroom.as_ref().map(|p| p.cache_key.as_str())),
+            )
         }
         _ => None,
     };
@@ -3152,7 +3175,11 @@ async fn dispatch(
     // member's TPM/TPD bills with the request-level layers
     // (AISIX-Cloud#1087).
     let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&virtual_entry));
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&virtual_entry),
+        &req.model,
+        credential_surface,
+    );
 
     'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
         let model = &attempt.model;
@@ -3222,17 +3249,14 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (attempt_index, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &model.display_name,
                 target_model: &target_model,
                 model_id: &attempt.id,
-            });
+            };
+            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
 
-            // Reserve THIS target's own model rate-limit layers before
-            // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
-            // 429 attempt and move on to the remaining targets in strategy
-            // order (same-target retries can't help — the window won't
-            // reset mid-loop).
+            // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
                 .reserve(
                     state,
@@ -3242,6 +3266,7 @@ async fn dispatch(
                     &model.display_name,
                     &attempt.id,
                     model,
+                    client,
                 )
                 .await
             {
@@ -3250,43 +3275,26 @@ async fn dispatch(
                     r
                 }
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: attempt_index,
-                            kind,
-                            target_model,
-                            target_model_id: attempt.id.clone(),
-                            provider_key_id: pk_entry.id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (attempt_index, kind),
+                        attempt_target,
+                        &pk_entry.id,
+                        &e,
                     );
-                    // Fallback only: `last_reserve_reject` below carries the
-                    // same refusal un-flattened and takes precedence at
-                    // exhaustion. This stays so the loop still has a
-                    // 429-shaped `last_err` if a later target clears the
-                    // reject without recording one of its own.
-                    last_err = Some(BridgeError::upstream_status_with_retry_after(
-                        429,
-                        format!(
-                            "routing target {:?} is over its model rate limit: {e}",
-                            model.display_name
-                        ),
-                        crate::quota::retry_after_of(&e).map(Duration::from_secs),
-                    ));
-                    // Surface the quota rejection un-flattened. A
-                    // `Bridge` error reads as the PROVIDER's 429 — it
-                    // carries no `error.policy` attribution and no
-                    // `x-ratelimit-*` headers, so a caller refused by this
-                    // gateway's own limiter would see the wire shape of
-                    // somebody else's refusal. `/v1/messages` and
-                    // `/v1/responses` keep theirs too; this arm used to keep
-                    // only the policy layer's.
+                    if matches!(
+                        e,
+                        ProxyError::RateLimit(_) | ProxyError::PolicyRateLimit { .. }
+                    ) {
+                        last_err = Some(BridgeError::upstream_status_with_retry_after(
+                            429,
+                            format!(
+                                "routing target {:?} is over its model rate limit: {e}",
+                                model.display_name
+                            ),
+                            crate::quota::retry_after_of(&e).map(Duration::from_secs),
+                        ));
+                    }
                     last_reserve_reject = Some(e);
                     continue 'targets;
                 }
@@ -3301,7 +3309,23 @@ async fn dispatch(
             // Mapped per attempt and handed over by value: a rewritten request
             // is a whole-request copy, which the bridge drops once it has
             // built the wire body rather than keeping it for the upstream wait.
-            let result = target.chat(req, &ctx).await;
+            let result = crate::headroom::scope(
+                crate::headroom::Attempt {
+                    state,
+                    snapshot,
+                    client,
+                    auth,
+                    target_gate: &target_gate,
+                    model,
+                    model_id: &attempt.id,
+                    provider_key_id: &pk_entry.id,
+                    reservations: [Some(&reservation), member_reservation.as_ref()],
+                    streaming: false,
+                }
+                .bind(headroom.as_ref()),
+                target.chat(req, &ctx),
+            )
+            .await;
             let attempt_latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
             match result {
                 Ok(resp) => {
@@ -3597,6 +3621,22 @@ async fn dispatch(
         crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut upstream),
     );
 
+    let prior_usage = headroom
+        .as_ref()
+        .and_then(|_| crate::attribution::headroom_usage());
+    if let Some(prior) = &prior_usage {
+        if usage_estimated {
+            apply_estimated_usage(
+                &mut upstream.usage,
+                prompt_tokens_u32,
+                completion_tokens_u32,
+            );
+        }
+        // Both cache layers replay the same usage the caller saw. Billing and
+        // quota have already consumed each provider round independently.
+        upstream.usage = crate::headroom::combine_client_usage(&upstream.usage, prior);
+    }
+
     // Cache write is gated on the same policy as the lookup at the
     // top of dispatch — without a matching enabled cache_policy in
     // snapshot, we skip both read AND write so the cache backend
@@ -3612,7 +3652,7 @@ async fn dispatch(
         policy_cache.as_ref(),
         cache_key.as_ref(),
         // `Cache-Control: no-store` suppresses both layers' writes.
-        cc.no_store,
+        cc.no_store || crate::attribution::headroom_compression_failed(),
         // Generated images run to megabytes each.
         upstream.messages().any(|m| m.extra.contains_key("images")),
     ) {
@@ -3682,7 +3722,7 @@ async fn dispatch(
     // got. Deliberately here and not at the estimate above — the cache
     // entry and the quota total in between must see what the upstream
     // itself reported.
-    if usage_estimated {
+    if usage_estimated && prior_usage.is_none() {
         apply_estimated_usage(
             &mut upstream.usage,
             prompt_tokens_u32,
@@ -3845,8 +3885,6 @@ async fn dispatch_ensemble(
     let ensemble_cfg = ensemble_cfg.with_refs_resolved(snapshot);
     let ensemble_cfg = &ensemble_cfg;
 
-    let resolve_sub =
-        |display_name: &str| -> (String, String, String) { subcall_target(snapshot, display_name) };
     let effective_panel_member_usage =
         |member: &crate::ensemble::PanelOutcome| -> EffectiveSubcallUsage {
             EffectiveSubcallUsage {
@@ -3914,6 +3952,7 @@ async fn dispatch_ensemble(
         routing_parent: crate::quota::RoutingParent {
             name: &virtual_entry.value.display_name,
             entry_id: &virtual_entry.id,
+            tags: Some(&virtual_entry.value.tags),
             group: None,
         },
     };
@@ -4009,8 +4048,7 @@ async fn dispatch_ensemble(
                 failed,
                 judge,
             }) => {
-                let failure =
-                    emit_panel_then_fail(&panel, &failed, Some(&judge), ProxyError::Bridge(source));
+                let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), source);
                 reservation.commit_tokens(survivor_charge(&panel)).await;
                 return Err(failure);
             }
@@ -4082,16 +4120,39 @@ async fn dispatch_ensemble(
                 return Err(failure);
             }
         };
-        if let Err(refused) = crate::budget::gate(state, snapshot).check_provider_key(&judge_pk.id)
-        {
+        let selected_judge_key = crate::dispatch::selected_provider_key(
+            snapshot,
+            judge_model,
+            Some(client),
+            crate::dispatch::CredentialSurface::Bridge,
+        );
+        let scoped = crate::budget::gate(state, snapshot).check_scoped_model(
+            judge_model,
+            &[Some(&virtual_entry.value.tags)],
+            selected_judge_key.as_deref(),
+        );
+        let judge_budget = crate::budget::prefer_exhausted(scoped, || {
+            crate::budget::current_resource_gate(state).map_or(Ok(()), |budget| {
+                budget.check_attempt(
+                    auth,
+                    Some(&virtual_entry.value.tags),
+                    None,
+                    Some(&judge_model.tags),
+                    selected_judge_key.as_deref(),
+                    true,
+                )
+            })
+        });
+        if let Err(refused) = judge_budget {
             crate::attribution::settle_ensemble();
-            let err = BridgeError::upstream_status(refused.status().as_u16(), refused.to_string());
-            let failure = emit_panel_then_fail(
-                &panel,
-                &failed,
-                Some(&judge_failure(&err, false, Instant::now())),
-                refused,
+            let judge = crate::ensemble::SubcallFailure::admission_refusal(
+                judge_index,
+                "judge",
+                &ensemble_cfg.judge.model,
+                &refused,
+                Instant::now(),
             );
+            let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), refused);
             reservation.commit_tokens(panel_spent).await;
             return Err(failure);
         }
@@ -4130,18 +4191,24 @@ async fn dispatch_ensemble(
         // before opening the stream so a rate-limited judge fails fast (429);
         // the slot is then held for the stream's lifetime and the judge's own
         // tokens are added post-stream, mirroring the entry reservation below.
-        let judge_reservation = match crate::quota::reserve_model_only(
+        let judge_rl = crate::quota::ModelRateLimit::from_model(
+            &ensemble_cfg.judge.model,
+            &judge_entry.id,
+            &judge_entry.value,
+        );
+        let judge_reservation = match crate::quota::reserve_ensemble(
             state,
             snapshot,
             auth,
-            &ensemble_cfg.judge.model,
-            &judge_entry.id,
-            judge_model,
+            &judge_rl,
             Some(crate::quota::RoutingParent {
                 name: &virtual_entry.value.display_name,
                 entry_id: &virtual_entry.id,
+                tags: Some(&virtual_entry.value.tags),
                 group: None,
             }),
+            selected_judge_key.as_deref(),
+            crate::quota::EnsembleQuota::SingleAttempt,
         )
         .await
         {
@@ -4178,10 +4245,14 @@ async fn dispatch_ensemble(
             // then surface the bridge error (5xx → 502, 4xx preserved).
             Err(be) => {
                 crate::attribution::settle_ensemble();
+                let mut failed_judge = judge_failure(&be, false, judge_started);
+                if failed_judge.dispatched {
+                    failed_judge.provider_key_id.clone_from(&judge_pk.id);
+                }
                 let failure = emit_panel_then_fail(
                     &panel,
                     &failed,
-                    Some(&judge_failure(&be, false, judge_started)),
+                    Some(&failed_judge),
                     ProxyError::Bridge(be),
                 );
                 reservation.commit_tokens(panel_spent).await;
@@ -4189,9 +4260,11 @@ async fn dispatch_ensemble(
             }
         };
 
-        // The streamed judge estimator keys off `judge_model.upstream_model()`
-        // directly (below), so resolve_sub's upstream_model is unused here.
-        let (judge_model_id, judge_provider_key_id, _) = resolve_sub(&ensemble_cfg.judge.model);
+        let judge_model_id = judge_entry.id.clone();
+        let judge_provider_key_id = judge_pk.id.clone();
+        if crate::attribution::attempt_used_provider_key(judge_index) {
+            crate::attribution::note_confirmed_provider_key(&judge_provider_key_id);
+        }
         let judge_attempt_model = ensemble_cfg.judge.model.clone();
         let judge_attempt_index = judge_index;
 
@@ -4468,7 +4541,7 @@ async fn dispatch_ensemble(
                     } => {
                         // Carry the bridge error itself so its full envelope +
                         // status mapping survives (richer than a bare status).
-                        (panel, failed, Some(judge), ProxyError::Bridge(source))
+                        (panel, failed, Some(judge), source)
                     }
                     crate::ensemble::EnsembleError::InsufficientPanel { panel, failed, .. } => (
                         panel,
@@ -4546,8 +4619,9 @@ async fn dispatch_ensemble(
                          hits: &[aisix_core::GuardrailMonitorHit],
                          terminal_judge: bool| {
         emit_panel_rows(&outcome.panel, &outcome.failed, None, blocked, bypass);
-        let (judge_model_id, judge_provider_key_id, _) = resolve_sub(&outcome.judge_model);
-        let judge_pk = crate::usage_attr::ResolvedPk::resolve(snapshot, &judge_provider_key_id);
+        let judge_model_id = subcall_model_id(snapshot, &outcome.judge_model);
+        let judge_pk =
+            crate::usage_attr::ResolvedPk::resolve(snapshot, &outcome.judge_provider_key_id);
         emit_usage_event(
             state,
             snapshot,
@@ -4989,7 +5063,7 @@ fn emit_usage_event(
         snap,
         crate::operation::CHAT,
         event,
-        crate::usage_attr::usage_event_labels(&usage_model, pk),
+        crate::usage_attr::usage_attribution(&usage_model, pk),
         content.as_ref(),
         client.trace.as_ref(),
         terminal,
@@ -5196,11 +5270,13 @@ fn emit_failed_attempts(
     // The request's enforced-guardrail audit handle (AISIX-Cloud#1330);
     // stamped only on the event this call marks terminal.
     audit: &crate::usage_attr::GuardrailAudit,
+    usage_key_known: bool,
 ) {
     let last_failed = attempts.iter().rposition(|a| !a.success);
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
         // Each failed attempt hit its own target, hence its own key.
-        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id);
+        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
+            .with_usage_key_if(usage_key_known);
         emit_usage_event(
             state,
             snap,
@@ -5487,28 +5563,11 @@ struct StreamGuardrailContext {
     model_name: String,
 }
 
-/// An ensemble sub-call's target by display_name → (model_id,
-/// provider_key_id, upstream_model). The first two are telemetry
-/// attribution; the third is the tokenizer key for the #1074 estimation
-/// fallback — the estimator keys off the real upstream model, not the
-/// operator alias, exactly as the direct and streaming-judge paths do (a
-/// `gpt-4o` alias must select o200k_base, not the cl100k default an
-/// unrecognised alias falls back to). Empty ids if the target was deleted
-/// between dispatch and emit (cp-api stores NULL); the tokenizer then
-/// degrades to the display name.
-fn subcall_target(snap: &AisixSnapshot, display_name: &str) -> (String, String, String) {
-    match snap.models.get_by_name(display_name) {
-        Some(entry) => (
-            entry.id.clone(),
-            entry.value.provider_key_id.clone().unwrap_or_default(),
-            entry
-                .value
-                .upstream_model()
-                .unwrap_or(display_name)
-                .to_string(),
-        ),
-        None => (String::new(), String::new(), display_name.to_string()),
-    }
+fn subcall_model_id(snap: &AisixSnapshot, display_name: &str) -> String {
+    snap.models
+        .get_by_name(display_name)
+        .map(|entry| entry.id.clone())
+        .unwrap_or_default()
 }
 
 /// The request-scoped inputs every ensemble sub-call row carries, owned so
@@ -5535,7 +5594,19 @@ fn emit_failed_subcall(
     failure: &crate::ensemble::SubcallFailure,
     index: u32,
 ) {
-    let (target_model_id, provider_key_id, _) = subcall_target(snap, &failure.model);
+    let target = snap.models.get_by_name(&failure.model);
+    let target_model_id = target
+        .as_ref()
+        .map(|entry| entry.id.clone())
+        .unwrap_or_default();
+    let usage_key_known = !failure.provider_key_id.is_empty();
+    let provider_key_id = if usage_key_known {
+        failure.provider_key_id.clone()
+    } else {
+        target
+            .and_then(|entry| entry.value.provider_key_id.clone())
+            .unwrap_or_default()
+    };
     emit_failed_attempts(
         state,
         snap,
@@ -5559,6 +5630,7 @@ fn emit_failed_subcall(
         }],
         /* terminal_last */ false,
         &ctx.audit,
+        usage_key_known,
     );
 }
 
@@ -5610,12 +5682,10 @@ struct EnsembleSubcall {
 }
 
 impl EnsembleSubcall {
-    /// Resolve `outcome`'s target against `snap` (see [`subcall_target`]).
     fn of(snap: &AisixSnapshot, outcome: &crate::ensemble::PanelOutcome) -> Self {
-        let (model_id, provider_key_id, _) = subcall_target(snap, &outcome.model);
         Self {
-            model_id,
-            provider_key_id,
+            model_id: subcall_model_id(snap, &outcome.model),
+            provider_key_id: outcome.provider_key_id.clone(),
             attempt_model: outcome.model.clone(),
             usage: outcome.effective_usage.clone(),
             usage_estimated: outcome.usage_estimated,

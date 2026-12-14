@@ -133,6 +133,7 @@ pub(crate) struct SettledWinner {
     pub kind: &'static str,
     pub target_model: String,
     pub model_id: String,
+    pub provider_key_id: String,
     /// The attempt's own measured duration, as recorded. Taken from the
     /// record rather than measured here, so it does not absorb the
     /// post-dispatch work (the output scan, the cache write) the cancel
@@ -179,6 +180,8 @@ pub(crate) struct CancelContext {
     pub auth: Option<crate::auth::AuthenticatedKey>,
     /// See [`RouteIdentity`].
     pub route: RouteIdentity,
+    /// Provider Key confirmed by an upstream call outside the attempt loop.
+    pub confirmed_provider_key_id: String,
     /// `UsageEvent::request_headers`, from [`note_client`] or, on `/mcp`
     /// and `/a2a`, from [`note_request_headers`].
     pub request_headers: std::collections::BTreeMap<String, String>,
@@ -441,7 +444,12 @@ impl LineTokens {
 
 #[derive(Default)]
 struct Cell {
+    resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
+    headroom_usage: Option<aisix_gateway::UsageStats>,
+    headroom_prompt: Option<crate::token_estimate::PromptInput>,
+    headroom_compression_started: bool,
+    headroom_compression_failed: bool,
     cancel: CancelContext,
     /// See [`PendingAccessLog`]. `Some` only between a streaming handler
     /// returning and the request's terminal usage event going out.
@@ -652,8 +660,12 @@ pub(crate) struct InternalCall {
     /// The Model the call went to, empty for an inline classifier.
     pub(crate) model_id: String,
     pub(crate) model_name: String,
+    pub(crate) model_tags: aisix_core::Tags,
+    pub(crate) provider_key_tags: aisix_core::Tags,
     /// The Provider Key the call went out on.
     pub(crate) provider_key_id: String,
+    pub(crate) dispatched: bool,
+    pub(crate) caller_credential: bool,
     pub(crate) completed_at: String,
     pub(crate) status_code: u16,
     pub(crate) error_class: String,
@@ -673,6 +685,14 @@ pub(crate) struct InternalCall {
     pub(crate) abandoned: bool,
     pub(crate) provider_request_id: String,
     pub(crate) provider_model_version: String,
+    pub(crate) headroom: Option<HeadroomCallUsage>,
+}
+
+pub(crate) struct HeadroomCallUsage {
+    pub(crate) accounting: crate::token_estimate::CancelledUsage,
+    pub(crate) requested_model_id: String,
+    pub(crate) route_target_model_id: String,
+    pub(crate) service_tier: Option<String>,
 }
 
 /// The internal calls a request caused while it was being served.
@@ -707,6 +727,7 @@ impl InternalCallLedger {
 #[must_use = "an in-flight internal call must stay guarded until it settles"]
 pub(crate) struct InternalCallGuard {
     ledger: Option<Arc<InternalCallLedger>>,
+    response_tap: Option<Arc<aisix_gateway::ResponseHeaderTap>>,
     /// The child as far as it is known before the call returns.
     pending: Option<InternalCall>,
     started: Instant,
@@ -719,14 +740,21 @@ impl InternalCallGuard {
     /// The upstream has answered: the call's latency and span end here,
     /// even if counting its tokens still takes a while. The guard stays
     /// armed until [`Self::settle`].
-    pub(crate) fn mark_returned(&mut self) {
+    pub(crate) fn mark_returned(&mut self, dispatched: bool) {
         self.returned = Some(Instant::now());
+        if let Some(call) = &mut self.pending {
+            call.dispatched = dispatched;
+        }
     }
 
     /// The child as built before the call, timed, for the settled outcome
     /// to fill in. Disarms the cancellation record.
     pub(crate) fn settle(&mut self) -> InternalCall {
         let mut call = self.pending.take().expect("an internal call settles once");
+        call.caller_credential = self
+            .response_tap
+            .as_ref()
+            .is_some_and(|tap| tap.has_caller_credential());
         let returned = self.returned.unwrap_or_else(Instant::now);
         call.completed_at = aisix_obs::UsageEvent::occurred_at_now();
         call.settled_at = Some(returned);
@@ -752,6 +780,14 @@ impl Drop for InternalCallGuard {
         call.settled_at = Some(Instant::now());
         call.latency_ms = crate::attempt::measured_ms(self.started.elapsed());
         call.abandoned = true;
+        call.dispatched |= self
+            .response_tap
+            .as_ref()
+            .is_some_and(|tap| tap.has_response());
+        call.caller_credential = self
+            .response_tap
+            .as_ref()
+            .is_some_and(|tap| tap.has_caller_credential());
         ledger.record(call);
     }
 }
@@ -763,23 +799,54 @@ impl Drop for InternalCallGuard {
 pub(crate) struct RequestAttribution {
     cell: Mutex<Cell>,
     bodies: BodyCounters,
+    usage_request: std::sync::OnceLock<Arc<aisix_obs::UsageRequest>>,
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
+    pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
 }
 
 impl RequestAttribution {
+    pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
+        let mut cell = self.lock();
+        cell.headroom_usage = Some(match cell.headroom_usage.take() {
+            Some(previous) => previous.saturating_add(&detail.accounting.usage),
+            None => detail.accounting.usage.clone(),
+        });
+        drop(cell);
+        call.headroom = Some(detail);
+        self.internal_calls.record(call);
+    }
+
+    pub(crate) fn used_caller_credential(&self) -> bool {
+        self.response_tap.has_caller_credential()
+    }
+
+    pub(crate) fn note_headroom_compression(&self) {
+        self.lock().headroom_compression_started = true;
+    }
+
+    pub(crate) fn set_headroom_prompt(&self, prompt: Option<crate::token_estimate::PromptInput>) {
+        self.lock().headroom_prompt = prompt;
+    }
+
+    pub(crate) fn headroom_compression_failed(&self) {
+        self.lock().headroom_compression_failed = true;
+    }
+
     /// A sub-call scope that cannot change the parent request's target
     /// attribution but still records its internal calls on the parent.
     fn detached_child(&self) -> Self {
         Self {
             cell: Mutex::new(Cell::default()),
             bodies: BodyCounters::default(),
+            usage_request: std::sync::OnceLock::new(),
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
             response_tap: Arc::default(),
+            sse: None,
         }
     }
 
@@ -797,6 +864,46 @@ impl RequestAttribution {
                 request_id,
             )),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_sse(mut self, sse: Option<Arc<crate::sse_diagnostics::SseRequest>>) -> Self {
+        if let Some(request) = sse.as_ref() {
+            let request = Arc::clone(request);
+            let tap =
+                Arc::get_mut(&mut self.response_tap).expect("unshared request attribution tap");
+            let credentials = request.observes_credentials().then(|| {
+                let request = Arc::clone(&request);
+                Arc::new(
+                    move |credential: aisix_gateway::response_tap::SseCredential<'_>| {
+                        request.note_credential(credential);
+                    },
+                ) as aisix_gateway::response_tap::SseCredentialObserver
+            });
+            tap.set_sse_observer(
+                Arc::new(move |status, encoded, protected, scope| {
+                    request.start(status, encoded, protected, scope)
+                }),
+                credentials,
+            );
+        }
+        self.sse = sse;
+        self
+    }
+
+    pub(crate) fn sse_response_head(&self, response: &axum::response::Response) {
+        if let Some(sse) = &self.sse {
+            let mut scope = self.response_tap.sse_model_scope();
+            let cell = self.lock();
+            if scope.api_key.is_none() && !cell.cancel.api_key_id.is_empty() {
+                scope.api_key = Some(cell.cancel.api_key_id.clone());
+            }
+            if scope.model.is_none() && !cell.resolved.requested_model_id.is_empty() {
+                scope.model = Some(cell.resolved.requested_model_id.clone());
+                scope.model_name = Some(cell.resolved.requested_model.clone());
+            }
+            drop(cell);
+            sse.response_head(response, &scope);
         }
     }
 
@@ -918,6 +1025,9 @@ impl RequestAttribution {
     /// held line with its final body sizes. Called once, by the telemetry
     /// middleware's guard.
     pub(crate) fn finish(&self) {
+        if let Some(sse) = &self.sse {
+            sse.end(aisix_gateway::sse_observe::SseEnd::Dropped);
+        }
         let mut cell = self.lock();
         cell.finished = true;
         let mut line = cell.ready_line.take();
@@ -1012,6 +1122,19 @@ fn write_line(line: ReadyLine, sizes: (Option<u64>, Option<u64>), span: Option<t
 
 tokio::task_local! {
     static CURRENT: Arc<RequestAttribution>;
+}
+
+pub(crate) fn pin_resource_tags(state: &crate::ProxyState, snap: &aisix_core::AisixSnapshot) {
+    let _ = CURRENT.try_with(|req| {
+        req.lock().resource_tags = Some(state.resource_tags.for_snapshot(snap));
+    });
+}
+
+pub(crate) fn resource_tags() -> Option<Arc<crate::usage_attr::ResourceTagSnapshot>> {
+    CURRENT
+        .try_with(|req| req.lock().resource_tags.clone())
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn user_agent() -> Option<Arc<crate::client_ip::InboundUserAgent>> {
@@ -1157,6 +1280,51 @@ pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
 }
 
+pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
+    CURRENT.try_with(|a| a.sse.clone()).ok().flatten()
+}
+
+pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {
+    CURRENT.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn usage_request() -> Arc<aisix_obs::UsageRequest> {
+    CURRENT
+        .try_with(|attribution| {
+            attribution
+                .usage_request
+                .get_or_init(Default::default)
+                .clone()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn headroom_usage() -> Option<aisix_gateway::UsageStats> {
+    CURRENT
+        .try_with(|a| a.lock().headroom_usage.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn take_headroom_prompt() -> Option<crate::token_estimate::PromptInput> {
+    CURRENT
+        .try_with(|a| a.lock().headroom_prompt.take())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn headroom_compression_failed() -> bool {
+    CURRENT
+        .try_with(|a| a.lock().headroom_compression_failed)
+        .unwrap_or(false)
+}
+
+pub(crate) fn headroom_compression_started() -> bool {
+    CURRENT
+        .try_with(|a| a.lock().headroom_compression_started)
+        .unwrap_or(false)
+}
+
 /// Start one internal call: `call` is its child as known before the call
 /// goes out. Call this immediately before awaiting the upstream, keep
 /// the guard alive across the await, then [`InternalCallGuard::settle`] and
@@ -1169,6 +1337,7 @@ pub(crate) fn begin_internal_call(call: InternalCall) -> InternalCallGuard {
         ledger: CURRENT
             .try_with(|attribution| Arc::clone(&attribution.internal_calls))
             .ok(),
+        response_tap: CURRENT.try_with(|a| Arc::clone(&a.response_tap)).ok(),
         pending: Some(call),
         started: Instant::now(),
         returned: None,
@@ -1328,6 +1497,12 @@ pub(crate) fn note_request_headers(headers: &std::collections::BTreeMap<String, 
 /// unconditionally, so the later writer wins — which changes nothing,
 /// because both read the id off the same `api_key` row extension.
 pub(crate) fn note_authenticated(auth: &crate::auth::AuthenticatedKey) {
+    aisix_gateway::response_tap::note_sse_model_scope(|| {
+        aisix_gateway::response_tap::SseModelScope {
+            api_key: Some(auth.entry.id.clone()),
+            ..Default::default()
+        }
+    });
     with_cancel(|c| {
         c.api_key_id = auth.entry.id.clone();
         c.auth = Some(auth.clone());
@@ -1437,6 +1612,7 @@ pub(crate) fn note_attempt_settled(rec: &AttemptRecord) {
                 kind: rec.kind,
                 target_model: rec.target_model.clone(),
                 model_id: rec.target_model_id.clone(),
+                provider_key_id: rec.provider_key_id.clone(),
                 latency_ms: rec.latency_ms,
             });
         } else {
@@ -1696,6 +1872,35 @@ pub(crate) fn note_upstream_wait_begin() {
     });
 }
 
+/// The response tap is cleared at each attempt start, so an in-flight
+/// attempt can only observe its own upstream response.
+pub(crate) fn observed_upstream_response() -> bool {
+    CURRENT
+        .try_with(|a| a.response_tap.has_response())
+        .unwrap_or(false)
+}
+
+pub(crate) fn note_confirmed_provider_key(id: &str) {
+    with_cancel(|c| c.confirmed_provider_key_id = id.to_owned());
+}
+
+pub(crate) fn confirmed_provider_key_id() -> String {
+    CURRENT
+        .try_with(|a| a.lock().cancel.confirmed_provider_key_id.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn attempt_used_provider_key(index: u32) -> bool {
+    CURRENT
+        .try_with(|a| {
+            a.lock()
+                .attempt_responses
+                .get(&index)
+                .is_some_and(|response| response.received && !response.caller_credential)
+        })
+        .unwrap_or(false)
+}
+
 /// Close the upstream wait [`note_upstream_wait_begin`] opened: the
 /// upstream answered (`success`) or failed.
 pub(crate) fn note_upstream_wait_end(success: bool) {
@@ -1732,22 +1937,19 @@ pub(crate) async fn capture_subcall_response<T, E>(
     streaming: bool,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    let tap = CURRENT
-        .try_with(|a| a.response_tap.for_subcall())
-        .ok()
-        .flatten();
+    let tap = CURRENT.try_with(|a| a.response_tap.for_subcall()).ok();
     let Some(tap) = tap else {
         return call.await;
     };
     let result = aisix_gateway::response_tap::scope(tap.clone(), call).await;
-    if streaming || result.is_err() {
-        let mut response = tap.take();
-        response.headers.clear();
-        response.request_id.clear();
-        if !response.is_empty() {
-            let _ =
-                CURRENT.try_with(|a| a.lock().attempt_responses.insert(attempt_index, response));
-        }
+    let mut response = tap.take();
+    response.headers.clear();
+    response.request_id.clear();
+    if !streaming && result.is_ok() {
+        response.discard_success_body();
+    }
+    if !response.is_empty() {
+        let _ = CURRENT.try_with(|a| a.lock().attempt_responses.insert(attempt_index, response));
     }
     result
 }
@@ -1778,6 +1980,23 @@ pub(crate) fn take_attempt_upstream_response(
             response
         })
         .unwrap_or_default()
+}
+
+pub(crate) fn take_in_flight_sse(
+    attempt_index: u32,
+) -> Option<Arc<aisix_gateway::response_tap::SseHttpTap>> {
+    CURRENT
+        .try_with(|a| {
+            let matches = a
+                .lock()
+                .cancel
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| active.index == attempt_index);
+            matches.then(|| a.response_tap.take().sse).flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 /// See [`CancelContext::failure_request`].

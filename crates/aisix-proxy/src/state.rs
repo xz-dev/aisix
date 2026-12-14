@@ -263,6 +263,7 @@ pub struct ProxyStateInner {
     pub hub: Arc<Hub>,
     pub limiter: Arc<Limiter>,
     pub(crate) policy_index: Arc<crate::policy_index::LivePolicyIndex>,
+    pub(crate) resource_tags: Arc<crate::usage_attr::LiveResourceTags>,
     pub(crate) jwt_bindings: Arc<crate::jwt_index::LiveJwtBindings>,
     pub metrics: Arc<Metrics>,
     pub cache: Option<CacheBackends>,
@@ -403,6 +404,14 @@ fn guardrail_embedder_slot(
 }
 
 impl ProxyState {
+    /// Load the configuration the model or upstream credential is selected
+    /// from and pin its tags to responses that outlive this handler.
+    pub(crate) fn load_dispatch_snapshot(&self) -> Arc<AisixSnapshot> {
+        let snapshot = self.snapshot.load();
+        crate::attribution::pin_resource_tags(self, &snapshot);
+        snapshot
+    }
+
     /// Resolve a chain this endpoint runs on responses before reading upstream output.
     pub(crate) fn resolve_output_guardrails(
         &self,
@@ -410,7 +419,8 @@ impl ProxyState {
     ) -> aisix_guardrails::GuardrailChain {
         use aisix_guardrails::Guardrail;
         let chain = self.guardrail_index.resolve(context);
-        if aisix_gateway::wants_upstream_error_body()
+        if (aisix_gateway::wants_upstream_error_body()
+            || aisix_gateway::response_tap::observes_sse())
             && (chain.redacts_output() || chain.stream_output_policy().holds_back())
         {
             aisix_gateway::protect_upstream_output();
@@ -458,6 +468,7 @@ impl ProxyState {
             hub,
             limiter,
             policy_index: Arc::new(crate::policy_index::LivePolicyIndex::default()),
+            resource_tags: Arc::default(),
             jwt_bindings: Arc::new(crate::jwt_index::LiveJwtBindings::default()),
             metrics,
             cache: Some(CacheBackends::memory_only()),
@@ -517,6 +528,7 @@ impl ProxyState {
             hub,
             limiter,
             policy_index: Arc::new(crate::policy_index::LivePolicyIndex::default()),
+            resource_tags: Arc::default(),
             jwt_bindings: Arc::new(crate::jwt_index::LiveJwtBindings::default()),
             metrics,
             cache: Some(CacheBackends::memory_only()),
@@ -590,6 +602,7 @@ impl ProxyState {
             hub,
             limiter,
             policy_index: Arc::new(crate::policy_index::LivePolicyIndex::default()),
+            resource_tags: Arc::default(),
             jwt_bindings: Arc::new(crate::jwt_index::LiveJwtBindings::default()),
             metrics,
             cache,

@@ -163,6 +163,17 @@ impl JobTarget {
     fn provider_label(&self) -> &str {
         self.model_entry.value.provider.as_deref().unwrap_or("")
     }
+
+    fn configured_credential(&self) -> Option<&ResourceEntry<ProviderKey>> {
+        let slot = if self.adapter == Adapter::AzureOpenai
+            && !aisix_provider_azure_openai::uses_entra_credentials(&self.secret)
+        {
+            "api-key"
+        } else {
+            "authorization"
+        };
+        (!self.forwarded_client.claims(slot)).then_some(self.pk_entry.as_ref())
+    }
 }
 
 fn supported_adapter(pk: &ProviderKey) -> Option<Adapter> {
@@ -393,7 +404,7 @@ async fn send_upstream(
     // is what keeps a colliding operator header from putting two values of
     // e.g. `x-aisix-request-id` on the wire.
     let mut headers = HeaderMap::new();
-    match target.adapter {
+    let auth_header = match target.adapter {
         // An Entra ID client-credentials secret is exchanged for a bearer
         // token, as on every other Azure route; a resource key goes out as
         // `api-key`.
@@ -403,14 +414,16 @@ async fn send_upstream(
                 .map_err(ProxyError::Bridge)?;
             let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
                 .map_err(ProxyError::Bridge)?;
-            headers.insert(name, value);
+            headers.insert(name.clone(), value);
+            name
         }
         _ => {
             if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {}", target.secret)) {
                 headers.insert(header::AUTHORIZATION, v);
             }
+            header::AUTHORIZATION
         }
-    }
+    };
     if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
         headers.insert(axum::http::HeaderName::from_static("x-aisix-request-id"), v);
     }
@@ -442,7 +455,12 @@ async fn send_upstream(
     }
 
     crate::attribution::note_upstream_wait_begin();
+    let caller_credential = target.forwarded_client.claims(auth_header.as_str());
+    aisix_gateway::response_tap::note_upstream_credential(caller_credential);
     let sent = builder.send().await;
+    if sent.is_ok() && !caller_credential {
+        crate::attribution::note_confirmed_provider_key(&target.pk_entry.id);
+    }
     if sent.is_err() {
         crate::attribution::note_upstream_wait_end(false);
     }
@@ -451,8 +469,7 @@ async fn send_upstream(
     };
     let resp = sent
         .map_err(|e| {
-            let err =
-                aisix_gateway::BridgeError::Transport(aisix_gateway::transport_error_message(&e));
+            let err = aisix_gateway::BridgeError::http_transport(&e);
             note_deployment(err.http_status());
             crate::cooldown::note_failure(
                 &state.runtime_status,
@@ -578,6 +595,7 @@ fn job_guardrail_context<'a>(
     aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &target.model_entry.id,
+        model_tags: Some(&target.model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -781,7 +799,7 @@ fn emit_job_usage_event(
         snap,
         surface,
         event,
-        crate::usage_attr::usage_event_labels(&usage_model, &pk),
+        crate::usage_attr::usage_attribution(&usage_model, &pk),
         None,
         client.trace.as_ref(),
         /* terminal */ true,
@@ -1109,7 +1127,7 @@ pub(crate) async fn create_file(
             form = form.text(name, v);
         }
 
-        let snapshot = &**snapshot.insert(state.snapshot.load());
+        let snapshot = &**snapshot.insert(state.load_dispatch_snapshot());
         crate::usage_attr::note_failure_request(snapshot, || Value::Object(captured).to_string());
 
         if !saw_file {
@@ -1121,7 +1139,7 @@ pub(crate) async fn create_file(
         let wanted = form_model.or_else(|| explicit_model(&params, &headers));
         let target = resolve_target(snapshot, &auth, wanted.as_deref(), &client)?;
 
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             snapshot,
             &auth,
@@ -1130,9 +1148,11 @@ pub(crate) async fn create_file(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
+            target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/files", "")?;
         let (status, resp_headers, bytes) = send_upstream(
@@ -1330,7 +1350,7 @@ pub(crate) async fn create_batch(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     crate::usage_attr::note_failure_request(&snapshot, || {
         String::from_utf8_lossy(&body).into_owned()
     });
@@ -1386,7 +1406,7 @@ pub(crate) async fn create_batch(
             &mut applied,
         )
         .await?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1395,9 +1415,11 @@ pub(crate) async fn create_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
+            target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/batches", "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1467,13 +1489,13 @@ pub(crate) async fn get_batch(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let result = async {
         require_safe_upstream_id(&raw)?;
         let wanted = embedded.or_else(|| explicit_model(&params, &headers));
         let target = resolve_target(&snapshot, &auth, wanted.as_deref(), &client)?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1482,9 +1504,11 @@ pub(crate) async fn get_batch(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
+            target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, &format!("/batches/{raw}"), "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1514,7 +1538,7 @@ pub(crate) async fn get_batch(
         // batch downloads the output JSONL and emits real token usage.
         if status == StatusCode::OK {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                maybe_attribute_batch(&state, &auth, &client, &target, &raw, &v);
+                maybe_attribute_batch(&state, &snapshot, &auth, &client, &target, &raw, &v);
             }
         }
 
@@ -1642,7 +1666,7 @@ pub(crate) async fn create_ft_job(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     crate::usage_attr::note_failure_request(&snapshot, || {
         String::from_utf8_lossy(&body).into_owned()
     });
@@ -1695,7 +1719,7 @@ pub(crate) async fn create_ft_job(
             &mut applied,
         )
         .await?;
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1704,9 +1728,11 @@ pub(crate) async fn create_ft_job(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
+            target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let url = upstream_url(&target, "/fine_tuning/jobs", "")?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
@@ -1885,7 +1911,7 @@ async fn forward_simple(
     let mut applied: Vec<aisix_core::AppliedGuardrail> = Vec::new();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     if let Some(body) = &spec.body {
         crate::usage_attr::note_failure_request(&snapshot, || {
             String::from_utf8_lossy(body).into_owned()
@@ -1917,7 +1943,7 @@ async fn forward_simple(
             )
             .await?;
         }
-        let _reservation = crate::quota::enforce(
+        let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
@@ -1926,9 +1952,11 @@ async fn forward_simple(
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
+            Some(&target.model_entry.value.tags),
+            target.configured_credential(),
+            Some(&target.pk_entry.id),
         )
         .await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_entry.id)?;
 
         let query = forwardable_query(spec.raw_query.as_deref());
         let url = upstream_url(&target, &spec.upstream_path, &query)?;
@@ -2049,6 +2077,7 @@ fn batch_attribution_request_id(raw_batch_id: &str, idx: usize, multi: bool) -> 
 /// (see [`batch_attribution_request_id`]).
 fn maybe_attribute_batch(
     state: &ProxyState,
+    snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     // The request that observed completion — the same one the caller
     // identity below is taken from.
@@ -2077,6 +2106,7 @@ fn maybe_attribute_batch(
     }
 
     let state = state.clone();
+    let resource_tags = state.resource_tags.for_snapshot(snapshot);
     let api_key_id = auth.entry.id.clone();
     // The caller that observed the batch complete, resolved now: its
     // member, team and tags are what the attribution rows carry, so with
@@ -2093,10 +2123,15 @@ fn maybe_attribute_batch(
     let pk_entry = target.pk_entry.clone();
     let pk_conn = target.pk_entry.value.upstream_connection();
     let raw_batch_id = raw_batch_id.to_string();
+    let usage_request = state
+        .usage_sink
+        .is_enabled()
+        .then(crate::attribution::usage_request);
 
     tokio::spawn(async move {
         if let Err(e) = attribute_batch_usage(
             &state,
+            &resource_tags,
             &api_key_id,
             jwt.as_ref(),
             &caller,
@@ -2111,6 +2146,7 @@ fn maybe_attribute_batch(
             pk_conn.as_ref(),
             &raw_batch_id,
             &output_file_id,
+            usage_request.as_ref(),
         )
         .await
         {
@@ -2131,6 +2167,7 @@ fn maybe_attribute_batch(
 #[allow(clippy::too_many_arguments)]
 async fn attribute_batch_usage(
     state: &ProxyState,
+    resource_tags: &crate::usage_attr::ResourceTagSnapshot,
     api_key_id: &str,
     jwt: Option<&std::sync::Arc<crate::auth::JwtIdentity>>,
     caller: &aisix_gateway::CallerIdentity,
@@ -2145,6 +2182,7 @@ async fn attribute_batch_usage(
     conn: Option<&aisix_core::models::provider_key::UpstreamConnection>,
     raw_batch_id: &str,
     output_file_id: &str,
+    usage_request: Option<&Arc<aisix_obs::UsageRequest>>,
 ) -> Result<(), String> {
     let url = match adapter {
         Adapter::AzureOpenai => {
@@ -2253,7 +2291,10 @@ async fn attribute_batch_usage(
             // NO-GUARDRAIL-CHAIN: a retroactive billing row for work the
             // provider did inside a batch. There is no request here, so no
             // chain was ever resolved and nothing could have been bypassed.
+            // The download key can differ from the submission key. The
+            // routed batch ID records only the model.
             request_id,
+            usage_request: usage_request.cloned(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
             model_id: model_id.to_string(),
             api_key_id: api_key_id.to_string(),
@@ -2289,6 +2330,7 @@ async fn attribute_batch_usage(
             ..Default::default()
         };
         crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
+        resource_tags.stamp(&mut event);
         // Attribution names the identity that observed completion — the
         // same caller the event's api_key_id already reflects.
         crate::usage_attr::apply_caller_identity(&mut event, jwt, caller);
@@ -2947,6 +2989,7 @@ mod tests {
             if ev.inbound_protocol == "batch" {
                 agg = Some(ev);
             } else {
+                assert_eq!(ev.provider_key_id, PK_A);
                 mgmt += 1;
             }
         }
@@ -2964,6 +3007,7 @@ mod tests {
             batch_attribution_request_id("batch_1", 0, false)
         );
         assert!(agg.is_final_attempt, "a batch row stands for itself");
+        assert!(agg.provider_key_id.is_empty());
         assert_eq!(agg.prompt_tokens, 17);
         assert_eq!(agg.completion_tokens, 8);
         assert_eq!(agg.cached_prompt_tokens, 2);

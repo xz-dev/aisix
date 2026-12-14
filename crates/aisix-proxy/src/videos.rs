@@ -70,7 +70,7 @@
 //! control-plane follow-up; the GET routes emit no usage events by
 //! design (poll traffic would flood /logs with no billing signal).
 
-use aisix_core::AppliedGuardrail;
+use aisix_core::{AisixSnapshot, AppliedGuardrail, ProviderKey, ResourceEntry};
 use aisix_obs::{AccessLog, UsageEvent};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -78,7 +78,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::auth::AuthenticatedKey;
@@ -1128,46 +1130,47 @@ fn resolve_video_target(
 
 // ─────────────────────── upstream plumbing ───────────────────────
 
-/// [`provider_call_once`] under the target model's retry budget.
-async fn provider_call(
-    state: &ProxyState,
-    target: &VideoTarget,
-    method: reqwest::Method,
-    url: &str,
-    body: Option<&serde_json::Value>,
-    request_id: &str,
-) -> Result<serde_json::Value, ProxyError> {
-    // Every /v1/videos JSON round-trip after the submit — poll, content-URL
-    // fetch — funnels through here, so wrapping this one function gives
-    // those routes a retry budget. The submit walks a Model Group's targets
-    // instead (`dispatch_create`), with the same permit.
-    let timeout =
-        crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)
-            .request;
-    crate::routing::retrying_dispatch_gated(
-        state,
-        &target.model_entry.value,
-        "/v1/videos",
-        |e| retry_permit(&method, e),
-        || {
-            let call = provider_call_once(
-                state,
-                target,
-                method.clone(),
-                url,
-                body,
-                request_id,
-                timeout,
-            );
-            async move {
-                let result = call.await;
-                note_deployment(state, target, result.as_ref().map(|_| 200));
-                result
-            }
-        },
-    )
-    .await
-    .map_err(ProxyError::Bridge)
+struct VideoFollowup<'a> {
+    state: &'a ProxyState,
+    snapshot: &'a AisixSnapshot,
+    auth: &'a AuthenticatedKey,
+    model_tags: &'a aisix_core::Tags,
+    provider_key: Option<Arc<ResourceEntry<ProviderKey>>>,
+    budget: crate::budget::BudgetGate,
+}
+
+impl<'a> VideoFollowup<'a> {
+    fn new(
+        state: &'a ProxyState,
+        snapshot: &'a AisixSnapshot,
+        auth: &'a AuthenticatedKey,
+        target: &'a VideoTarget,
+    ) -> Self {
+        let provider_key = if target.forwarded_client.claims("authorization") {
+            None
+        } else {
+            snapshot.provider_keys.get_by_id(&target.pk_id)
+        };
+        Self {
+            state,
+            snapshot,
+            auth,
+            model_tags: &target.model_entry.value.tags,
+            provider_key,
+            budget: crate::budget::gate(state, snapshot),
+        }
+    }
+
+    async fn reserve_attempt(&self) -> Result<aisix_ratelimit::MultiReservation, ProxyError> {
+        crate::quota::reserve_credential_attempt(
+            self.state,
+            self.snapshot,
+            self.auth,
+            self.provider_key.as_deref(),
+            Some(self.model_tags),
+        )
+        .await
+    }
 }
 
 /// One follow-up round-trip's `aisix_deployment_*` sample; the submit is
@@ -1197,7 +1200,12 @@ fn note_deployment(
 /// make the same call for their own paid generation POSTs. GETs (poll /
 /// content URL) retry everything.
 fn retry_permit(method: &reqwest::Method, e: &aisix_gateway::BridgeError) -> bool {
-    method == reqwest::Method::GET || !matches!(e, aisix_gateway::BridgeError::UpstreamDecode(_))
+    method == reqwest::Method::GET
+        || !matches!(
+            e,
+            aisix_gateway::BridgeError::UpstreamDecode(_)
+                | aisix_gateway::BridgeError::UpstreamBodyUnread { .. }
+        )
 }
 
 /// One provider HTTP round-trip: Bearer auth (all three vendors),
@@ -1261,6 +1269,7 @@ fn provider_call_once<'a>(
     }
     // Last, and overwriting — see the field's doc comment.
     target.forwarded_client.apply(&mut headers);
+    target.forwarded_client.note_auth_source("authorization");
 
     let mut builder = client.request(method, url).headers(headers);
     if let Some(b) = body {
@@ -1301,19 +1310,63 @@ fn provider_call_once<'a>(
 }
 
 /// Poll the provider task for a decoded video id and reduce it to the
-/// unified view. Shared by the two GET routes. Charset-guards the
-/// decoded (attacker-suppliable) task id before interpolating it into
-/// the upstream URL.
+/// unified view. Both GET routes are exempt from model layers and
+/// reserve the caller's layers once (AISIX-Cloud#1118 decision 3).
 async fn poll_task(
-    state: &ProxyState,
+    gate: &VideoFollowup<'_>,
     target: &VideoTarget,
     task_id: &str,
     request_id: &str,
 ) -> Result<PollView, ProxyError> {
+    let state = gate.state;
+    let request_reservation =
+        crate::quota::enforce_credential_request(state, gate.snapshot, gate.auth).await?;
+    gate.budget.check_provider_key(&target.pk_id)?;
     crate::jobs::require_safe_upstream_id(task_id)?;
     let url = target.provider.poll_url(&target.base_url, task_id);
-    let v = provider_call(state, target, reqwest::Method::GET, &url, None, request_id).await?;
-    target.provider.parse_poll(&v)
+    let timeout =
+        crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)
+            .request;
+    let initial = match gate.reserve_attempt().await {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            request_reservation.refund().await;
+            return Err(error);
+        }
+    };
+    let mut first_attempt = Some(initial);
+    let result =
+        crate::routing::retrying_dispatch(state, &target.model_entry.value, "/v1/videos", || {
+            let first = first_attempt.take();
+            let url = &url;
+            async move {
+                let _reservation = match first {
+                    Some(reservation) => reservation,
+                    None => match gate.reserve_attempt().await {
+                        Ok(reservation) => reservation,
+                        Err(error) => return Ok(Err(error)),
+                    },
+                };
+                let result = provider_call_once(
+                    state,
+                    target,
+                    reqwest::Method::GET,
+                    url,
+                    None,
+                    request_id,
+                    timeout,
+                )
+                .await;
+                note_deployment(state, target, result.as_ref().map(|_| 200));
+                result.map(Ok)
+            }
+        })
+        .await;
+    request_reservation
+        .commit_tokens(aisix_ratelimit::TokenCharge::NONE)
+        .await;
+    let value = result.map_err(ProxyError::Bridge)??;
+    target.provider.parse_poll(&value)
 }
 
 /// Stream a Proxy-delivery provider's authenticated content endpoint back to
@@ -1336,13 +1389,15 @@ async fn poll_task(
 /// instead of hanging forever. Upstream `Content-Type` and `Content-Length`
 /// (when present) are relayed and a download `Content-Disposition` is set.
 async fn proxy_content(
-    state: &ProxyState,
+    gate: &VideoFollowup<'_>,
     target: &VideoTarget,
     url: &str,
     request_id: &str,
 ) -> Result<Response, ProxyError> {
+    let reservation = gate.reserve_attempt().await?;
+    let state = gate.state;
     let client = crate::http_client::client_for(target.conn.as_ref());
-    // Same map-then-merge shape as `provider_call` — see the comment there
+    // Same map-then-merge shape as `provider_call_once` — see the comment there
     // on why the gateway-owned names cannot be appended to.
     let mut headers = axum::http::HeaderMap::new();
     if let Ok(v) = header::HeaderValue::from_str(&format!("Bearer {}", target.secret)) {
@@ -1424,14 +1479,18 @@ async fn proxy_content(
     // span: without it the per-chunk read-timeout warnings lose their
     // request-id correlation, unlike every other streaming path in the crate
     // (chat / messages / responses / responses_bridge all wrap the same way).
-    let wrapped: std::pin::Pin<
-        Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>,
-    > = Box::pin(crate::request_id::in_request_span(
-        crate::stream_timeout::with_read_timeout_bytes(
-            aisix_gateway::upstream_body_stream(resp),
-            stream_budget,
-        ),
-    ));
+    let chunks = crate::stream_timeout::with_read_timeout_bytes(
+        aisix_gateway::upstream_body_stream(resp),
+        stream_budget,
+    );
+    let stream_hold = reservation.into_stream_hold();
+    let wrapped = crate::request_id::in_request_span(async_stream::stream! {
+        let _hold = stream_hold;
+        futures::pin_mut!(chunks);
+        while let Some(chunk) = chunks.next().await {
+            yield chunk;
+        }
+    });
     let mut response = Response::new(axum::body::Body::from_stream(wrapped));
     let headers = response.headers_mut();
     headers.insert(
@@ -1668,7 +1727,7 @@ pub async fn create_video(
     let model_name = body.model.clone();
 
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     // See `embeddings`: filled inside `dispatch_create` so the failure
     // branch — where a guardrail block lands — stamps the enforced hits
@@ -1871,6 +1930,7 @@ async fn dispatch_create(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -1932,6 +1992,7 @@ async fn dispatch_create(
         auth,
         &mut reservation,
         client,
+        crate::dispatch::CredentialSurface::Bearer,
         &body.model,
         &model_entry,
         routing_out,
@@ -2131,7 +2192,7 @@ pub async fn get_video(
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let (target, task_id, requested_alias) =
         match resolve_get_target(&snapshot, &auth, &video_id, &client) {
@@ -2142,17 +2203,8 @@ pub async fn get_video(
         };
 
     let result: Result<Response, ProxyError> = async {
-        // Poll traffic is exempt from model-level limits BY DESIGN
-        // (AISIX-Cloud#1118 decision 3): a client polling a task it
-        // already paid an RPM slot to submit must not starve itself.
-        // Key-level layers still apply.
-        let reservation = crate::quota::enforce(&state, &snapshot, &auth, None).await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_id)?;
-        let result = poll_task(&state, &target, &task_id, &client.request_id).await;
-        reservation
-            .commit_tokens(aisix_ratelimit::TokenCharge::NONE)
-            .await;
-        let poll = result?;
+        let gate = VideoFollowup::new(&state, &snapshot, &auth, &target);
+        let poll = poll_task(&gate, &target, &task_id, &client.request_id).await?;
         // Echo the name the caller submitted under, not the row's own — the
         // two differ for a wildcard row, and the submit response already
         // echoed the caller's (`model_echo`). But that name is decoded from a
@@ -2212,7 +2264,7 @@ pub async fn video_content(
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
 
     let (target, task_id, _) = match resolve_get_target(&snapshot, &auth, &video_id, &client) {
         Ok(resolved) => resolved,
@@ -2222,14 +2274,8 @@ pub async fn video_content(
     };
 
     let result: Result<(Response, bool), ProxyError> = async {
-        // Same model-layer exemption as the poll route (see get_video).
-        let reservation = crate::quota::enforce(&state, &snapshot, &auth, None).await?;
-        crate::budget::gate(&state, &snapshot).check_provider_key(&target.pk_id)?;
-        let result = poll_task(&state, &target, &task_id, &client.request_id).await;
-        reservation
-            .commit_tokens(aisix_ratelimit::TokenCharge::NONE)
-            .await;
-        let poll = result?;
+        let gate = VideoFollowup::new(&state, &snapshot, &auth, &target);
+        let poll = poll_task(&gate, &target, &task_id, &client.request_id).await?;
 
         let mut relays_body = false;
         let response = match poll.status {
@@ -2274,7 +2320,7 @@ pub async fn video_content(
                     }
                     ContentDelivery::Proxy { url } => {
                         relays_body = true;
-                        proxy_content(&state, &target, &url, &client.request_id).await?
+                        proxy_content(&gate, &target, &url, &client.request_id).await?
                     }
                 }
             }
@@ -2388,7 +2434,7 @@ fn emit_submit_usage_event(
         snap,
         crate::operation::VIDEO_GENERATION,
         event,
-        crate::usage_attr::usage_event_labels(&usage_model, &pk),
+        crate::usage_attr::usage_attribution(&usage_model, &pk),
         None,
         client.trace.as_ref(),
         /* terminal */ true,
@@ -2411,6 +2457,17 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // ───────────────────────── pure-function tests ─────────────────────────
+
+    #[test]
+    fn response_body_read_failure_allows_a_poll_retry_but_not_a_resubmission() {
+        let error = aisix_gateway::BridgeError::UpstreamBodyUnread {
+            status: None,
+            decode_error: "error decoding response body".into(),
+            reason: "connection closed before the response finished".into(),
+        };
+        assert!(retry_permit(&reqwest::Method::GET, &error));
+        assert!(!retry_permit(&reqwest::Method::POST, &error));
+    }
 
     #[test]
     fn task_status_mapping_table() {

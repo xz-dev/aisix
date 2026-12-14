@@ -132,9 +132,9 @@ pub fn resource_root_schema(resource: &str, strict: bool) -> Value {
     let mut schema = match resource {
         "model" => model_root_schema(strict),
         "api_key" => apikey_root_schema(strict),
-        "provider_key" => provider_key_root_schema(),
+        "provider_key" => provider_key_root_schema(strict),
         "guardrail" => guardrail_root_schema(strict),
-        "guardrail_attachment" => guardrail_attachment_root_schema(),
+        "guardrail_attachment" => guardrail_attachment_root_schema(strict),
         "cache_policy" => cache_policy_root_schema(),
         "observability_exporter" => observability_exporter_root_schema(strict),
         "rate_limit_policy" => rate_limit_policy_root_schema(),
@@ -297,12 +297,20 @@ static REPORT_SCHEMAS: Lazy<Vec<(&'static str, Value)>> = Lazy::new(|| {
         "rate_limit_policy",
     ]
     .into_iter()
-    .map(|resource| (resource, resource_root_schema(resource, true)))
+    .map(|resource| {
+        let schema = if resource == "guardrail" {
+            // The loader recognizes the read-only Headroom projection.
+            guardrail_root_schema(false)
+        } else {
+            resource_root_schema(resource, true)
+        };
+        (resource, schema)
+    })
     .collect()
 });
 
-/// Paths of the fields `value` carries that this build's write contract for
-/// `resource` does not know, at every depth — the loader's unknown-field
+/// Paths of the fields `value` carries that this build does not know for
+/// `resource`, at every depth — the loader's unknown-field
 /// report for the resources `serde_ignored` cannot see into
 /// ([`REPORT_SCHEMAS`]). Returns an empty vector for every other resource.
 ///
@@ -634,7 +642,7 @@ pub fn validate_pricing(value: &Value) -> Result<(), SchemaError> {
 
 pub fn validate_observability_exporter(value: &Value) -> Result<(), SchemaError> {
     match validate(&SCHEMAS.observability_exporter, value) {
-        Ok(()) => Ok(()),
+        Ok(()) => validate_exporter_sse_debug(value),
         Err(err) => Err(name_unknown_fields(
             "observability_exporter",
             &SCHEMAS.observability_exporter,
@@ -649,8 +657,8 @@ pub fn validate_observability_exporter(value: &Value) -> Result<(), SchemaError>
 /// `jsonschema` collapses every branch failure of a `oneOf` into one
 /// root-level "not valid under any of the schemas" — true, but naming no
 /// field, and a guardrail or exporter document IS a `oneOf`, so its most
-/// ordinary write-path error (a typo) arrives unreadable. The strict schema
-/// knows every field name, which is what [`unknown_field_paths`] reads.
+/// ordinary write-path error (a typo) arrives unreadable. The known field
+/// names come from the schemas used by [`unknown_field_paths`].
 ///
 /// Same discipline as [`validate_model`]: the names replace the message only
 /// when they are the WHOLE story. The document is re-validated with exactly
@@ -818,7 +826,21 @@ pub fn validate_usage_accounting_lenient(value: &Value) -> Result<(), SchemaErro
 }
 
 pub fn validate_observability_exporter_lenient(value: &Value) -> Result<(), SchemaError> {
-    validate(&LENIENT_SCHEMAS.observability_exporter, value)
+    validate(&LENIENT_SCHEMAS.observability_exporter, value)?;
+    validate_exporter_sse_debug(value)
+}
+
+fn validate_exporter_sse_debug(value: &Value) -> Result<(), SchemaError> {
+    let Some(block) = value.get("sse_debug").filter(|block| !block.is_null()) else {
+        return Ok(());
+    };
+    let err = |message: String| SchemaError {
+        path: "/sse_debug".to_string(),
+        message,
+    };
+    let debug: super::SseDebug = serde_json::from_value(block.clone())
+        .map_err(|_| err("invalid SSE debug configuration".to_string()))?;
+    debug.validate().map_err(err)
 }
 
 pub fn validate_rate_limit_policy_lenient(value: &Value) -> Result<(), SchemaError> {
@@ -896,6 +918,9 @@ fn struct_root_schema<T: schemars::JsonSchema>(nullable_options: bool) -> Value 
 /// [`Model`]: crate::models::Model
 pub fn model_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Model>(false);
+    if strict {
+        super::tags::constrain_tags_property(&mut schema);
+    }
     let one_of = if strict {
         super::model::model_one_of_strict()
     } else {
@@ -1361,8 +1386,11 @@ fn require_name_or_id(node: &mut serde_json::Map<String, Value>, name: &str, id:
 /// `Option` representation (`true`): `TelemetryTags` carries fields cp-api
 /// sends as explicit `null` (`branded_provider`/`pk_label`/`byo_label`), and
 /// keeping all optionals nullable matches the resource's wire contract.
-pub fn provider_key_root_schema() -> Value {
+pub fn provider_key_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::ProviderKey>(true);
+    if strict {
+        super::tags::constrain_tags_property(&mut schema);
+    }
     // `schemars` annotates `IpAddr` with `format: "ip"`, which nothing
     // validates: `format` is an annotation in draft-07 and the compiled
     // validators do not opt into checking it. Without a constraint the
@@ -1379,10 +1407,15 @@ pub fn provider_key_root_schema() -> Value {
     // Duplicates are deliberately allowed: a repeated address costs one
     // wasted connect attempt and nothing else, and leaving it out is one
     // fewer rule for the control plane to mirror exactly.
-    let resolve_addresses = schema
+    let properties = schema
         .get_mut("properties")
         .and_then(Value::as_object_mut)
-        .expect("provider_key schema has properties")
+        .expect("provider_key schema has properties");
+    // The default is omitted when serializing the resource.
+    properties
+        .get_mut("azure_cohere")
+        .expect("provider_key schema declares azure_cohere")["default"] = json!(false);
+    let resolve_addresses = properties
         .get_mut("resolve_addresses")
         .and_then(Value::as_object_mut)
         .expect("provider_key schema declares resolve_addresses");
@@ -2061,17 +2094,68 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let headroom_carrier = (!strict).then(|| {
+        let config = struct_root_schema::<crate::models::guardrail::HeadroomConfig>(false);
+        json!({
+            "type": "object",
+            "description": "Headroom settings projected by the control plane onto a disabled PII row for compatibility with older gateways.",
+            "properties": config["properties"],
+            "additionalProperties": false
+        })
+    });
     if let Some(Value::Array(branches)) = obj.get_mut("oneOf") {
         for branch in branches.iter_mut() {
             let Some(b) = branch.as_object_mut() else {
                 continue;
             };
+            let is_pii = branch_kind(b) == Some("pii");
             let props = b
                 .entry("properties".to_string())
                 .or_insert_with(|| json!({}));
             if let Some(props) = props.as_object_mut() {
                 for (key, value) in &top_props {
                     props.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+                if is_pii {
+                    if let Some(carrier) = &headroom_carrier {
+                        props.insert("headroom".to_owned(), carrier.clone());
+                    }
+                }
+            }
+            if branch_kind(b) == Some("headroom") {
+                require_branch_property(b, "hook_point");
+                if strict {
+                    require_branch_property(b, "api_base");
+                }
+                if let Some(Value::Object(props)) = b.get_mut("properties") {
+                    props.insert(
+                        "hook_point".to_owned(),
+                        json!({
+                            "const": "input",
+                            "description": "Headroom runs before the upstream call."
+                        }),
+                    );
+                    props.insert("fail_open".to_owned(), json!({
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow the uncompressed request when compression fails before the upstream call."
+                    }));
+                    props.insert(
+                        "enforcement_mode".to_owned(),
+                        json!({
+                            "const": "block",
+                            "default": "block",
+                            "description": "Headroom applies compression in enforcing mode."
+                        }),
+                    );
+                    props.insert(
+                        "input_messages".to_owned(),
+                        json!({
+                            "const": "all",
+                            "default": "all",
+                            "description": "Apply compression to all eligible input history."
+                        }),
+                    );
                 }
             }
             b.insert("additionalProperties".to_string(), json!(false));
@@ -2156,6 +2240,7 @@ fn guardrail_kind_description(kind: &str) -> Option<&'static str> {
             "Guardrail provider type for screening by an operator-supplied \
              script the gateway runs in a sandboxed engine.",
         ),
+        "headroom" => Some("Input context compression through a customer-operated Headroom service."),
         _ => None,
     }
 }
@@ -2255,11 +2340,19 @@ pub fn pricing_root_schema() -> Value {
 /// Canonical JSON Schema for the `budget` resource, derived from the
 /// [`Budget`](crate::models::Budget) struct. The write contract adds the
 /// per-scope shape — `tag` only and always for scope `tag`, `scope_ref`
-/// for every other scope, `exhausted_members` only for `team_member` — which
-/// the read contract leaves out: a row missing its target simply matches no
-/// request, which is no worse than not loading it.
+/// for every other scope, and member exhaustion only for `team_member`.
+/// The read contract leaves out these rules so existing documents still load.
 pub fn budget_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Budget>(false);
+    let resource_tag = &mut schema["properties"]["resource_tag"];
+    let tag_schema = std::mem::take(resource_tag);
+    *resource_tag = json!({ "anyOf": [tag_schema, { "type": "null" }] });
+    schema["definitions"]["BudgetCondition"]["allOf"] = json!([{
+        "if": {
+            "properties": { "dimension": { "enum": ["api_key", "team", "member", "provider_key"] } }
+        },
+        "then": { "properties": { "value": { "format": "uuid" } } }
+    }]);
     if strict {
         schema["definitions"]["BudgetExhausted"]["dependencies"] =
             json!({"period_end": ["period_start"]});
@@ -2276,7 +2369,29 @@ pub fn budget_root_schema(strict: bool) -> Value {
                     },
                     {
                         "if": { "properties": { "scope": { "const": "team_member" } } },
-                        "else": { "not": { "required": ["exhausted_members"] } }
+                        "else": {
+                            "not": { "required": ["exhausted_members"] },
+                            "properties": {
+                                "quarterly": { "not": { "required": ["exhausted_members"] } }
+                            }
+                        }
+                    },
+                    {
+                        "if": {
+                            "required": ["resource_tag"],
+                            "properties": { "resource_tag": { "type": "object" } }
+                        },
+                        "then": {
+                            "properties": {
+                                "scope": { "const": "org" },
+                                "scope_ref": { "type": "string", "minLength": 1 },
+                                "quarterly": { "not": { "required": ["exhausted"] } }
+                            }
+                        }
+                    },
+                    {
+                        "if": { "required": ["conditional"] },
+                        "then": { "not": { "required": ["resource_tag"] } }
                     }
                 ]),
             );
@@ -2407,6 +2522,8 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
                     "enabled",
                     "request_headers",
                     "upstream_response_headers",
+                    "sse_tail",
+                    "sse_debug",
                 ] {
                     if let Some(v) = top_props.get(key) {
                         props_obj
@@ -2431,6 +2548,39 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
             }
 
             branch_obj.insert("additionalProperties".to_string(), json!(false));
+        }
+    }
+    schema["definitions"]["ConditionOperator"]["enum"] = json!(["==", "~=", "~~", "~*", "in"]);
+    for (def, descriptions) in [
+        (
+            "PolicyCondition",
+            &[
+                ("dimension", "Request property compared by this condition."),
+                ("operator", "Comparison applied to the request property."),
+                ("negate", "Whether to invert the comparison."),
+                (
+                    "value",
+                    "Comparison value. Use a list for the set-membership operator.",
+                ),
+            ][..],
+        ),
+        (
+            "ConditionGroup",
+            &[
+                ("logic", "How to combine the child conditions."),
+                ("negate", "Whether to invert the combined result."),
+                ("children", "Conditions and nested groups to combine."),
+            ][..],
+        ),
+    ] {
+        for (name, description) in descriptions {
+            schema["definitions"][def]["properties"][name]["description"] = json!(description);
+        }
+    }
+    schema["definitions"]["SseDebug"]["properties"]["sample_rate"]["exclusiveMinimum"] = json!(0);
+    for name in ["SseTail", "SseDebug", "PolicyCondition", "ConditionGroup"] {
+        if let Some(def) = schema["definitions"][name].as_object_mut() {
+            def.insert("additionalProperties".to_owned(), json!(false));
         }
     }
     schema
@@ -2505,8 +2655,63 @@ pub fn rate_limit_policy_root_schema() -> Value {
 /// the nullable `Option` representation (`scope_id` is `null` for `env`-scoped
 /// attachments) and stays open (no `deny_unknown_fields`): cp-api includes an
 /// `env_id` the DP ignores.
-pub fn guardrail_attachment_root_schema() -> Value {
-    struct_root_schema::<crate::models::GuardrailAttachment>(true)
+pub fn guardrail_attachment_root_schema(strict: bool) -> Value {
+    let mut schema = struct_root_schema::<crate::models::GuardrailAttachment>(true);
+    schema["allOf"] = json!([
+        {
+            "if": {
+                "required": ["model_tag"],
+                "properties": { "model_tag": { "type": "object" } }
+            },
+            "then": {
+                "required": ["scope_id"],
+                "properties": {
+                    "scope_type": { "const": "env" },
+                    "scope_id": { "type": "null" },
+                    "exclusion": { "type": "null" }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": ["exclusion"],
+                "properties": { "exclusion": { "type": "object" } }
+            },
+            "then": {
+                "required": ["scope_id", "enabled"],
+                "properties": {
+                    "scope_type": { "const": "env" },
+                    "scope_id": { "type": "null" },
+                    "enabled": { "const": false }
+                }
+            }
+        }
+    ]);
+    schema["definitions"]["GuardrailExclusion"]["allOf"] = json!([
+        {
+            "if": { "properties": { "scope_type": { "const": "model_tag" } } },
+            "then": {
+                "required": ["model_tag"],
+                "properties": {
+                    "model_tag": { "type": "object" },
+                    "scope_id": { "type": "null" }
+                }
+            },
+            "else": {
+                "required": ["scope_id"],
+                "properties": {
+                    "scope_id": { "type": "string" },
+                    "model_tag": { "type": "null" }
+                }
+            }
+        }
+    ]);
+    if strict {
+        for name in ["GuardrailExclusion", "GuardrailModelTag"] {
+            schema["definitions"][name]["additionalProperties"] = json!(false);
+        }
+    }
+    schema
 }
 
 #[cfg(test)]
@@ -5774,6 +5979,38 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_token_endpoint_auth_method_is_optional_and_oauth2_only() {
+        for validate in [
+            validate_mcp_server as fn(&Value) -> Result<(), SchemaError>,
+            validate_mcp_server_lenient,
+        ] {
+            let mut server = json!({
+                "name": "example",
+                "url": "https://example.com/mcp",
+                "auth_type": "oauth2",
+                "secret": "cs",
+                "client_id": "cid",
+                "token_url": "https://auth.example.com/token"
+            });
+            assert!(validate(&server).is_ok());
+            for method in ["client_secret_basic", "client_secret_post"] {
+                server["token_endpoint_auth_method"] = json!(method);
+                assert!(validate(&server).is_ok(), "{method}");
+            }
+            for method in [json!("none"), json!(true), Value::Null] {
+                server["token_endpoint_auth_method"] = method.clone();
+                assert!(validate(&server).is_err(), "{method}");
+            }
+
+            server.as_object_mut().unwrap().remove("auth_type");
+            server["token_endpoint_auth_method"] = json!("client_secret_basic");
+            assert!(validate(&server).is_err());
+            server["auth_type"] = json!("oauth2_authorization_code");
+            assert!(validate(&server).is_err());
+        }
+    }
+
+    #[test]
     fn mcp_server_rejects_unknown_auth_type_and_bad_scopes_shape() {
         // The `auth_type` set is closed: near-misses like `oauth` must fail.
         let v = json!({
@@ -6582,6 +6819,7 @@ mod tests {
             "azure_content_safety_text_moderation",
             "bedrock",
             "custom",
+            "headroom",
             "keyword",
             "lakera",
             "openai_moderation",

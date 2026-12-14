@@ -957,6 +957,13 @@ describe("failure rows carry request and response bodies", () => {
     expect(res.status).toBe(502);
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, `the failed ${path} row`);
     expect(row.get("response")).toBe(opaque ? JOBS_OUTPUT_PREFIX : body);
+    if (model === "row-jobs-cut" && !opaque) {
+      expect(clientMessage(body)).toBe("upstream returned an unparseable body");
+      expect(row.get("error_class")).toBe("upstream_decode");
+      expect(row.get("error_message")).toBe(
+        "failed to read upstream response body: connection closed before the response finished",
+      );
+    }
   });
 
   test("jobs records the complete upstream error after its output guardrail allows it", async () => {
@@ -1098,7 +1105,7 @@ describe("failure rows carry request and response bodies", () => {
     const res = await post(cutBatch[0], cutBatch[1]);
     const body = await res.text();
     expect(res.status).toBe(502);
-    expect(clientMessage(body)).toMatch(/^upstream returned an unparseable body: /);
+    expect(clientMessage(body)).toBe("upstream returned an unparseable body");
     expect((JSON.parse(body) as { error: { type: string } }).error.type).toBe(
       "upstream_decode_error",
     );

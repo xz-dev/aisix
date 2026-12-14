@@ -12,8 +12,8 @@ pub enum A2aError {
     /// The upstream agent could not be reached — DNS/TCP/TLS failure, timeout,
     /// or a non-success HTTP status when fetching the agent card. Non-retryable
     /// without operator action.
-    #[error("failed to reach upstream A2A agent: {0}")]
-    Connect(String),
+    #[error("{0}")]
+    Connect(A2aErrorDetail),
 
     /// The upstream answered the JSON-RPC call with a non-success HTTP status.
     #[error("upstream A2A request failed: upstream returned HTTP {0}")]
@@ -21,6 +21,63 @@ pub enum A2aError {
 
     /// The upstream was reached but the response could not be used: a
     /// malformed or oversized body, or a read that failed.
-    #[error("upstream A2A request failed: {0}")]
-    Request(String),
+    #[error("{0}")]
+    Request(A2aErrorDetail),
+}
+
+/// A client message and an optional credential-redacted diagnostic.
+#[derive(Debug)]
+pub struct A2aErrorDetail {
+    message: String,
+    diagnostic: Option<String>,
+}
+
+impl A2aErrorDetail {
+    pub(crate) fn with_diagnostic(message: String, diagnostic: String) -> Self {
+        Self {
+            message,
+            diagnostic: Some(diagnostic),
+        }
+    }
+}
+
+impl From<String> for A2aErrorDetail {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            diagnostic: None,
+        }
+    }
+}
+
+impl From<&str> for A2aErrorDetail {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for A2aErrorDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl A2aError {
+    pub fn client_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Connect(detail) | Self::Request(detail) => detail.message.as_str().into(),
+            Self::UpstreamStatus(_) => self.to_string().into(),
+        }
+    }
+
+    pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Connect(detail) | Self::Request(detail) => detail
+                .diagnostic
+                .as_deref()
+                .unwrap_or(&detail.message)
+                .into(),
+            Self::UpstreamStatus(_) => self.to_string().into(),
+        }
+    }
 }

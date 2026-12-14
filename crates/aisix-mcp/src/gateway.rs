@@ -31,6 +31,7 @@
 //! yet mounted on any production listener.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rmcp::model::{
@@ -477,6 +478,35 @@ pub struct ToolsListCounts {
     pub returned: u32,
 }
 
+/// The outcome of the tool call and whether a bridge began an upstream operation.
+#[derive(Default)]
+pub struct ToolCallTelemetry {
+    failure: OnceLock<ToolCallFailure>,
+    dispatched: AtomicBool,
+}
+
+impl ToolCallTelemetry {
+    pub fn failure(&self) -> Option<&ToolCallFailure> {
+        self.failure.get()
+    }
+
+    pub fn dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::Relaxed)
+    }
+}
+
+tokio::task_local! {
+    static TOOL_CALL: Arc<ToolCallTelemetry>;
+}
+
+pub(crate) fn note_tool_dispatch() {
+    let _ = TOOL_CALL.try_with(|call| call.dispatched.store(true, Ordering::Relaxed));
+}
+
+pub(crate) fn note_tool_failure(failure: ToolCallFailure) {
+    let _ = TOOL_CALL.try_with(|call| call.failure.set(failure));
+}
+
 /// Aggregates N upstream MCP servers behind one downstream MCP server surface.
 /// Cheap to clone (the upstream set is shared); the Streamable HTTP transport
 /// clones it per session.
@@ -503,7 +533,7 @@ pub struct McpGateway {
     /// Why the `tools/call` this gateway served failed, shared with every clone
     /// like `tools_list`. Only the request's telemetry reads it; the caller's
     /// answer is whatever the handler returned.
-    tool_call_failure: Arc<OnceLock<ToolCallFailure>>,
+    tool_call: Arc<ToolCallTelemetry>,
     /// When set, this gateway serves exactly one upstream under its **original**
     /// tool names: `tools/list` strips the `<server>__` namespace prefix and
     /// `tools/call` accepts both the bare and the prefixed form. ACL decisions
@@ -569,7 +599,7 @@ impl McpGateway {
             tools_list: Arc::new(OnceLock::new()),
             auth_failure: Arc::new(OnceLock::new()),
             user_oauth_failure: Arc::new(OnceLock::new()),
-            tool_call_failure: Arc::new(OnceLock::new()),
+            tool_call: Arc::new(ToolCallTelemetry::default()),
         }
     }
 
@@ -605,10 +635,10 @@ impl McpGateway {
         self.user_oauth_failure.clone()
     }
 
-    /// Handle on why this gateway's `tools/call` failed, cloned out
+    /// Handle on the dispatch and outcome of this gateway's `tools/call`, cloned out
     /// the same way as [`McpGateway::token_exchange_failure`].
-    pub fn tool_call_failure(&self) -> Arc<OnceLock<ToolCallFailure>> {
-        self.tool_call_failure.clone()
+    pub fn tool_call_telemetry(&self) -> Arc<ToolCallTelemetry> {
+        self.tool_call.clone()
     }
 
     /// Whether the single upstream of a scoped gateway can be called for this
@@ -917,6 +947,10 @@ impl ServerHandler for McpGateway {
                     {
                         // Same neutral wording as the ACL reject: don't
                         // confirm what the other server serves.
+                        let _ = self
+                            .tool_call
+                            .failure
+                            .set(ToolCallFailure::PermissionDenied);
                         return Err(ErrorData::invalid_params(
                             format!("tool '{request_name}' is not available"),
                             None,
@@ -934,6 +968,9 @@ impl ServerHandler for McpGateway {
                 let (server, tool) = request_name
                     .split_once(TOOL_NAMESPACE_SEPARATOR)
                     .ok_or_else(|| {
+                        let _ = self.tool_call.failure.set(ToolCallFailure::InvalidRequest(
+                            "MCP tool name is missing a 'server__tool' prefix".into(),
+                        ));
                         ErrorData::invalid_params(
                             format!(
                                 "tool name '{request_name}' is missing a 'server__tool' prefix"
@@ -953,7 +990,8 @@ impl ServerHandler for McpGateway {
         // echoes the caller's own spelling.
         if !self.tool_acl.permits(&namespaced) {
             let _ = self
-                .tool_call_failure
+                .tool_call
+                .failure
                 .set(ToolCallFailure::PermissionDenied);
             return Err(ErrorData::invalid_params(
                 format!("tool '{request_name}' is not available"),
@@ -962,6 +1000,10 @@ impl ServerHandler for McpGateway {
         }
 
         let bridge = self.find(server).ok_or_else(|| {
+            let _ = self
+                .tool_call
+                .failure
+                .set(ToolCallFailure::InvalidRequest("unknown MCP server".into()));
             ErrorData::invalid_params(format!("unknown MCP server '{server}'"), None)
         })?;
 
@@ -970,33 +1012,36 @@ impl ServerHandler for McpGateway {
             .map(serde_json::Value::Object)
             .unwrap_or(serde_json::Value::Null);
 
-        let result = bridge.call_tool(tool, arguments).await.map_err(|error| {
-            self.note_auth_failure(&error);
-            if let Some(failure) = error.tool_call_failure() {
-                let _ = self.tool_call_failure.set(failure);
-            }
-            // Generic client-facing message; the upstream's detail (which may
-            // include its URL) is logged server-side, not surfaced to the agent.
-            tracing::warn!(
-                upstream = server,
-                tool = tool,
-                error = %error,
-                "upstream tools/call failed"
-            );
-            if let McpError::UserOAuth(error) = &error {
-                return user_oauth_tool_error(server, error.failure);
-            }
-            ErrorData::internal_error(
-                format!("upstream MCP server '{server}' failed to call tool"),
-                None,
-            )
-        })?;
+        let result = TOOL_CALL
+            .scope(self.tool_call.clone(), bridge.call_tool(tool, arguments))
+            .await
+            .map_err(|error| {
+                self.note_auth_failure(&error);
+                if let Some(failure) = error.tool_call_failure() {
+                    let _ = self.tool_call.failure.set(failure);
+                }
+                // Generic client-facing message; the upstream's detail (which may
+                // include its URL) is logged server-side, not surfaced to the agent.
+                tracing::warn!(
+                    upstream = server,
+                    tool = tool,
+                    error = %error,
+                    "upstream tools/call failed"
+                );
+                if let McpError::UserOAuth(error) = &error {
+                    return user_oauth_tool_error(server, error.failure);
+                }
+                ErrorData::internal_error(
+                    format!("upstream MCP server '{server}' failed to call tool"),
+                    None,
+                )
+            })?;
 
         if result.is_error {
             let failure = result
                 .upstream_status
                 .map_or(ToolCallFailure::ToolError, ToolCallFailure::UpstreamStatus);
-            let _ = self.tool_call_failure.set(failure);
+            let _ = self.tool_call.failure.set(failure);
         }
 
         // Always a final (`Complete`) response: the gateway never asks the
@@ -1237,6 +1282,41 @@ fn into_call_tool_result(result: crate::McpToolResult) -> Result<CallToolResult,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_openapi_path_error_is_a_local_invalid_request() {
+        let server = serde_json::from_value(serde_json::json!({
+            "name": "inventory",
+            "url": "https://example.invalid",
+            "type": "openapi",
+            "spec": {
+                "openapi": "3.0.0",
+                "paths": { "/items/{id}": { "get": {
+                    "operationId": "getItem",
+                    "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }],
+                } } },
+            },
+        }))
+        .unwrap();
+        let bridge = OpenApiBridge::new(Arc::new(ResourceEntry::new("inventory", server, 1)));
+        let telemetry = Arc::new(ToolCallTelemetry::default());
+        let result = TOOL_CALL
+            .scope(
+                telemetry.clone(),
+                bridge.call_tool("getitem", serde_json::json!({})),
+            )
+            .await
+            .expect("the validation failure is a tool result");
+        assert!(result.is_error);
+        let message = "missing required path parameter 'id'";
+        assert_eq!(result.content[0]["text"], message);
+        assert!(!telemetry.dispatched());
+        let failure = telemetry
+            .failure()
+            .expect("the validation failure is recorded");
+        assert_eq!(failure.error_class(), "invalid_request_error");
+        assert_eq!(failure.error_message(), message);
+    }
 
     /// The rmcp-typed list (initialize negotiation, `server/discover`) and
     /// the string list (the proxy's `MCP-Protocol-Version` header gate) are

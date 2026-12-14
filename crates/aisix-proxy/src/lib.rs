@@ -58,6 +58,7 @@ mod guardrail_blocked_telemetry;
 mod guardrail_coverage;
 mod guardrail_embedder;
 mod guardrail_stream;
+mod headroom;
 pub mod health;
 mod held_content;
 mod host;
@@ -100,6 +101,7 @@ mod skeleton;
 mod span_facts;
 mod splice;
 pub mod spooled_json;
+mod sse_diagnostics;
 pub mod sse_keepalive;
 mod state;
 mod stream_timeout;
@@ -687,16 +689,39 @@ async fn record_request_telemetry(
         request.headers(),
         &state.client_classifier,
     ));
-    let attribution = std::sync::Arc::new(attribution::RequestAttribution::new(
-        user_agent,
-        client_ip::exported_header_names(&snapshot, true),
-        usage_attr::content_cap(&snapshot),
-        request
-            .extensions()
-            .get::<request_id::RequestId>()
-            .map(|r| r.0.clone())
-            .unwrap_or_default(),
-    ));
+    let request_id = request
+        .extensions()
+        .get::<request_id::RequestId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
+    let surface = if request
+        .extensions()
+        .get::<passthrough_route::PassthroughDispatch>()
+        .is_some()
+    {
+        Some(operation::PASSTHROUGH)
+    } else {
+        operation::surface_for_endpoint(endpoint)
+    };
+    let sse = sse_diagnostics::SseRequest::new(
+        &state,
+        &snapshot,
+        surface,
+        &request_id,
+        request.headers(),
+        request.uri(),
+        started,
+    );
+    let attribution = std::sync::Arc::new(
+        attribution::RequestAttribution::new(
+            user_agent,
+            client_ip::exported_header_names(&snapshot, true),
+            usage_attr::content_cap(&snapshot),
+            request_id.clone(),
+        )
+        .with_sse(sse),
+    );
     // The access-log line is held on the cell until the guard below finishes
     // the request, which is when both body sizes are known. Written in the
     // request span this middleware runs in, since the guard writes it from
@@ -715,11 +740,7 @@ async fn record_request_telemetry(
         endpoint,
         method: request.method().clone(),
         uri: request.uri().clone(),
-        request_id: request
-            .extensions()
-            .get::<request_id::RequestId>()
-            .map(|id| id.0.clone())
-            .unwrap_or_default(),
+        request_id,
         // Read here rather than off the `ClientContext`, which `/mcp` and
         // `/a2a` never build — a cancelled request on those routes would
         // otherwise be the only one of its family with no trace.
@@ -727,7 +748,7 @@ async fn record_request_telemetry(
             .extensions()
             .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
             .cloned(),
-        started: std::time::Instant::now(),
+        started,
     };
     let _in_flight = InFlightGuard::new(
         state.metrics.clone(),
@@ -765,6 +786,7 @@ async fn record_request_telemetry(
     // The head exists; from here the guard rides the body (see `GuardPhase`).
     guard.attribution.note_head_written();
     capture_streamed_output(&state, endpoint, &response, &guard.attribution);
+    guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
             && http_body::Body::size_hint(response.body())
@@ -868,6 +890,9 @@ impl Drop for TelemetryBody {
         if let Some(inner) = self.inner.take() {
             attribution::sync_scope(&self.guard.attribution, move || drop(inner));
         }
+        if let Some(sse) = &self.guard.attribution.sse {
+            sse.end(aisix_gateway::sse_observe::SseEnd::Dropped);
+        }
     }
 }
 
@@ -905,6 +930,22 @@ impl axum::body::HttpBody for TelemetryBody {
             if let Some(data) = frame.data_ref() {
                 cell.add_response_bytes(data.len() as u64);
                 cell.observe_response_output(data);
+                if let Some(sse) = &cell.sse {
+                    sse.response_bytes(data);
+                }
+            }
+        }
+        if let Some(sse) = &cell.sse {
+            use aisix_gateway::sse_observe::SseEnd;
+            match &polled {
+                std::task::Poll::Ready(Some(Err(_))) => sse.end(SseEnd::BodyError),
+                std::task::Poll::Ready(None) => sse.end(SseEnd::Eof),
+                std::task::Poll::Ready(Some(Ok(_)))
+                    if this.inner.as_ref().is_some_and(|b| b.is_end_stream()) =>
+                {
+                    sse.end(SseEnd::Eof);
+                }
+                _ => {}
             }
         }
         polled
@@ -1412,6 +1453,8 @@ struct Drain {
     outcome: DrainOutcome,
 }
 
+const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Read and discard the inbound body, bounded by both bytes and time.
 ///
 /// Byte cap (32 MiB) prevents a huge `Content-Length` from consuming
@@ -1426,12 +1469,11 @@ async fn drain_body(body: axum::body::Body) -> Drain {
     use http_body_util::BodyExt;
 
     const DRAIN_CAP: usize = 32 * 1024 * 1024;
-    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     let mut drained = 0usize;
     // Bound the future to its own statement: holding it in the `match`
     // scrutinee would keep `drained` mutably borrowed through the arms.
-    let ended = tokio::time::timeout(DRAIN_TIMEOUT, async {
+    let ended = tokio::time::timeout(REJECTED_BODY_READ_TIMEOUT, async {
         let mut body = body;
         loop {
             match body.frame().await {
@@ -5056,18 +5098,21 @@ data: [DONE]\n\n"
             tags: Default::default(),
         };
 
+        let target = ResourceEntry::new("model-id-1", target, 1);
+
         // Suspended: max_requests=1 would deny the second reservation
         // (pre_commit counts stick even when the reservation drops
         // uncommitted) — both succeed because nothing is reserved.
+        let model_rl = quota::ModelRateLimit::from_model("mg-member", &target.id, &target.value);
         for _ in 0..2 {
-            let r = quota::reserve_model_only(
+            let r = quota::reserve_ensemble(
                 &state,
                 &state.snapshot.load(),
                 &auth,
-                "mg-member",
-                "model-id-1",
-                &target,
+                &model_rl,
                 None,
+                None,
+                quota::EnsembleQuota::Subcall,
             )
             .await;
             assert!(r.is_ok(), "suspended policy must reserve nothing");
@@ -5083,26 +5128,26 @@ data: [DONE]\n\n"
                 2,
             ));
 
-        assert!(quota::reserve_model_only(
+        assert!(quota::reserve_ensemble(
             &state,
             &state.snapshot.load(),
             &auth,
-            "mg-member",
-            "model-id-1",
-            &target,
+            &model_rl,
             None,
+            None,
+            quota::EnsembleQuota::Subcall,
         )
         .await
         .is_ok());
         assert!(
-            quota::reserve_model_only(
+            quota::reserve_ensemble(
                 &state,
                 &state.snapshot.load(),
                 &auth,
-                "mg-member",
-                "model-id-1",
-                &target,
+                &model_rl,
                 None,
+                None,
+                quota::EnsembleQuota::Subcall,
             )
             .await
             .is_err(),
@@ -10041,6 +10086,7 @@ data: [DONE]\n\n";
         assert_eq!(event.attempt_model, "", "no attempt had begun");
         assert_eq!(event.attempt_kind, "");
         assert_eq!(event.operation, "chat");
+        assert!(event.provider_key_id.is_empty());
         assert!(
             rx.try_recv().is_err(),
             "a cancel with no attempts must emit exactly one event",
@@ -10142,6 +10188,7 @@ data: [DONE]\n\n";
         assert_eq!(failed.attempt_model, "primary");
         assert_eq!(failed.model_id, "m-primary");
         assert_eq!(failed.error_class, "upstream_status");
+        assert_eq!(failed.provider_key_id, "pk-m-primary");
 
         let terminal = next_event(&mut rx).await;
         assert_head_phase_cancel(&terminal);
@@ -10209,6 +10256,7 @@ data: [DONE]\n\n";
             "the terminal event follows the attempt rows already emitted",
         );
         assert_eq!(terminal.model_id, "m-primary");
+        assert!(terminal.provider_key_id.is_empty());
         assert!(
             rx.try_recv().is_err(),
             "one attempt plus the terminal event"
@@ -10286,6 +10334,7 @@ data: [DONE]\n\n";
         assert_eq!(event.attempt_model, "primary");
         assert_eq!(event.attempt_index, 0);
         assert_eq!(event.attempt_kind, "initial");
+        assert_eq!(event.provider_key_id, "pk-m-primary");
         assert!(
             rx.try_recv().is_err(),
             "the winner succeeded, so it is the only row"
@@ -12230,6 +12279,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     /// finds it exhausted and fails before opening the stream (429).
     #[tokio::test]
     async fn ensemble_streaming_judge_rate_limit_enforced() {
+        use aisix_obs::UsageSink;
         let upstream = MockServer::builder().start().await;
         let judge_sse = "\
 data: {\"id\":\"cmpl-judge\",\"model\":\"judge-upstream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final\"},\"finish_reason\":null}]}\n\n\
@@ -12269,13 +12319,18 @@ data: [DONE]\n\n";
             .insert(direct_model_entry("m-panel-a", "panel-a", "panel-upstream"));
         snap.models
             .insert(direct_model_entry("m-panel-b", "panel-b", "panel-upstream"));
+        let mut judge_key = pk_entry_with_id("pk-judge-limited", &upstream.uri());
+        judge_key.value.telemetry_tags.pk_label = Some("judge-credential".into());
+        snap.provider_keys.insert(judge_key);
         // Judge capped at one request per minute.
-        snap.models.insert(direct_model_entry_rl(
+        let mut judge = direct_model_entry_rl(
             "m-judge",
             "judge-m",
             "judge-upstream",
             serde_json::json!({ "rpm": 1 }),
-        ));
+        );
+        judge.value.provider_key_id = Some("pk-judge-limited".into());
+        snap.models.insert(judge);
         snap.models.insert(ensemble_model_entry(
             "m-council",
             "council",
@@ -12283,7 +12338,11 @@ data: [DONE]\n\n";
             "judge-m",
         ));
         snap.apikeys.insert(apikey_entry("sk-caller", &["council"]));
-        let app = build_router(build_state(snap, hub));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let state = build_state(snap, hub);
+        let sink = UsageSink::new(tx).with_metrics((*state.metrics).clone());
+        let state = state.with_usage_sink(sink);
+        let app = build_router(state.clone());
 
         let make_req = || {
             let body = serde_json::json!({
@@ -12306,6 +12365,16 @@ data: [DONE]\n\n";
             run(app, make_req()).await.status(),
             StatusCode::TOO_MANY_REQUESTS
         );
+        let refused = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|e| e.attempt_kind == "judge" && e.status_code == 429)
+            .expect("a local judge refusal row");
+        assert_eq!(refused.pk_label, "judge-credential");
+        assert!(refused.provider_key_id.is_empty());
+        assert!(state.metrics.render().lines().any(|line| {
+            line.starts_with("aisix_usage_events_emitted_total{")
+                && line.contains("provider_key_id=\"pk-judge-limited\"")
+                && line.contains("status=\"429\"")
+        }));
     }
 
     /// #620 (audit M-1): the per-member `commit_tokens` must accrue to the
@@ -13023,6 +13092,11 @@ data: [DONE]\n\n";
         hub.register_specialized("openai", Arc::new(openai_test_bridge()));
         let snap = new_snap(&upstream.uri());
         seed_council_with_a_tpm_cap(&snap);
+        snap.provider_keys
+            .insert(pk_entry_with_id("pk-stream-judge", &upstream.uri()));
+        let mut judge = direct_model_entry("m-judge", "judge-m", "judge-upstream");
+        judge.value.provider_key_id = Some("pk-stream-judge".into());
+        snap.models.insert(judge);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let state = build_state(snap, hub).with_usage_sink(UsageSink::new(tx));
         let app = build_router(state.clone());
@@ -13065,6 +13139,7 @@ data: [DONE]\n\n";
         assert_eq!(events[2].status_code, CLIENT_CLOSED_REQUEST, "{events:?}");
         assert_eq!(events[2].error_message, cancel::CANCELLED_BEFORE_BODY);
         assert_eq!(events[2].attempt_kind, "", "{events:?}");
+        assert_eq!(events[2].provider_key_id, "pk-stream-judge");
         assert_attempt_indices_increase(&events);
         assert_council_charged(&state, app, 32).await;
     }
@@ -13244,6 +13319,129 @@ data: [DONE]\n\n";
             events.push(ev);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn ensemble_buffered_timeouts_keep_each_responding_provider_key() {
+        use axum::response::IntoResponse;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let (judge_auth_tx, mut judge_auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let upstream = Router::new().route(
+            "/chat/completions",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                    let judge_auth_tx = judge_auth_tx.clone();
+                    async move {
+                        match body["model"].as_str().unwrap() {
+                            "pending-panel" => std::future::pending().await,
+                            "stalled-panel" | "judge" => {
+                                if body["model"] == "judge" {
+                                    judge_auth_tx.send(headers["authorization"].clone()).unwrap();
+                                }
+                                let first_chunk = Ok::<_, std::convert::Infallible>(
+                                    bytes::Bytes::from_static(b"{"),
+                                );
+                                let partial_body = futures::stream::iter([first_chunk])
+                                    .chain(futures::stream::pending());
+                                (
+                                    [("content-type", "application/json")],
+                                    Body::from_stream(partial_body),
+                                ).into_response()
+                            }
+                            "answered-panel" => axum::Json(serde_json::json!({
+                                "id": "cmpl-panel",
+                                "model": "answered-panel",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": "candidate answer"},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                            })).into_response(),
+                            model => panic!("unexpected upstream model: {model}"),
+                        }
+                    }
+                },
+            ),
+        );
+        let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(openai_test_bridge()));
+        let snap = AisixSnapshot::new();
+        for model in ["answered-panel", "stalled-panel", "pending-panel", "judge"] {
+            let key_id = format!("pk-{model}");
+            let mut key = pk_entry_with_id(&key_id, &upstream_url);
+            key.value.telemetry_tags.pk_label = Some(model.into());
+            if model == "judge" {
+                key.value.request = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "forward_client_headers": ["authorization"]
+                    }))
+                    .unwrap(),
+                );
+            }
+            snap.provider_keys.insert(key);
+            let mut entry = direct_model_entry(model, model, model);
+            entry.value.provider_key_id = Some(key_id);
+            snap.models.insert(entry);
+        }
+        let mut council = ensemble_model_entry_min(
+            "m-council",
+            "council",
+            &["answered-panel", "stalled-panel", "pending-panel"],
+            "judge",
+            1,
+        );
+        council.value.ensemble.as_mut().unwrap().timeout_ms = Some(500);
+        snap.models.insert(council);
+        snap.apikeys.insert(apikey_entry("sk-caller", &["council"]));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app =
+            build_router(build_state(snap, hub).with_usage_sink(aisix_obs::UsageSink::new(tx)));
+
+        for (caller_auth, expected_auth, judge_key_id) in [
+            (None, "Bearer sk-upstream", "pk-judge"),
+            (Some("Bearer caller-upstream"), "Bearer caller-upstream", ""),
+        ] {
+            let mut req = cancellable_chat_request("council");
+            let headers = req.headers_mut();
+            headers.insert("x-aisix-api-key", "sk-caller".parse().unwrap());
+            headers.remove("authorization");
+            if let Some(caller_auth) = caller_auth {
+                headers.insert("authorization", caller_auth.parse().unwrap());
+            }
+            let response = run(app.clone(), req).await;
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(judge_auth_rx.try_recv().unwrap(), expected_auth);
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let timeouts: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    matches!(e.attempt_kind.as_str(), "panel" | "judge")
+                        && e.error_class == "timeout"
+                })
+                .map(|e| {
+                    (
+                        e.attempt_model.as_str(),
+                        e.status_code,
+                        e.pk_label.as_str(),
+                        e.provider_key_id.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                timeouts,
+                [
+                    ("stalled-panel", 504, "stalled-panel", "pk-stalled-panel"),
+                    ("pending-panel", 504, "pending-panel", ""),
+                    ("judge", 504, "judge", judge_key_id),
+                ]
+            );
+        }
+        upstream.abort();
     }
 
     /// A non-streaming ensemble cancelled while its judge runs: both panel
@@ -13604,6 +13802,9 @@ data: [DONE]\n\n";
             .collect();
         assert_eq!(panel_events.len(), 2, "both panel members must emit");
         assert_eq!(judge_events.len(), 1, "the judge must emit");
+        assert!(panel_events.iter().all(|e| e.provider_key_id == PK_ID));
+        assert_eq!(judge_events[0].provider_key_id, PK_ID);
+        assert!(events.last().unwrap().provider_key_id.is_empty());
         assert!(
             events.iter().all(|e| e.guardrail_blocked),
             "every sub-call event on the block path must be guardrail_blocked"

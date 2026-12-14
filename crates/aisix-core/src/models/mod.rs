@@ -70,26 +70,27 @@ pub use mcp_auth_settings::{McpAnonymousAccess, McpAuthSettings, McpServerAllowl
 pub use mcp_policy::{McpAccess, McpPolicy, McpPolicyScope};
 pub use mcp_ref::{LiveMcpServerIndex, McpServerIndex, McpToolRef};
 pub use mcp_server::{
-    McpAuthType, McpProtocolVersion, McpServer, McpServerType, McpTokenExchangeProfile,
-    McpTransport,
+    McpAuthType, McpProtocolVersion, McpServer, McpServerType, McpTokenEndpointAuthMethod,
+    McpTokenExchangeProfile, McpTransport,
 };
 pub use model::{
-    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort, Model,
-    DEFAULT_COOLDOWN_TRIGGER_STATUSES,
+    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
+    MidConversationSystem, Model, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use model_ref::resolve_model_ref;
 pub use observability_exporter::{
     AliyunSlsConfig, DatadogConfig, ExporterKind, ObjectStoreCompression, ObjectStoreConfig,
-    ObjectStoreProvider, ObservabilityExporter, OtlpHttpConfig, SlsContentMode,
+    ObjectStoreProvider, ObservabilityExporter, OtlpHttpConfig, SlsContentMode, SseDebug, SseTail,
 };
 pub use oidc_provider::{
     BoundClaimExpect, HmacSecret, OidcClientSecret, OidcLogin, OidcProvider, HMAC_SECRET_MIN_BYTES,
 };
 pub use passthrough_route::{PassthroughAuthMode, PassthroughCredentialMode, PassthroughRoute};
 pub use policy_conditions::{
-    eval_condition_nodes, eval_condition_nodes_for_any_member, validate_condition_nodes,
-    ConditionGroup, ConditionInput, ConditionLogic, ConditionNode, ConditionOperator,
-    ConditionValue, GroupByDimension, PolicyAction, PolicyCondition, PolicyDimension,
+    eval_condition_nodes, eval_condition_nodes_for_any_member, eval_condition_nodes_for_entry,
+    validate_condition_nodes, ConditionGroup, ConditionInput, ConditionLogic, ConditionNode,
+    ConditionOperator, ConditionValue, GroupByDimension, PolicyAction, PolicyCondition,
+    PolicyDimension,
 };
 pub use pricing::{LivePricingIndex, Pricing, PricingIndex};
 pub use provider_key::{

@@ -2,8 +2,9 @@
 //! Each serial task therefore owns its authorization, upstream socket and usage row.
 
 use super::{
-    connect_failure, connect_upstream, guardrail_block_event, to_ws_scheme, HandedBack,
-    REALTIME_HANDSHAKE_SLOTS,
+    connect_failure, connect_upstream, guardrail_block_event, to_ws_scheme, upstream_close_message,
+    upstream_transport_error as upstream_error, HandedBack, REALTIME_HANDSHAKE_SLOTS,
+    UPSTREAM_CONNECTION_ENDED,
 };
 use crate::{
     auth::AuthenticatedKey, client_ip::ClientContext, error::ProxyError, state::ProxyState,
@@ -18,7 +19,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as UpMessage};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, Error as UpError, Message as UpMessage,
+};
 use tracing::Instrument;
 
 const PATH: &str = "/api-ws/v1/inference";
@@ -61,10 +64,6 @@ pub(crate) async fn inference(
 
 fn invalid(message: &str) -> ProxyError {
     ProxyError::InvalidRequest(message.to_owned())
-}
-
-fn upstream_error(message: impl ToString) -> ProxyError {
-    ProxyError::Bridge(BridgeError::Transport(message.to_string()))
 }
 
 fn failure_frame(id: &str, err: &ProxyError) -> String {
@@ -195,6 +194,8 @@ async fn serve(
             dial_started: None,
             duration: 0.0,
             upstream_confirmed_id: false,
+            upstream_endpoint: String::new(),
+            transport_detail: None,
             capture: cap
                 .map(|cap| cap as usize)
                 .map(|cap| (aisix_obs::CapturedContent::new(&text, "", cap), cap)),
@@ -248,6 +249,8 @@ struct Task {
     dial_started: Option<Instant>,
     duration: f64,
     upstream_confirmed_id: bool,
+    upstream_endpoint: String,
+    transport_detail: Option<String>,
     capture: Option<(aisix_obs::CapturedContent, usize)>,
     audit: crate::usage_attr::GuardrailAudit,
     hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -277,7 +280,7 @@ impl Task {
         )
         .await?;
         client.caller = auth.caller();
-        let snap = state.snapshot.load();
+        let snap = state.load_dispatch_snapshot();
         let entry = crate::model_resolve::resolve_model(&snap, &self.model)
             .ok_or_else(|| ProxyError::ModelNotFound(self.model.clone()))?;
         if !auth.key().can_access(&snap, &self.model) {
@@ -311,7 +314,14 @@ impl Task {
             url.set_path(&format!("{root}{PATH}"));
         }
         url.set_fragment(None);
-        let mut request = url.as_str().into_client_request().map_err(upstream_error)?;
+        let mut request = url.as_str().into_client_request().map_err(|err| {
+            upstream_error(aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                "invalid DashScope WebSocket endpoint",
+                url.as_str(),
+                Some(&err.to_string()),
+            ))
+        })?;
+        self.upstream_endpoint = aisix_gateway::redact_url(&url);
         request.headers_mut().insert(
             "authorization",
             format!("Bearer {secret}")
@@ -334,6 +344,7 @@ impl Task {
             .resolve(&aisix_guardrails::RequestContext {
                 passthrough_route_id: "",
                 model_id: &entry.id,
+                model_tags: Some(&entry.value.tags),
                 mcp_server_id: "",
                 api_key_id: &auth.entry.id,
                 team_id: auth.key().team_id.as_deref(),
@@ -343,7 +354,7 @@ impl Task {
         let start = run.to_string();
         self.scan(&chain, &start, None, true).await?;
         crate::budget::gate(state, &snap).check_provider_key(&pk.id)?;
-        let reservation = crate::quota::enforce(
+        let reservation = crate::quota::enforce_single_attempt(
             state,
             &snap,
             auth,
@@ -352,13 +363,18 @@ impl Task {
                 &entry.id,
                 model,
             )),
+            Some(&model.tags),
+            (!forwarded.claims("authorization")).then_some(pk.as_ref()),
+            None,
         )
-        .await?;
+        .await?
+        .into_combined();
         let idle = crate::routing::effective_timeouts(model, None, state.default_timeouts).stream;
         drop(snap);
         let dial_started = Instant::now();
         self.dial_started = Some(dial_started);
         crate::attribution::note_upstream_wait_begin();
+        forwarded.note_auth_source("authorization");
         let dial = connect_upstream(request);
         tokio::pin!(dial);
         let connected = loop {
@@ -376,7 +392,7 @@ impl Task {
                 aisix_gateway::note_upstream_response(response.headers());
                 bounded(idle, None, upstream.send(UpMessage::Text(start)))
                     .await?
-                    .map_err(upstream_error)?;
+                    .map_err(|err| self.upstream_io_error("write", err))?;
                 let result = self.relay(ws, &mut upstream, idle, &chain).await;
                 let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, upstream.close(None)).await;
                 result
@@ -490,7 +506,7 @@ impl Task {
                     let is_finish = matches!(outgoing, UpMessage::Text(_));
                     bounded(idle, None, upstream.send(outgoing))
                         .await?
-                        .map_err(upstream_error)?;
+                        .map_err(|err| self.upstream_io_error("write", err))?;
                     if is_finish {
                         finish_sent = Some(Instant::now());
                     }
@@ -571,12 +587,29 @@ impl Task {
                 super::Dir::FromUpstream(Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_)))) => {
                     continue
                 }
-                super::Dir::FromUpstream(Some(Err(err))) => return Err(upstream_error(err)),
-                super::Dir::FromUpstream(_) => {
-                    return Err(upstream_error("DashScope closed before the task ended"))
+                super::Dir::FromUpstream(frame) => {
+                    self.transport_detail = match frame {
+                        Some(Err(err)) => return Err(self.upstream_io_error("read", err)),
+                        Some(Ok(UpMessage::Close(frame))) => Some(upstream_close_message(
+                            frame.as_ref().map(|f| (f.code.into(), f.reason.as_ref())),
+                            /* include_reason */ false,
+                        )),
+                        None => Some(UPSTREAM_CONNECTION_ENDED.to_owned()),
+                        _ => None,
+                    };
+                    return Err(upstream_error("DashScope closed before the task ended"));
                 }
             }
         }
+    }
+
+    fn upstream_io_error(&mut self, operation: &str, err: UpError) -> ProxyError {
+        self.transport_detail = Some(format!(
+            "DashScope websocket {operation} failed: {} (endpoint {})",
+            aisix_gateway::error_with_causes(&err),
+            self.upstream_endpoint,
+        ));
+        upstream_error(err.to_string())
     }
 
     fn record(
@@ -588,8 +621,11 @@ impl Task {
     ) {
         use crate::{request_metrics as metrics, usage_attr as usage};
         use aisix_obs::ErrorSource;
+        // The client's task-failed frame still uses the original error in `result`.
+        let transport_error = self.transport_detail.take().map(upstream_error);
         let error = match result {
-            Ok(End::Failed(err)) | Err(err) => Some(err),
+            Ok(End::Failed(err)) => Some(err),
+            Err(err) => Some(transport_error.as_ref().unwrap_or(err)),
             _ => None,
         };
         let status = match result {
@@ -691,7 +727,7 @@ impl Task {
             &snap,
             crate::operation::TRANSCRIPTION,
             event,
-            usage::usage_event_labels(&model_label, &pk),
+            usage::usage_attribution(&model_label, &pk),
             self.capture.as_ref().map(|(content, _)| content),
             client.trace.as_ref(),
             true,

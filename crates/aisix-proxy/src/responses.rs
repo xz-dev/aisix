@@ -102,6 +102,19 @@ struct ResponseDispatchSuccess {
     output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 }
 
+impl ResponseDispatchSuccess {
+    fn telemetry_outcome(&self) -> (u16, Option<&crate::attempt::StreamFailure>) {
+        let failure = self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.failure.as_ref())
+            .filter(|_| !self.guardrail_blocked);
+        let status =
+            failure.map_or_else(|| self.response.status().as_u16(), |failure| failure.status);
+        (status, failure)
+    }
+}
+
 /// Dispatch error carrying the per-attempt telemetry accumulated before
 /// the request ultimately failed (#655). Mirrors `chat::DispatchFailure`.
 struct ResponsesDispatchError {
@@ -258,7 +271,7 @@ pub async fn responses(
     // again — read back by whichever emit below is the terminal one.
     let mut audit = crate::usage_attr::GuardrailAudit::default();
     // One snapshot for the whole request (#941) — see `embeddings`.
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     match dispatch(
         &state,
         &snapshot,
@@ -281,27 +294,19 @@ pub async fn responses(
             crate::redact::merge_counts(&mut redaction_counts, success.output_redactions.clone());
             monitor_hits.extend(success.output_monitor_hits.clone());
             let elapsed = started.elapsed();
-            let status = success.response.status().as_u16();
-            // A held-back stream the upstream failed in-band goes out as a
-            // 200 carrying the failure, and its usage event records the
-            // failure's status (below). The request metrics record the same
-            // outcome; a guardrail refusal keeps its own status.
-            let terminal_status = success
-                .usage
-                .as_ref()
-                .and_then(|u| u.failure.as_ref())
-                .filter(|_| !success.guardrail_blocked)
-                .map_or(status, |f| f.status);
-            let terminal_error_source =
-                match success.usage.as_ref().and_then(|u| u.failure.as_ref()) {
-                    Some(failure) if !success.guardrail_blocked => {
-                        crate::attempt::error_source_of_class(failure.error_class)
-                    }
-                    _ => crate::attempt::answered_error_source(
+            // A failed response object or held-back failure event goes out
+            // as a 200. The usage event, access log and metrics record the
+            // upstream failure. A guardrail refusal keeps its own status.
+            let (terminal_status, failure) = success.telemetry_outcome();
+            let terminal_error_source = failure.map_or_else(
+                || {
+                    crate::attempt::answered_error_source(
                         success.guardrail_blocked,
                         &success.routing,
-                    ),
-                };
+                    )
+                },
+                |failure| crate::attempt::error_source_of_class(failure.error_class),
+            );
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
             let pk = ResolvedPk::resolve(&snapshot, &success.provider_key_id);
@@ -344,7 +349,7 @@ pub async fn responses(
                     &model_name,
                     &success.provider,
                     &api_key_id,
-                    status,
+                    terminal_status,
                     elapsed,
                     &request_id,
                     success
@@ -407,21 +412,13 @@ pub async fn responses(
                     // have no recorded attempt → AttemptInfo defaults.
                     let winner = success.routing.winner();
                     let mut attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
-                    // A held-back stream the upstream failed in-band went out
-                    // as a 200 carrying the failure; the usage records the
-                    // failure, as the live relay does. A guardrail refusal
-                    // keeps its own status.
-                    let failure = usage
+                    if let Some(failure) = usage
                         .failure
                         .as_ref()
-                        .filter(|_| !success.guardrail_blocked);
-                    let usage_status = match failure {
-                        Some(f) => {
-                            f.apply_to(&mut attempt);
-                            f.status
-                        }
-                        None => status,
-                    };
+                        .filter(|_| !success.guardrail_blocked)
+                    {
+                        failure.apply_to(&mut attempt);
+                    }
                     // An output guardrail's refusal names itself like an
                     // input refusal does.
                     if success.guardrail_blocked {
@@ -446,7 +443,7 @@ pub async fn responses(
                         crate::request_metrics::Caller::new(&auth),
                         &success.provider,
                         &success.upstream_model,
-                        usage_status,
+                        terminal_status,
                         winner_latency,
                         &usage,
                         &client,
@@ -642,6 +639,8 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    let semantic_routes =
+        crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
 
     // #719: /v1/responses must run input guardrails like /v1/chat/completions
     // and /v1/messages. Before this, user input reached the upstream without
@@ -658,6 +657,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
         model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -666,6 +666,9 @@ async fn dispatch(
     // response body (which outlives this handler) for end-of-stream output
     // guardrails (#825), mirroring /v1/messages.
     let resolved_chain = Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
+    let headroom = (body["background"] != true)
+        .then(|| crate::headroom::policy(&resolved_chain, client))
+        .flatten();
     *audit_out = resolved_chain.audit_log();
     if !resolved_chain.is_empty() {
         // A guardrail chain reads the whole request: a fallback path.
@@ -739,11 +742,7 @@ async fn dispatch(
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
-    // `Option` so the winning streaming attempt can `take()` the reservation
-    // and carry it into the end-of-stream guard (#688); non-streaming / failed
-    // attempts leave it in place for the post-dispatch commit or a retry.
-    let mut reservation =
-        Some(crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?);
+    let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
 
     // Resolve the attempt list (routing-aware). A Model Group walks its
     // targets in order; a direct model resolves to itself (#471). Those
@@ -753,12 +752,19 @@ async fn dispatch(
     // A semantic router picks its target here, shared with
     // /v1/chat/completions; a model-group target then selects its members
     // with the same context affinity a caller addressing it gets.
-    let budget_gate = crate::budget::gate(state, snapshot);
+    let declares_additional_tools =
+        aisix_gateway::tool_calls::responses_declares_additional_tools(body);
+    let credential_surface = crate::dispatch::CredentialSurface::Responses {
+        additional_tools: declares_additional_tools,
+    };
+    let budget_gate =
+        crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
         &model_name,
         &model_entry,
+        semantic_routes,
         request_id,
         |blocks| crate::semantic::responses_prompt(body, blocks),
         crate::routing::RoutingRequest {
@@ -769,6 +775,7 @@ async fn dispatch(
             context_origin: affinity.origin(),
             gemini_target: None,
             budget: Some(&budget_gate),
+            checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
@@ -776,14 +783,13 @@ async fn dispatch(
             create_pins: true,
         },
     )
-    .await?;
-    plan.reserve_group(
-        state,
-        snapshot,
-        auth,
-        reservation.get_or_insert_with(Default::default),
-    )
-    .await?;
+    .await;
+    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    plan.reserve_group(state, snapshot, auth, &mut reservation)
+        .await?;
+    // The winning streaming attempt takes the reservation into its
+    // end-of-stream guard. Buffered responses commit it after dispatch.
+    let mut reservation = Some(reservation);
     let attempt_models = &plan.attempts;
     let retry_on_429 = plan.retry_on_429(&model_entry.value);
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);
@@ -800,9 +806,11 @@ async fn dispatch(
     // has arrived under `stream_timeout` (#554) — so the 200 is committed to
     // exactly one target and a slow first chunk fails over.
     let mut last_err: Option<ProxyError> = None;
-    let mut target_gate = crate::quota::TargetGate::new(plan.quota_parent(&model_entry));
-    let declares_additional_tools =
-        aisix_gateway::tool_calls::responses_declares_additional_tools(body);
+    let mut target_gate = crate::quota::TargetGate::new(
+        plan.quota_parent(&model_entry),
+        &model_name,
+        credential_surface,
+    );
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         // Resolved ProviderKey UUID for this target — feeds the per-PK
         // telemetry attribution tags on the emitted UsageEvent
@@ -847,11 +855,12 @@ async fn dispatch(
             } else {
                 String::new()
             };
-            let (idx, kind) = routing.begin_attempt(crate::attempt::AttemptTarget {
+            let attempt_target = crate::attempt::AttemptTarget {
                 display_name: &target.model.display_name,
                 target_model: &target_model,
                 model_id: &target.id,
-            });
+            };
+            let (idx, kind) = routing.begin_attempt(attempt_target);
             let attempt_started = Instant::now();
             // Winning-attempt classification (#655) for the streaming path's
             // end-of-stream UsageEvent. The non-streaming / buffered paths emit
@@ -876,26 +885,18 @@ async fn dispatch(
                     &target.model.display_name,
                     &target.id,
                     &target.model,
+                    client,
                 )
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    routing.record(
+                    routing.record_admission_refusal(
                         state,
-                        AttemptRecord {
-                            index: idx,
-                            kind,
-                            target_model,
-                            target_model_id: target.id.clone(),
-                            provider_key_id: pk_id.clone(),
-                            status: 429,
-                            success: false,
-                            error_class: "rate_limit_exceeded".to_string(),
-                            error_message: e.to_string(),
-                            latency_ms: 0,
-                            dispatched: false,
-                        },
+                        (idx, kind),
+                        attempt_target,
+                        &pk_id,
+                        &e,
                     );
                     last_err = Some(e);
                     continue 'targets;
@@ -907,33 +908,48 @@ async fn dispatch(
                 target.model.provider_key_id.as_deref(),
                 is_routing_request,
             );
-            let native = crate::dispatch::responses_served_natively(
+            let compression = crate::headroom::Attempt {
+                state,
                 snapshot,
-                &target.model,
-                declares_additional_tools,
-            );
-            // Spooled body: the route's ceiling first; a bridged target is a
-            // fallback path and gets the whole body back.
-            let prepared = match spooled {
-                None => Ok(None),
-                Some(sp) => match sp.check_ceiling(&target.id) {
-                    Err(e) => Err(e),
-                    Ok(()) if native || sp.store.as_ref().is_none_or(|s| s.blobs.is_empty()) => {
-                        Ok(None)
-                    }
-                    Ok(()) => {
-                        let mut full = attempt_body.clone();
-                        let path = format!("bridged target {}", target.model.display_name);
-                        sp.rehydrate_for(&path, &mut full)
+                client,
+                auth,
+                target_gate: &target_gate,
+                model: &target.model,
+                model_id: &target.id,
+                provider_key_id: &pk_id,
+                reservations: [reservation.as_ref(), member_reservation.as_ref()],
+                streaming: body["stream"] == true,
+            }
+            .bind(headroom.as_ref());
+            let result = crate::headroom::scope(compression, async {
+                let native = crate::dispatch::responses_served_natively(
+                    snapshot,
+                    &target.model,
+                    declares_additional_tools,
+                );
+                let mut full = None;
+                if let Some(sp) = spooled {
+                    sp.check_ceiling(&target.id).map_err(ProxyError::Capacity)?;
+                    // Input guardrails already restored the body. Headroom alone
+                    // isn't a chain member and needs real bytes even on native routes.
+                    if resolved_chain.is_empty()
+                        && (!native || aisix_gateway::headroom::is_active())
+                        && sp.store.as_ref().is_some_and(|s| !s.blobs.is_empty())
+                    {
+                        let mut restored = attempt_body.clone();
+                        let path = if native {
+                            "Headroom".to_owned()
+                        } else {
+                            format!("bridged target {}", target.model.display_name)
+                        };
+                        sp.rehydrate_for(&path, &mut restored)
                             .await
-                            .map(|()| Some(full))
+                            .map_err(ProxyError::Capacity)?;
+                        full = Some(restored);
                     }
                 }
-                .map_err(ProxyError::Capacity),
-            };
-            let result = match prepared {
-                Err(e) => Err(e),
-                Ok(_) if native => {
+                let attempt_body = full.as_ref().unwrap_or(attempt_body);
+                if native {
                     responses_to_target(
                         state,
                         snapshot,
@@ -957,12 +973,11 @@ async fn dispatch(
                         monitor_hits_out.clone(),
                     )
                     .await
-                }
-                Ok(full) => {
+                } else {
                     responses_cross_provider_to_target(
                         state,
                         snapshot,
-                        full.as_ref().unwrap_or(attempt_body),
+                        attempt_body,
                         mark,
                         &target.model,
                         &target.id,
@@ -982,12 +997,22 @@ async fn dispatch(
                     )
                     .await
                 }
-            };
+            })
+            .await;
             match result {
                 Ok(mut success) => {
                     let latency_ms = ms_since(attempt_started);
                     // Feed the least_latency EWMA for this target.
                     state.runtime_status.record_latency(&target.id, latency_ms);
+                    let (status, failure) = success.telemetry_outcome();
+                    let (error_class, error_message) = failure
+                        .map(|failure| {
+                            (
+                                failure.error_class.to_string(),
+                                failure.error_message.clone(),
+                            )
+                        })
+                        .unwrap_or_default();
                     routing.record(
                         state,
                         AttemptRecord {
@@ -996,10 +1021,10 @@ async fn dispatch(
                             target_model,
                             target_model_id: target.id.clone(),
                             provider_key_id: pk_id.clone(),
-                            status: success.response.status().as_u16(),
+                            status,
                             success: true,
-                            error_class: String::new(),
-                            error_message: String::new(),
+                            error_class,
+                            error_message,
                             latency_ms,
                             dispatched: true,
                         },
@@ -1449,7 +1474,8 @@ async fn responses_to_target(
             model_id,
             client_ctx,
         ),
-    );
+    )
+    .note_auth_source("authorization");
 
     // The capacity ticket goes only to the configured internal upstreams.
     if let Some(sp) = spooled {
@@ -1473,7 +1499,7 @@ async fn responses_to_target(
     // end-of-stream closure next to `stream_hold`, so the count stays
     // raised for the stream's full lifetime.
     let in_flight = state.runtime_status.begin_in_flight(model_id);
-    // The deadline (the stream budget, or for non-streaming the request
+    // Without Headroom the deadline (the stream budget, or the request
     // timeout, #554) is armed once the last body byte is written; the
     // upload before it is bounded by the same value per gap with no
     // progress (D8), so a slow upstream that keeps reading is not cut at
@@ -1481,7 +1507,7 @@ async fn responses_to_target(
     // (the per-chunk read timeout takes over after); non-streaming also
     // bounds the response body read (`body_until`), as reqwest's
     // request-level timeout did, but counted from the upload's end.
-    // A spooled body is always streamed: its blobs are spliced in from the
+    // A spooled body without Headroom is streamed: blobs are spliced from the
     // spool (D2), and the serialized skeleton must never go out as is.
     let store = spooled.and_then(|sp| sp.store.clone());
     let deadline = if is_stream {
@@ -1490,6 +1516,23 @@ async fn responses_to_target(
         timeouts.request
     };
     let sent = match (store, deadline) {
+        (_, d) if aisix_gateway::headroom::is_active() => {
+            // Headroom needs the restored bytes. Only non-streaming requests
+            // can use reqwest's timeout, which also covers the response body.
+            let mut req = req.body(body_bytes.clone());
+            if let Some(d) = d.filter(|_| !is_stream) {
+                req = req.timeout(d);
+            }
+            let outbound = aisix_gateway::headroom::prepare(
+                req,
+                aisix_gateway::headroom::Wire::Responses,
+                &upstream_model,
+            )
+            .await?;
+            crate::stream_timeout::send_prepared(outbound, d.filter(|_| is_stream), send_started)
+                .await
+                .map(|resp| (resp, None))
+        }
         (Some(store), d) => {
             let body = store
                 .plan(body_bytes.clone())
@@ -1872,9 +1915,9 @@ async fn responses_to_target(
             if usage.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2172,7 +2215,9 @@ async fn responses_to_target(
         // reports usage.
         let estimator_c = crate::token_estimate::Estimator::new(
             &upstream_model,
-            crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+            }),
         );
         let parsed_stream = build_responses_passthrough_stream(
             body_stream,
@@ -2326,6 +2371,9 @@ async fn responses_to_target(
         // wholly-estimated record instead of None.
         let usage = {
             let mut u = extract_response_usage(&json_body).unwrap_or_default();
+            u.failure = failed_response_in_band_error(&json_body)
+                .as_ref()
+                .map(crate::attempt::StreamFailure::from_bridge);
             // `extract_response_usage` returns None on a body with no `usage`
             // object, and the estimation fallback below then works off a
             // default — which would drop a perfectly good top-level `id`
@@ -2339,9 +2387,9 @@ async fn responses_to_target(
             if u.has_missing_count() {
                 let est = crate::token_estimate::Estimator::new(
                     &upstream_model,
-                    crate::token_estimate::PromptInput::Responses(crate::util::outbound_value(
-                        &body_bytes,
-                    )),
+                    crate::headroom::final_prompt(|| {
+                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
+                    }),
                 );
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
@@ -2472,6 +2520,7 @@ async fn responses_to_target(
             _ => None,
         };
 
+        crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
         // Last, after every telemetry read of the body.
         mark.apply_to_body(&mut json_body);
         Ok(ResponseDispatchSuccess {
@@ -2736,7 +2785,9 @@ async fn responses_cross_provider_to_target(
         // Drop. Tokenized only if the bridged upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             model.upstream_model().unwrap_or("unknown"),
-            crate::token_estimate::PromptInput::Responses(body.clone()),
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::Responses(body.clone())
+            }),
         );
         let sse_body = crate::responses_bridge::build_responses_bridge_stream(
             upstream,
@@ -2952,7 +3003,9 @@ async fn responses_cross_provider_to_target(
         if u.has_missing_count() {
             let est = crate::token_estimate::Estimator::new(
                 model.upstream_model().unwrap_or("unknown"),
-                crate::token_estimate::PromptInput::Responses(body.clone()),
+                crate::headroom::final_prompt(|| {
+                    crate::token_estimate::PromptInput::Responses(body.clone())
+                }),
             );
             let filled = crate::token_estimate::fill_missing_recorded(
                 est,
@@ -3061,6 +3114,11 @@ async fn responses_cross_provider_to_target(
     let mut output_redactions = crate::redact::redact_chat_response(chain.as_ref(), &mut resp);
     crate::redact::merge_counts(&mut output_redactions, output_seg_counts);
 
+    if aisix_gateway::headroom::is_active() {
+        if let Some(prior) = crate::attribution::headroom_usage() {
+            resp.usage = crate::headroom::combine_client_usage(&resp.usage, &prior);
+        }
+    }
     let created_at = chrono::Utc::now().timestamp();
     let mut json_body = crate::responses_bridge::chat_response_to_responses_json(
         &resp,
@@ -3326,9 +3384,13 @@ fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge 
 /// ([`extract_response_usage`]), shared with passthrough routes relaying the
 /// same envelope.
 pub(crate) fn response_usage_stats(body: &Value) -> Option<aisix_gateway::UsageStats> {
-    extract_response_usage(body)
-        .filter(|u| u.usage_reported.prompt)
-        .map(|u| u.usage_stats())
+    response_usage_with_partial_counts(body).filter(|u| u.reported.prompt)
+}
+
+pub(crate) fn response_usage_with_partial_counts(
+    body: &Value,
+) -> Option<aisix_gateway::UsageStats> {
+    extract_response_usage(body).map(|u| u.usage_stats())
 }
 
 /// This endpoint's reading of one streamed Responses event's usage
@@ -3695,33 +3757,36 @@ fn drain_responses_sse_frames(
 /// nested value wins when present. Read the way an in-band error on any other wire
 /// is, so a code that names no HTTP status maps as one with none.
 pub(crate) fn responses_in_band_error(event: &Value) -> Option<aisix_gateway::BridgeError> {
-    let error = match event.get("type").and_then(Value::as_str)? {
+    let failure = match event.get("type").and_then(Value::as_str)? {
         "error" => match event.get("error") {
-            Some(nested) if !nested.is_null() => nested.clone(),
-            _ => serde_json::json!({
+            Some(nested) if !nested.is_null() => response_in_band_failure(event),
+            _ => response_in_band_failure(&serde_json::json!({ "error": {
                 "message": event.get("message"),
                 "code": event.get("code"),
                 "param": event.get("param"),
-            }),
+            }})),
         },
-        "response.failed" => event
-            .pointer("/response/error")
-            .cloned()
-            .unwrap_or(Value::Null),
+        "response.failed" => response_in_band_failure(&event["response"]),
         _ => return None,
     };
-    Some(
-        aisix_gateway::capture_in_band_error_value(
-            &serde_json::json!({ "error": error }),
-            aisix_gateway::UpstreamWire::OpenAI,
-        )
+    Some(failure)
+}
+
+/// The diagnostic carried by a failed Responses object that is relayed to the caller.
+pub(crate) fn failed_response_in_band_error(body: &Value) -> Option<aisix_gateway::BridgeError> {
+    (body.get("object").and_then(Value::as_str) == Some("response")
+        && body.get("status").and_then(Value::as_str) == Some("failed"))
+    .then(|| response_in_band_failure(body))
+}
+
+fn response_in_band_failure(body: &Value) -> aisix_gateway::BridgeError {
+    aisix_gateway::capture_in_band_error_value(body, aisix_gateway::UpstreamWire::OpenAI)
         .unwrap_or_else(|| aisix_gateway::BridgeError::UpstreamInBand {
             status: None,
             message: "upstream reported the response failed".to_string(),
             parsed: None,
             wire: aisix_gateway::UpstreamWire::OpenAI,
-        }),
-    )
+        })
 }
 
 /// The failure a buffered 2xx Responses body reports in place of an answer:
@@ -4634,7 +4699,7 @@ fn emit_usage_event(
         snap,
         crate::operation::RESPONSES,
         event.clone(),
-        crate::usage_attr::usage_event_labels(&usage_model, pk),
+        crate::usage_attr::usage_attribution(&usage_model, pk),
         content,
         client.trace.as_ref(),
         terminal,
@@ -4793,7 +4858,7 @@ fn emit_zero_token_event(
         snap,
         crate::operation::RESPONSES,
         event.clone(),
-        crate::usage_attr::usage_event_labels(&usage_model, &pk),
+        crate::usage_attr::usage_attribution(&usage_model, &pk),
         content.as_ref(),
         client.trace.as_ref(),
         terminal,

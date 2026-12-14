@@ -15,6 +15,7 @@
 //! `aisix_provider_openai::overrides`.
 
 use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
+use aisix_gateway::upstream_http::with_deadline;
 use aisix_gateway::{
     apply_request_headers, Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream,
     ChatFormat, ChatResponse, EmbeddingRequest, EmbeddingResponse, SseDecoder, SseEvent,
@@ -33,18 +34,21 @@ use std::time::{Duration, Instant};
 use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames, apply_stream_done_marker_policy, extract_reasoning_field,
+    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
     StreamDoneOutcome,
 };
 use aisix_provider_openai::reasoning::{is_reasoning_model, ReasoningFamily};
 use aisix_provider_openai::wire::{
-    build_request, embed_request_body, embed_response_into, messages_from,
-    response_into_chat_response, stream_chunk_into_chat_chunks, DeveloperRoleMode,
+    build_request, embed_request_body, embed_response_into, messages_with_system_policy,
+    response_into_chat_response, stream_chunk_into_chat_chunks,
+    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 use crate::aad_token_mint::TokenMinter;
-use crate::endpoint::AzureOperation;
+use crate::endpoint::{
+    auth_header, cohere_auth_header, cohere_endpoint_url, AzureOperation, CohereOperation,
+};
 use crate::wire;
 
 use std::sync::Arc;
@@ -164,26 +168,8 @@ impl AzureOpenAiBridge {
         self
     }
 
-    /// Resolve the per-request auth pair from the provider key's
-    /// secret. Returns either an `api_key` (verbatim resource-key)
-    /// or a `bearer_token` (freshly minted-or-cached AAD access
-    /// token). Token-mint failures (e.g. AAD 401 invalid_client)
-    /// surface as `Err` here so `chat()` / `chat_stream()` short-
-    /// circuit BEFORE attempting the upstream Azure OpenAI call.
-    async fn resolve_auth(&self, ctx: &BridgeContext) -> Result<AzureAuth, BridgeError> {
-        match AzureSecret::parse(&ctx.provider_key.api_key)? {
-            AzureSecret::ApiKey(key) => Ok(AzureAuth {
-                api_key: Some(key),
-                bearer_token: None,
-            }),
-            AzureSecret::Aad(creds) => {
-                let token = self.token_minter.get_token(&creds).await?;
-                Ok(AzureAuth {
-                    api_key: None,
-                    bearer_token: Some(token),
-                })
-            }
-        }
+    async fn resolve_auth(&self, ctx: &BridgeContext) -> Result<AzureCredential, BridgeError> {
+        resolve_credential_with(&ctx.provider_key.api_key, &self.token_minter).await
     }
 }
 
@@ -338,16 +324,20 @@ impl AzureUpstreamRef {
             // already constrained to `http://` or `https://` by the outer
             // `strip_prefix` chain.
             if base.contains('?') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "azure api_base {base:?} must not contain a query string \
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "azure api_base must not contain a query string \
                      (the bridge appends `?api-version=…`; an operator-supplied \
-                     query would either merge or override the pinned api-version)"
-                )));
+                     query would either merge or override the pinned api-version)",
+                    base,
+                    None,
+                ));
             }
             if base.contains('#') {
-                return Err(BridgeError::InvalidUpstreamConfig(format!(
-                    "azure api_base {base:?} must not contain a fragment"
-                )));
+                return Err(BridgeError::invalid_upstream_endpoint(
+                    "azure api_base must not contain a fragment",
+                    base,
+                    None,
+                ));
             }
             // A pasted `/openai` or `/openai/v1` is the route prefix every
             // operation appends itself, so it is dropped rather than doubled.
@@ -364,15 +354,18 @@ impl AzureUpstreamRef {
         // resource name has no `.`, `:` or `/`, so a value with one is a URL
         // with an unsupported scheme or a host pasted without one.
         if base.contains(":/") {
-            return Err(BridgeError::InvalidUpstreamConfig(format!(
-                "azure api_base {base:?} must start with https:// (or http://)"
-            )));
+            return Err(BridgeError::invalid_upstream_endpoint(
+                "azure api_base must start with https:// (or http://)",
+                base,
+                None,
+            ));
         }
         if base.contains(['.', ':', '/']) {
-            return Err(BridgeError::InvalidUpstreamConfig(format!(
-                "azure api_base {base:?} has no scheme — write it as \
-                 https://<host>, or give the bare resource name"
-            )));
+            return Err(BridgeError::invalid_upstream_endpoint(
+                "azure api_base has no scheme — write it as https://<host>, or give the bare resource name",
+                base,
+                None,
+            ));
         }
         validate_url_token("resource name", base)?;
         Ok((base.to_string(), None))
@@ -429,7 +422,7 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(BridgeError::InvalidUpstreamConfig(format!(
-            "azure {name} {value:?} contains URL-control characters — \
+            "azure {name} contains URL-control characters — \
              must match [A-Za-z0-9_-]+ (no spaces, slashes, dots, query params, or hash)"
         )));
     }
@@ -452,10 +445,11 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(BridgeError::InvalidUpstreamConfig(format!(
-            "azure deployment name {value:?} contains characters outside [A-Za-z0-9._-] — \
+        return Err(BridgeError::InvalidUpstreamConfig(
+            "azure deployment name contains characters outside [A-Za-z0-9._-] — \
              no spaces, slashes, `%`, query params, or hash"
-        )));
+                .into(),
+        ));
     }
     if value.bytes().all(|b| b == b'.') {
         return Err(BridgeError::InvalidUpstreamConfig(format!(
@@ -481,6 +475,11 @@ pub(crate) enum AzureSecret {
     Aad(crate::aad_token_mint::AadCredentials),
 }
 
+/// Whether the configured credential authenticates with an Entra token.
+pub fn uses_entra_credentials(secret: &str) -> bool {
+    secret.trim_start().starts_with('{')
+}
+
 impl AzureSecret {
     /// Parse the inbound `ProviderKey.api_key` into either the api-key
     /// or AAD branch.
@@ -497,7 +496,7 @@ impl AzureSecret {
                 "provider_key.api_key is empty".into(),
             ));
         }
-        if trimmed.starts_with('{') {
+        if uses_entra_credentials(trimmed) {
             let creds: crate::aad_token_mint::AadCredentials = serde_json::from_str(trimmed)
                 .map_err(|_e| {
                     BridgeError::InvalidUpstreamCredentials(
@@ -534,21 +533,17 @@ static SHARED_TOKEN_MINTER: std::sync::LazyLock<TokenMinter> =
 /// Resolve an Azure Provider Key secret into the credential to send, minting
 /// (or reusing a cached) Entra ID token for the client-credentials shape.
 pub async fn resolve_credential(secret: &str) -> Result<AzureCredential, BridgeError> {
-    match AzureSecret::parse(secret)? {
-        AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
-        AzureSecret::Aad(creds) => SHARED_TOKEN_MINTER
-            .get_token(&creds)
-            .await
-            .map(AzureCredential::Bearer),
-    }
+    resolve_credential_with(secret, &SHARED_TOKEN_MINTER).await
 }
 
-/// Resolved per-request auth header pair the bridge writes onto the
-/// outbound request. Exactly ONE of `api_key` / `bearer_token` is
-/// `Some`; the other is `None`.
-pub(crate) struct AzureAuth {
-    pub api_key: Option<String>,
-    pub bearer_token: Option<String>,
+async fn resolve_credential_with(
+    secret: &str,
+    minter: &TokenMinter,
+) -> Result<AzureCredential, BridgeError> {
+    match AzureSecret::parse(secret)? {
+        AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
+        AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
+    }
 }
 
 /// Pull the upstream deployment name off the BridgeContext. Azure
@@ -629,38 +624,15 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
     Some(view)
 }
 
-/// Wrap a future in the optional deadline. `None` → no timeout.
-async fn with_deadline<T, F>(
-    deadline: Option<Duration>,
-    started: Instant,
-    fut: F,
-) -> Result<T, BridgeError>
-where
-    F: std::future::Future<Output = Result<T, BridgeError>>,
-{
-    match deadline {
-        None => fut.await,
-        Some(d) => match aisix_gateway::timeout_keeping_413(d, fut).await {
-            Ok(r) => r,
-            // A 413 head arrived before the deadline: request-scoped (D9).
-            Err(Some(refusal)) => Err(refusal),
-            Err(None) => Err(BridgeError::Timeout {
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cause: String::new(),
-            }),
-        },
-    }
-}
-
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
 /// transforms before sending. Mirrors `OpenAiBridge::prepare_outbound_body`.
-fn prepare_outbound_body<T: serde::Serialize>(
+fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
     reasoning_model: bool,
-    request: Option<&RequestOverrides>,
+    request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
-) -> Result<Value, BridgeError> {
+) -> Result<(Value, Option<&'a str>), BridgeError> {
     let mut body = serde_json::to_value(typed)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
     // Azure serves the OpenAI wire, so it owes the same strict-mode
@@ -671,8 +643,9 @@ fn prepare_outbound_body<T: serde::Serialize>(
     if reasoning_model {
         aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
     }
+    let mut messages_field = Some("messages");
     if let Some(r) = request {
-        apply_param_renames(&mut body, &r.param_renames);
+        messages_field = apply_param_renames_tracking(&mut body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(&mut body, constraints);
         }
@@ -688,7 +661,7 @@ fn prepare_outbound_body<T: serde::Serialize>(
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(&mut body);
     }
-    Ok(body)
+    Ok((body, messages_field))
 }
 
 /// Build the base outbound `HeaderMap` for Azure. The auth header
@@ -714,42 +687,22 @@ fn prepare_outbound_body<T: serde::Serialize>(
 /// forwarded client header displaces even the filled slot, deliberately —
 /// see `apply_request_headers`.
 fn build_request_headers(
-    auth: &AzureAuth,
+    auth: &AzureCredential,
+    request_id: &str,
+    sse: bool,
+    hdr: &UpstreamHeaderContext<'_>,
+) -> Result<HeaderMap, BridgeError> {
+    build_headers(auth_header(auth)?, request_id, sse, hdr)
+}
+
+fn build_headers(
+    (auth_name, auth_value): (HeaderName, HeaderValue),
     request_id: &str,
     sse: bool,
     hdr: &UpstreamHeaderContext<'_>,
 ) -> Result<HeaderMap, BridgeError> {
     let mut headers = HeaderMap::new();
-    match (&auth.api_key, &auth.bearer_token) {
-        (Some(key), None) => {
-            let value = HeaderValue::from_str(key).map_err(|e| {
-                BridgeError::InvalidUpstreamCredentials(format!(
-                    "api key contains invalid header chars: {e}"
-                ))
-            })?;
-            headers.insert(HeaderName::from_static("api-key"), value);
-        }
-        (None, Some(token)) => {
-            // Bearer token from AAD. Same byte-validation pattern as
-            // api-key. Note: the validation error MUST NOT echo the
-            // token bytes — `http::InvalidHeaderValue`'s Display is
-            // opaque, but a future change could include byte
-            // position; rebind to a fixed message to be safe.
-            let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                BridgeError::Config(
-                    "azure aad access_token contains invalid header characters".into(),
-                )
-            })?;
-            headers.insert(header::AUTHORIZATION, value);
-        }
-        // parse() / resolve_auth() ensure exactly one is Some — keep
-        // explicit guard for defense in depth.
-        _ => {
-            return Err(BridgeError::Config(
-                "internal: AzureAuth must set exactly one of api_key / bearer_token".into(),
-            ))
-        }
-    }
+    headers.insert(&auth_name, auth_value);
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -764,7 +717,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr);
+    apply_request_headers(&mut headers, hdr).note_auth_source(auth_name.as_str());
     Ok(headers)
 }
 
@@ -810,10 +763,11 @@ impl Bridge for AzureOpenAiBridge {
         // body's `model` field is ignored by Azure (or echoed back).
         // We still set it to the deployment name for log-trace clarity
         // and to mirror the upstream OpenAI SDK convention.
-        let body = {
-            let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
+        let (body, has_mid_instruction) = {
+            let messages =
+                messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, false);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
@@ -821,28 +775,38 @@ impl Bridge for AzureOpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?
+            let body = aisix_gateway::json_body(&outbound)
+                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+            (
+                body,
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
         let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            deployment,
+        )
+        .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
         let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+        with_deadline(deadline, started, async move {
+            let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                let error = map_http_error(status, resp).await;
+                return Err(with_system_placement_hint(
+                    error,
+                    has_mid_instruction,
+                    &ctx.model,
+                ));
             }
 
             // Azure injects `prompt_filter_results` /
@@ -873,20 +837,51 @@ impl Bridge for AzureOpenAiBridge {
         ctx: &BridgeContext,
     ) -> Result<EmbeddingResponse, BridgeError> {
         let deployment = upstream_model(ctx)?;
-        let url = self.resolve_url(ctx, deployment, AzureOperation::Embeddings)?;
-        let auth = self.resolve_auth(ctx).await?;
-        let body = aisix_gateway::json_body(&prepare_outbound_body(
-            &embed_request_body(req, deployment),
-            false,
-            false,
-            ctx.provider_key.request.as_ref(),
-            ctx.provider_key.response.as_ref(),
-        )?)
-        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-        let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
+        let key = &ctx.provider_key;
+        let (url, body, encoding) = if key.uses_azure_cohere() {
+            let (request, encoding) = crate::cohere::embed_body(req, deployment)?;
+            let (mut body, _) = prepare_outbound_body(
+                &request,
+                false,
+                false,
+                key.request.as_ref(),
+                key.response.as_ref(),
+            )?;
+            body.as_object_mut()
+                .expect("Cohere embed request is an object")
+                .entry("input_type")
+                .or_insert_with(|| "search_document".into());
+            (
+                cohere_endpoint_url(&ctx.provider_key_id, key, CohereOperation::Embed)?,
+                body,
+                Some(encoding),
+            )
+        } else {
+            (
+                self.resolve_url(ctx, deployment, AzureOperation::Embeddings)?,
+                prepare_outbound_body(
+                    &embed_request_body(req, deployment),
+                    false,
+                    false,
+                    key.request.as_ref(),
+                    key.response.as_ref(),
+                )?
+                .0,
+                None,
+            )
+        };
+        let body = aisix_gateway::json_body(&body)
+            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
+            let auth = self.resolve_auth(ctx).await?;
+            let auth = if encoding.is_some() {
+                (header::AUTHORIZATION, cohere_auth_header(&auth)?)
+            } else {
+                auth_header(&auth)?
+            };
+            let headers = build_headers(auth, &ctx.request_id, false, &ctx.header_ctx())?;
             let resp = url
                 .post_on(&client)
                 .headers(headers)
@@ -898,6 +893,14 @@ impl Bridge for AzureOpenAiBridge {
             let status = resp.status();
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
+            }
+            if let Some(encoding) = encoding {
+                let parsed: crate::cohere::EmbedResponse = aisix_gateway::decode_success_body(
+                    resp,
+                    aisix_gateway::UpstreamWire::AzureOpenAI,
+                )
+                .await?;
+                return parsed.into_openai(deployment, encoding);
             }
             let parsed: OpenAiEmbedResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
@@ -928,7 +931,7 @@ impl Bridge for AzureOpenAiBridge {
                 obj.remove("model");
             }
         }
-        let outbound = prepare_outbound_body(
+        let (outbound, _) = prepare_outbound_body(
             &outbound,
             false,
             false,
@@ -973,10 +976,11 @@ impl Bridge for AzureOpenAiBridge {
 
         // See chat() — resolve auth before the request future.
         let auth = self.resolve_auth(ctx).await?;
-        let body = {
-            let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
+        let (body, has_mid_instruction) = {
+            let messages =
+                messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, true);
-            let outbound = prepare_outbound_body(
+            let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
                 is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
@@ -984,34 +988,40 @@ impl Bridge for AzureOpenAiBridge {
                 ctx.provider_key.response.as_ref(),
             )?;
             ctx.note_chat_audio_format(&outbound);
-            aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?
+            let body = aisix_gateway::json_body(&outbound)
+                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+            (
+                body,
+                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
         let headers = build_request_headers(&auth, &ctx.request_id, true, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Chat,
+            deployment,
+        )
+        .await?;
         let started = Instant::now();
 
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
-        .await?;
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
-                aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
-                    map_http_error(status, resp)
-                })
-                .await,
-            );
+            let error = aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
+                map_http_error(status, resp)
+            })
+            .await;
+            return Err(with_system_placement_hint(
+                error,
+                has_mid_instruction,
+                &ctx.model,
+            ));
         }
 
         // Snapshot the response-side override knobs onto the stream
@@ -1085,7 +1095,7 @@ where
                 None => stream.next().await,
             };
             let Some(next) = next else { break 'outer; };
-            let chunk = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+            let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
                     SseEvent::Done => {
@@ -1143,26 +1153,27 @@ fn parse_stream_chunk(
     reasoning_path: Option<&str>,
 ) -> Result<OpenAiStreamChunk, BridgeError> {
     let parsed = match reasoning_path {
-        Some(path) => serde_json::from_str::<Value>(payload)
-            .map_err(|e| e.to_string())
-            .and_then(|mut value| {
-                extract_reasoning_field(&mut value, path);
-                serde_json::from_value(value).map_err(|e| e.to_string())
-            }),
-        None => serde_json::from_str(payload).map_err(|e| e.to_string()),
+        Some(path) => serde_json::from_str::<Value>(payload).and_then(|mut value| {
+            extract_reasoning_field(&mut value, path);
+            serde_json::from_value(value)
+        }),
+        None => serde_json::from_str(payload),
     };
     parsed.map_err(|serde_err| {
         // A frame that isn't a chunk may be Azure reporting an error
         // inside the 200 stream (`{"error":{...}}`) — surface the
         // provider's own error instead of the serde failure.
         aisix_gateway::capture_in_band_error(payload, aisix_gateway::UpstreamWire::AzureOpenAI)
-            .unwrap_or(BridgeError::UpstreamDecode(serde_err))
+            .unwrap_or_else(|| {
+                BridgeError::upstream_json_decode("Azure OpenAI SSE data", &serde_err)
+            })
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_provider_openai::wire::messages_from;
 
     /// Azure serves the OpenAI wire, so an Anthropic-shaped
     /// `/v1/messages` request translated onto an Azure deployment must
@@ -1205,7 +1216,7 @@ mod tests {
         req.extra = extra;
         let messages = messages_from(&req, AZURE_DEVELOPER_ROLE_MODE);
         let typed = build_request(&req, "ci-chat", &messages, false);
-        let body = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
+        let (body, _) = prepare_outbound_body(&typed, gateway_strict, false, None, None).unwrap();
 
         assert_eq!(
             body["response_format"],
@@ -1380,7 +1391,7 @@ mod tests {
         ] {
             let err = AzureUpstreamRef::resolve("dep", Some(base)).unwrap_err();
             assert!(
-                matches!(&err, BridgeError::InvalidUpstreamConfig(m) if m.contains("has no scheme")),
+                matches!(&err, BridgeError::InvalidUpstreamEndpoint { message: m, .. } if m.contains("has no scheme")),
                 "{base:?}: {err:?}"
             );
         }
@@ -1391,7 +1402,7 @@ mod tests {
         ] {
             let err = AzureUpstreamRef::resolve("dep", Some(base)).unwrap_err();
             assert!(
-                matches!(&err, BridgeError::InvalidUpstreamConfig(m) if m.contains("must start with https://")),
+                matches!(&err, BridgeError::InvalidUpstreamEndpoint { message: m, .. } if m.contains("must start with https://")),
                 "{base:?}: {err:?}"
             );
         }
@@ -1485,13 +1496,13 @@ mod tests {
             AzureUpstreamRef::resolve("dep", Some("https://proxy.acme.internal?api-version=evil"))
                 .unwrap_err();
         match err {
-            BridgeError::InvalidUpstreamConfig(msg) => {
+            BridgeError::InvalidUpstreamEndpoint { message: msg, .. } => {
                 assert!(
                     msg.contains("query string"),
                     "must call out the query rejection; got {msg}"
                 );
             }
-            other => panic!("expected InvalidUpstreamConfig error, got {other:?}"),
+            other => panic!("expected invalid upstream endpoint, got {other:?}"),
         }
     }
 
@@ -1499,7 +1510,7 @@ mod tests {
     fn resolve_rejects_override_with_fragment() {
         let err = AzureUpstreamRef::resolve("dep", Some("https://proxy.acme.internal#fragment"))
             .unwrap_err();
-        assert!(matches!(err, BridgeError::InvalidUpstreamConfig(_)));
+        assert!(matches!(err, BridgeError::InvalidUpstreamEndpoint { .. }));
     }
 
     #[test]
@@ -1713,22 +1724,16 @@ mod tests {
     /// what `AzureUpstreamRef::chat_completions_url()` would produce
     /// but rooted at the mock's URI. Pass to
     /// [`AzureOpenAiBridge::with_url_override`].
-    /// Test helper: build an [`AzureAuth`] for the api-key branch.
+    /// Test helper: build an Azure credential for the api-key branch.
     /// Mirrors the inbound shape the production parser produces for
     /// a verbatim-string secret.
-    fn api_key_auth(key: &str) -> AzureAuth {
-        AzureAuth {
-            api_key: Some(key.to_string()),
-            bearer_token: None,
-        }
+    fn api_key_auth(key: &str) -> AzureCredential {
+        AzureCredential::ApiKey(key.to_string())
     }
 
-    /// Test helper: build an [`AzureAuth`] for the AAD-bearer branch.
-    fn bearer_auth(token: &str) -> AzureAuth {
-        AzureAuth {
-            api_key: None,
-            bearer_token: Some(token.to_string()),
-        }
+    /// Test helper: build an Azure credential for the AAD-bearer branch.
+    fn bearer_auth(token: &str) -> AzureCredential {
+        AzureCredential::Bearer(token.to_string())
     }
 
     fn mock_chat_url(mock_uri: &str, deployment: &str) -> String {
@@ -2472,7 +2477,9 @@ mod tests {
         let req = ChatFormat::new("my-azure-gpt4", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Transport(_) | BridgeError::UpstreamStatus { .. } => {
+            BridgeError::Transport(_)
+            | BridgeError::TransportWithDiagnostic { .. }
+            | BridgeError::UpstreamStatus { .. } => {
                 // expected — we reached the network
             }
             other => panic!(
@@ -2982,6 +2989,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cohere_embed_uses_a_minted_entra_token_as_bearer() {
+        let aad = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "test-entra-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })))
+            .expect(1)
+            .mount(&aad)
+            .await;
+        let foundry = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/providers/cohere/v2/embed"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer test-entra-token",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "embeddings": {"float": [[1.0]]}
+            })))
+            .expect(1)
+            .mount(&foundry)
+            .await;
+        let mut pk = sample_pk_with_aad_secret(&foundry.uri());
+        let key = Arc::get_mut(&mut pk).unwrap();
+        key.adapter = Some(aisix_core::Adapter::AzureOpenai);
+        key.azure_cohere = true;
+        let ctx = BridgeContext::new("cohere-aad", sample_model(), pk);
+        let req: EmbeddingRequest =
+            serde_json::from_value(serde_json::json!({"model": "alias", "input": ["text"]}))
+                .unwrap();
+        let bridge = AzureOpenAiBridge::new()
+            .with_aad_token_endpoint_override(format!("{}/oauth2/v2.0/token", aad.uri()));
+        let response = bridge.embed(&req, &ctx).await.unwrap();
+        assert_eq!(response.data.len(), 1);
+        let received = foundry.received_requests().await.unwrap();
+        assert!(!received[0].headers.contains_key("api-key"));
+    }
+
+    #[tokio::test]
     async fn chat_with_aad_secret_aad_4xx_surfaces_before_azure_call() {
         // AAD 401 bubbles out as Config (operator-actionable) without
         // ever calling the Azure OpenAI endpoint.
@@ -3011,8 +3060,9 @@ mod tests {
         let req = ChatFormat::new("my-azure-gpt4", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
-                assert!(msg.contains("invalid_client"));
+            BridgeError::TokenExchangeStatus { diagnostic, .. } => {
+                assert!(diagnostic.contains("invalid_client"));
+                assert!(diagnostic.contains("AADSTS7000215"));
             }
             other => panic!("expected Config error, got {other:?}"),
         }

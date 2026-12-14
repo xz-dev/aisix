@@ -14,7 +14,7 @@
 //! Error mapping is identical to OpenAi — the `BridgeError` contract from
 //! PR #6 applies verbatim.
 
-use aisix_gateway::url_cache::cached_endpoint_url;
+use aisix_gateway::url_cache::{cached_endpoint_url, EndpointUrl};
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse,
     SseDecoder, SseEvent,
@@ -194,6 +194,28 @@ fn resolve_base(ctx: &BridgeContext) -> Result<String, BridgeError> {
     }
 }
 
+fn messages_url(ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
+    cached_endpoint_url(
+        &ctx.provider_key_id,
+        "anthropic/messages",
+        &[
+            declared_messages_base(ctx),
+            ctx.provider_key.api_base.as_deref().unwrap_or(""),
+            &ctx.provider_key.provider,
+        ],
+        || Ok(format!("{}/v1/messages", resolve_base(ctx)?)),
+    )
+}
+
+fn mid_system_model<'a>(url: &EndpointUrl, model: &'a str) -> Option<&'a str> {
+    matches!(url, EndpointUrl::Parsed(url)
+        if url.scheme() == "https"
+            && url.host_str() == Some("api.anthropic.com")
+            && url.port().is_none()
+            && url.path() == "/v1/messages")
+    .then_some(model)
+}
+
 fn api_key(ctx: &BridgeContext) -> Result<&str, BridgeError> {
     let k = &ctx.provider_key.api_key;
     if k.is_empty() {
@@ -335,7 +357,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, hdr);
+    aisix_gateway::apply_request_headers(&mut headers, hdr).note_auth_source("x-api-key");
     Ok(headers)
 }
 
@@ -379,6 +401,7 @@ impl Bridge for AnthropicBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
+        let url = messages_url(ctx)?;
         let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
@@ -386,8 +409,13 @@ impl Bridge for AnthropicBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body = {
-            let (system, messages) = split_system_with(&req, MediaUrls::Accepted, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let (system, messages) = split_system_with(
+                &req,
+                mid_system_model(&url, upstream),
+                MediaUrls::Accepted,
+                &fetched,
+            )
+            .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
             let mut body = build_request(&req, upstream, system, messages, false)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
             outbound_bytes(&body)?
@@ -398,31 +426,22 @@ impl Bridge for AnthropicBridge {
         );
         // The owned request is not needed past its wire bytes.
         drop(req);
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "anthropic/messages",
-            &[
-                declared_messages_base(ctx),
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/v1/messages", resolve_base(ctx)?)),
-        )?;
         let client = self.client_for(ctx);
         let api_version = self.api_version;
-        let started = Instant::now();
         let request_id = ctx.request_id.clone();
         let headers =
             build_request_headers(key, api_version, &request_id, false, &ctx.header_ctx())?;
+        let mut outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream,
+        )
+        .await?;
+        let deadline = outbound.separate_provider_deadline(ctx.deadline);
+        let started = Instant::now();
 
-        with_deadline(ctx.deadline, started, async move {
-            let resp = url
-                .post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)?;
+        with_deadline(deadline, started, async move {
+            let resp = outbound.send().await?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -479,6 +498,7 @@ impl Bridge for AnthropicBridge {
             );
         }
 
+        let url = messages_url(ctx)?;
         let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
@@ -486,40 +506,34 @@ impl Bridge for AnthropicBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let body = {
-            let (system, messages) = split_system_with(&req, MediaUrls::Accepted, &fetched)
-                .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let (system, messages) = split_system_with(
+                &req,
+                mid_system_model(&url, upstream),
+                MediaUrls::Accepted,
+                &fetched,
+            )
+            .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
             let mut body = build_request(&req, upstream, system, messages, true)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
             outbound_bytes(&body)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "anthropic/messages",
-            &[
-                declared_messages_base(ctx),
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/v1/messages", resolve_base(ctx)?)),
-        )?;
         let client = self.client_for(ctx);
         let api_version = self.api_version;
-        let started = Instant::now();
         let request_id = ctx.request_id.clone();
         let headers =
             build_request_headers(key, api_version, &request_id, true, &ctx.header_ctx())?;
-
-        let resp = with_deadline(ctx.deadline, started, async move {
-            url.post_on(&client)
-                .headers(headers)
-                .body(body)
-                .send()
-                .await
-                .map_err(aisix_gateway::send_error)
-        })
+        let outbound = aisix_gateway::headroom::prepare(
+            url.post_on(&client).headers(headers).body(body),
+            aisix_gateway::headroom::Wire::Messages,
+            upstream,
+        )
         .await?;
+        let started = Instant::now();
+
+        let resp =
+            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
@@ -555,7 +569,7 @@ where
             // the last events were returned.
             let (events, eof) = match stream.next().await {
                 Some(next) => {
-                    let chunk = next.map_err(|e| BridgeError::Transport(aisix_gateway::transport_error_message(&e)))?;
+                    let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
                     (decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?, false)
                 }
                 None => (
@@ -566,7 +580,7 @@ where
             for event in events {
                 let SseEvent::Data(payload) = event else { continue };
                 let parsed: AnthropicStreamEvent = serde_json::from_str(&payload)
-                    .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
+                    .map_err(|e| BridgeError::upstream_json_decode("Anthropic SSE data", &e))?;
                 if let AnthropicStreamEvent::Error { error } = &parsed {
                     Err(crate::wire::stream_error_into_bridge_error(error))?;
                 }
@@ -1297,6 +1311,69 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
                 resolve_base(&ctx).unwrap(),
                 canonical,
                 "form {form:?} should normalize to {canonical}",
+            );
+        }
+    }
+
+    #[test]
+    fn positional_system_requires_the_official_messages_endpoint_and_a_supported_model() {
+        let req = ChatFormat::new(
+            "alias",
+            vec![
+                aisix_gateway::ChatMessage::user("question"),
+                aisix_gateway::ChatMessage::developer("reminder"),
+            ],
+        );
+        let fetched = aisix_gateway::media_fetch::FetchedMedia::default();
+        for (base, messages_base, model, role) in [
+            (None, None, "claude-opus-4-8", "system"),
+            (None, None, "claude-sonnet-5", "user"),
+            (None, None, "claude-sonnet-5-5", "system"),
+            (
+                Some("https://compatible.example"),
+                None,
+                "claude-opus-4-8",
+                "user",
+            ),
+            (
+                Some("https://api.anthropic.com"),
+                Some("https://compatible.example/v1"),
+                "claude-opus-4-8",
+                "user",
+            ),
+            (
+                Some("https://compatible.example"),
+                Some("https://api.anthropic.com/v1/messages"),
+                "claude-opus-4-8",
+                "system",
+            ),
+        ] {
+            let mut pk = serde_json::json!({
+                "display_name": "anthropic",
+                "api_key": "sk-test",
+                "provider": "anthropic",
+                "api_base": base,
+            });
+            if let Some(base) = messages_base {
+                pk["apis"] = serde_json::json!({"messages": {"base": base}});
+            }
+            let ctx = BridgeContext::new(
+                "rid",
+                sample_model(),
+                Arc::new(serde_json::from_value(pk).unwrap()),
+            );
+            let endpoint = messages_url(&ctx).unwrap();
+            let (_, messages) = split_system_with(
+                &req,
+                mid_system_model(&endpoint, model),
+                MediaUrls::Accepted,
+                &fetched,
+            )
+            .unwrap();
+            assert_eq!(messages.last().unwrap().role, role, "{endpoint:?}, {model}");
+            assert_eq!(
+                messages.last().unwrap().content.last().unwrap()["text"],
+                "reminder"
             );
         }
     }

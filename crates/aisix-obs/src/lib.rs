@@ -25,6 +25,7 @@ pub mod output;
 mod prometheus;
 mod scrape;
 pub mod sink;
+pub mod sse_diagnostics;
 pub mod trace;
 pub mod usage;
 pub mod usage_delivery;
@@ -63,7 +64,10 @@ pub use trace::{
     parse_traceparent, screen_tracestate, RemoteTraceContext, RequestTraceBundle, SpanEmit,
     SpanRole, TraceEmission, TRACEPARENT_HEADER, TRACESTATE_HEADER,
 };
-pub use usage::{EstimatedCounts, InternalCallPurpose, UsageEvent, UsageSink};
+pub use usage::{
+    EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission, UsageEvent, UsageRequest,
+    UsageSink,
+};
 pub use usage_delivery::UsageDeliveryHealth;
 
 #[derive(Debug, thiserror::Error)]

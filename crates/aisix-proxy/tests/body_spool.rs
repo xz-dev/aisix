@@ -138,7 +138,7 @@ pub fn router_with(
     let snap = AisixSnapshot::new();
     for (id, provider) in [("pk-openai", "openai"), ("pk-anthropic", "anthropic")] {
         let pk: ProviderKey = serde_json::from_value(json!({
-            "display_name": id, "secret": "sk-upstream", "api_base": api_base,
+            "display_name": id, "api_key": "sk-upstream", "api_base": api_base,
             "provider": provider, "adapter": provider
         }))
         .unwrap();
@@ -763,6 +763,127 @@ async fn guardrail_chain_is_a_fallback_path() {
     assert!(
         got.sha == want.sha,
         "the guarded body differs from the buffered one"
+    );
+    spools_closed(dir.path()).await;
+}
+
+#[tokio::test]
+async fn native_responses_headroom_alone_restores_spooled_media_only_within_the_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = private_dir();
+    let cg = no_limit_cgroup();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mock = axum::Router::new().fallback({
+        let seen = seen.clone();
+        let calls = calls.clone();
+        let dir = dir.path().to_owned();
+        move |req: Request<Body>| {
+            let seen = seen.clone();
+            calls.fetch_add(1, Ordering::Relaxed);
+            let spooled = open_spools(&dir) > 0;
+            async move {
+                let path = req.uri().path().to_owned();
+                let bytes = to_bytes(req.into_body(), 17 * MIB).await.unwrap();
+                assert!(!std::str::from_utf8(&bytes).unwrap().contains("aisix-spool-"));
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+                let digest = Sha256::digest(serde_json::to_vec(&body["input"]).unwrap());
+                seen.lock().unwrap().push((path.clone(), digest, spooled));
+                if path == "/v1/compress" {
+                    body["input"][0]["content"] = json!("short");
+                    axum::Json(json!({
+                        "body": body, "wire_shape": "openai_responses", "turn_id": "one",
+                        "obligations": [], "tokens_before": 10, "tokens_after": 8
+                    }))
+                } else {
+                    axum::Json(json!({"id":"resp_1", "object":"response", "status":"completed",
+                        "model":"gpt-4o", "output":[], "usage":{"input_tokens":8,"output_tokens":1}}))
+                }
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let mut cfg = spool_config(dir.path());
+    let limit = 16 * MIB;
+    cfg.route_ceilings
+        .insert("model-m".into(), (limit + 1) as u64);
+    let app = router_with(&base, Some((cfg, cg.path())), 0, |s| {
+        let policy = serde_json::from_value(json!({
+            "name":"compress", "enabled":true, "kind":"headroom", "hook_point":"input",
+            "fail_open":false, "timeout_ms":30000, "api_base":base, "ccr_retrieval":false
+        }))
+        .unwrap();
+        let att = serde_json::from_value(json!({
+            "guardrail_id":"hr", "scope_type":"env", "priority":100
+        }))
+        .unwrap();
+        s.guardrails.insert(ResourceEntry::new("hr", policy, 1));
+        s.guardrail_attachments
+            .insert(ResourceEntry::new("att-hr", att, 1));
+    });
+
+    let mut request: Value =
+        serde_json::from_str(&image_body("m", 8 * MIB - 512, "latest")).unwrap();
+    request["input"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"role":"user", "content":"earlier prompt"}));
+    let mut body = request.to_string();
+    body.push_str(&" ".repeat(limit - body.len()));
+    let original = Sha256::digest(serde_json::to_vec(&request["input"]).unwrap());
+    request["input"][0]["content"] = json!("short");
+    let compressed = Sha256::digest(serde_json::to_vec(&request["input"]).unwrap());
+    let (status, v) = send(&app, Body::from(body.clone()), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        [
+            ("/v1/compress".into(), original, true),
+            ("/v1/responses".into(), compressed, true)
+        ]
+    );
+
+    body.push(' ');
+    let (status, v) = send(&app, Body::from(body.clone()), &[]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"]["limit_bytes"], limit);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fallback limit of Headroom"),
+        "{v}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let bypass = [("x-headroom-bypass", "true".into())];
+    let (status, v) = send(&app, Body::from(body.clone()), &bypass).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().unwrap()),
+        [("/v1/responses".into(), original, true)]
+    );
+    body.push(' ');
+    for headers in [&bypass[..], &[]] {
+        let (status, v) = send(&app, Body::from(body.clone()), headers).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+        assert_eq!(v["error"]["limit_bytes"], limit + 1);
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("route model-m"),
+            "{v}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        3,
+        "no extra requests, even with an aborted body"
     );
     spools_closed(dir.path()).await;
 }

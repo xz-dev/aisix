@@ -165,6 +165,9 @@ fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> b
         .any(|e| e.value.enabled && e.value.matches_host(host))
 }
 
+#[derive(Clone)]
+pub(crate) struct PassthroughDispatch;
+
 /// Pre-routing middleware: dispatch foreign-host traffic to the entry
 /// stack before the typed router can match on the path. See the module
 /// doc. The dispatch target is a layered router carrying the same shared
@@ -173,7 +176,7 @@ fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> b
 /// would silently exempt foreign-host traffic from all of them.
 pub async fn host_dispatch(
     State((state, entry_stack)): State<(ProxyState, axum::Router)>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let snapshot = state.snapshot.load();
@@ -185,6 +188,7 @@ pub async fn host_dispatch(
     drop(snapshot);
     if matched {
         use tower::ServiceExt;
+        req.extensions_mut().insert(PassthroughDispatch);
         return match entry_stack.oneshot(req).await {
             Ok(resp) => resp,
             // `Router`'s service error is `Infallible`.
@@ -304,7 +308,7 @@ pub async fn entry(
     req: Request,
 ) -> Response {
     let started = Instant::now();
-    let snapshot = state.snapshot.load();
+    let snapshot = state.load_dispatch_snapshot();
     let host = inbound_host(&req);
     let path = req.uri().path().to_string();
 
@@ -409,7 +413,7 @@ pub async fn entry(
                 &snapshot,
                 crate::operation::PASSTHROUGH,
                 event.clone(),
-                crate::usage_attr::usage_event_labels(
+                crate::usage_attr::usage_attribution(
                     &usage_model,
                     &crate::usage_attr::ResolvedPk::unresolved(),
                 ),
@@ -644,6 +648,7 @@ async fn dispatch(
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: route_id,
         model_id: "",
+        model_tags: None,
         mcp_server_id: "",
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
@@ -771,16 +776,6 @@ async fn dispatch(
         .map(|pk| pk.value.provider.to_ascii_lowercase())
         .filter(|prov| !prov.is_empty())
         .and_then(|prov| body_model_rate_limit(snapshot, &prov, &body_bytes));
-    let reservation = crate::quota::enforce(state, snapshot, &auth, model_rl.as_ref())
-        .await
-        .map_err(|e| RouteError::of(e, &auth))?;
-    // The injected credential's own budget, after the key's: when both are
-    // exhausted the key's is the more specific answer.
-    if let Some(pk) = pk_entry.as_ref() {
-        crate::budget::gate(state, snapshot)
-            .check_provider_key(&pk.id)
-            .map_err(|e| RouteError::of(e, &auth))?;
-    }
 
     // ----- outbound request -----
 
@@ -896,6 +891,12 @@ async fn dispatch(
             && name != "content-length"
     };
 
+    if let Some(sse) = crate::attribution::sse_request() {
+        sse.note_route_credentials(&url, &incoming_headers, &route_slots);
+        if let Some(key) = &pk_entry {
+            sse.note_provider_key(&key.value);
+        }
+    }
     let mut builder = http_client.request(method.clone(), &url);
     // Which slots the caller's own headers are taking, so the injection
     // below leaves them alone. Resolved from what the caller ACTUALLY
@@ -940,13 +941,15 @@ async fn dispatch(
     // statement about the INJECTION, not about the wire: a caller who
     // repeated the slot still has every value relayed below, which is
     // what `forward_client_headers` promises on this surface.
+    let mut caller_credential = false;
     if let Some(pk) = pk_entry.as_ref() {
         let api_key = pk.value.api_key.as_str();
         let provider_lower = pk.value.provider.to_ascii_lowercase();
         if provider_lower == "anthropic" {
             // Anthropic's documented auth shape (#166): `x-api-key` +
             // `anthropic-version`, never a redundant Bearer alongside.
-            if !forwarded_slots.contains("x-api-key") {
+            caller_credential = forwarded_slots.contains("x-api-key");
+            if !caller_credential {
                 builder = builder.header("x-api-key", api_key);
             }
             // Only when the caller sent none. `RequestBuilder::header`
@@ -958,10 +961,25 @@ async fn dispatch(
             if !incoming_headers.contains_key("anthropic-version") {
                 builder = builder.header("anthropic-version", "2023-06-01");
             }
-        } else if !forwarded_slots.contains("authorization") {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
+        } else {
+            caller_credential = forwarded_slots.contains("authorization");
+            if !caller_credential {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
+            }
         }
     }
+
+    let mut reservation = crate::quota::enforce_single_attempt(
+        state,
+        snapshot,
+        &auth,
+        model_rl.as_ref(),
+        None,
+        pk_entry.as_deref().filter(|_| !caller_credential),
+        pk_entry.as_ref().map(|pk| pk.id.as_str()),
+    )
+    .await
+    .map_err(|e| RouteError::of(e, &auth))?;
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 
@@ -998,6 +1016,14 @@ async fn dispatch(
     // — that belongs to `downstream_latency_ms`, which runs from `started`.
     let attempt_started = Instant::now();
     crate::attribution::note_upstream_wait_begin();
+    if let Some(key) = &pk_entry {
+        aisix_gateway::response_tap::note_sse_provider(&key.value.provider);
+    }
+    aisix_gateway::response_tap::note_upstream_credential(caller_credential);
+    let pk_id = pk_entry
+        .as_ref()
+        .map(|pk| pk.id.as_str())
+        .unwrap_or_default();
     let send_fut = builder.send();
     let sent = match exchange_timeout {
         Some(d) => match tokio::time::timeout(d, send_fut).await {
@@ -1009,6 +1035,9 @@ async fn dispatch(
         },
         None => send_fut.await,
     };
+    if sent.is_ok() && !caller_credential {
+        crate::attribution::note_confirmed_provider_key(pk_id);
+    }
     if sent.is_err() {
         crate::attribution::note_upstream_wait_end(false);
     }
@@ -1046,10 +1075,7 @@ async fn dispatch(
             .map(|pk| pk.value.provider.to_ascii_lowercase())
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string()),
-        pk_id: pk_entry
-            .as_ref()
-            .map(|pk| pk.id.to_string())
-            .unwrap_or_default(),
+        pk_id: pk_id.to_owned(),
         method: method.clone(),
         path: path.clone(),
         request_id: client.request_id.clone(),
@@ -1066,6 +1092,7 @@ async fn dispatch(
         status: status.as_u16(),
         usage: None,
         labelled_usage: None,
+        stream_token_buckets: Vec::new(),
         service_tier: None,
         requested_model,
         metering,
@@ -1124,7 +1151,8 @@ async fn dispatch(
 
     if is_sse {
         telemetry.streaming = true;
-        let stream_hold = reservation.into_stream_hold();
+        telemetry.stream_token_buckets = reservation.resource.keys();
+        let stream_hold = reservation.into_combined().into_stream_hold();
         // Non-success replies, and encoded fail-open success replies, are
         // opaque relay contracts. They must remain byte-for-byte data: no
         // output guardrail, heartbeat, or SSE parsing may rewrite them.
@@ -1178,6 +1206,13 @@ async fn dispatch(
         };
         RouteError::of(ProxyError::Bridge(err), &auth)
     })?;
+
+    let observed = observe_buffered_response(metering, &resp_body);
+    if let Some(usage) = observed.usage {
+        std::mem::take(&mut reservation.resource)
+            .commit_tokens(usage.token_charge())
+            .await;
+    }
 
     // Output guardrails govern generated successful answers. A provider's
     // non-success body is its error contract, so preserve its status, headers,
@@ -1276,11 +1311,13 @@ async fn dispatch(
         }
     }
 
-    let (usage, tier) = response_usage_and_tier(metering, &resp_body);
-    if let Some(u) = usage {
+    if let Some(u) = observed.usage {
         merge_usage(&mut telemetry.usage, u);
     }
-    telemetry.service_tier = tier;
+    telemetry.service_tier = observed.service_tier;
+    if let Some(err) = observed.response_failure.filter(|_| status.is_success()) {
+        telemetry.record_failure(&err);
+    }
     if !status.is_success() {
         telemetry.keep_error_detail(&resp_body);
     }
@@ -3641,6 +3678,21 @@ struct PassthroughUsage {
 }
 
 impl PassthroughUsage {
+    fn token_charge(self) -> aisix_ratelimit::TokenCharge {
+        let tokens = self
+            .upstream_total_tokens
+            .map(u64::from)
+            .unwrap_or_else(|| {
+                crate::usage_attr::total_tokens_with_cache(
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    self.cache_creation_tokens,
+                    self.cache_read_tokens,
+                )
+            });
+        aisix_ratelimit::TokenCharge::reported(tokens)
+    }
+
     /// One report as the typed endpoint's parser read it.
     fn from_stats(u: &aisix_gateway::UsageStats) -> Self {
         Self {
@@ -3727,23 +3779,25 @@ fn openai_chat_usage(usage: &serde_json::Value) -> Option<PassthroughUsage> {
 /// that parser cannot read records no usage, as on the typed endpoint.
 #[cfg(test)]
 fn response_usage(metering: Metering, body: &[u8]) -> Option<PassthroughUsage> {
-    response_usage_and_tier(metering, body).0
+    observe_buffered_response(metering, body).usage
 }
 
-/// [`response_usage`], plus the service tier the response reports it was
-/// served on, read under the same protocol's rule as the typed endpoint.
-fn response_usage_and_tier(
-    metering: Metering,
-    body: &[u8],
-) -> (Option<PassthroughUsage>, Option<String>) {
+#[derive(Default)]
+struct BufferedResponseObservation {
+    usage: Option<PassthroughUsage>,
+    service_tier: Option<String>,
+    response_failure: Option<aisix_gateway::BridgeError>,
+}
+
+fn observe_buffered_response(metering: Metering, body: &[u8]) -> BufferedResponseObservation {
     if metering == Metering::Opaque {
-        return (None, None);
+        return BufferedResponseObservation::default();
     }
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (None, None);
+        return BufferedResponseObservation::default();
     };
     let wire = response_metering(body, &v).unwrap_or(metering);
-    let tier = match wire {
+    let service_tier = match wire {
         Metering::Chat | Metering::Responses => v
             .get("service_tier")
             .and_then(|t| t.as_str())
@@ -3754,7 +3808,13 @@ fn response_usage_and_tier(
             .and_then(aisix_gateway::chat::anthropic_usage_service_tier),
         _ => None,
     };
-    (buffered_usage(metering, wire, &v), tier)
+    BufferedResponseObservation {
+        usage: buffered_usage(metering, wire, &v),
+        service_tier,
+        response_failure: (wire == Metering::Responses)
+            .then(|| crate::responses::failed_response_in_band_error(&v))
+            .flatten(),
+    }
 }
 
 fn buffered_usage(
@@ -7033,6 +7093,7 @@ struct RouteTelemetry {
     /// a stream whose protocol was detected. The stream is metered with it
     /// only when the protocol's own parser read no usage at all.
     labelled_usage: Option<PassthroughUsage>,
+    stream_token_buckets: Vec<aisix_ratelimit::BucketKey>,
     /// The tier the upstream reported serving on, by the metered protocol's
     /// rule; the last one reported on a stream.
     service_tier: Option<String>,
@@ -7213,6 +7274,10 @@ impl RouteTelemetry {
         let elapsed = self.started.elapsed();
         let snapshot = self.state.snapshot.load();
         let usage = self.usage.or(self.labelled_usage).unwrap_or_default();
+        let charge = usage.token_charge();
+        for bucket in &self.stream_token_buckets {
+            self.state.limiter.add_tokens_post_stream(bucket, charge);
+        }
 
         emit_access_log(
             &self.method,
@@ -7394,7 +7459,7 @@ impl RouteTelemetry {
             &snapshot,
             crate::operation::PASSTHROUGH,
             event,
-            crate::usage_attr::usage_event_labels(&usage_model, &pk),
+            crate::usage_attr::usage_attribution(&usage_model, &pk),
             content.as_ref(),
             self.trace.as_ref(),
             // The Drop emit is the request's end — body EOF or client drop.
@@ -8215,7 +8280,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
     #[test]
     fn passthrough_reads_the_served_tier_per_protocol() {
         let tier = |m: Metering, body: serde_json::Value| {
-            response_usage_and_tier(m, body.to_string().as_bytes()).1
+            observe_buffered_response(m, body.to_string().as_bytes()).service_tier
         };
         assert_eq!(
             tier(

@@ -52,10 +52,12 @@ pub(crate) struct AttemptRecord {
     /// This attempt's status (mapped upstream status / timeout on
     /// failure, 200 on success).
     pub status: u16,
+    /// Whether this attempt supplied the terminal response. Its body can
+    /// still report an upstream failure, recorded by status and class.
     pub success: bool,
-    /// Bounded error class (`routing_error_class`); empty on success.
+    /// Bounded error class (`routing_error_class`) for a classified failure.
     pub error_class: String,
-    /// Short error message (length-capped); empty on success.
+    /// Short, length-capped error message for a classified failure.
     pub error_message: String,
     /// This attempt's own wall-clock duration in ms.
     pub latency_ms: u32,
@@ -149,7 +151,7 @@ impl RoutingTelemetry {
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
-                rec.success,
+                rec.success && rec.error_class.is_empty(),
                 &self.requested_model,
                 &rec.target_model,
             );
@@ -166,6 +168,37 @@ impl RoutingTelemetry {
         // only when the handler runs; exactly one of the two ever fires.
         crate::attribution::note_attempt_settled(&rec);
         self.attempts.push(rec);
+    }
+
+    pub fn record_admission_refusal(
+        &mut self,
+        state: &crate::state::ProxyState,
+        (index, kind): (u32, &'static str),
+        target: AttemptTarget<'_>,
+        provider_key_id: &str,
+        error: &ProxyError,
+    ) {
+        let (error_class, error_message) = attempt_error_from_proxy(error);
+        let provider_key_id = match error {
+            ProxyError::BudgetExceeded(_) | ProxyError::BudgetUnverified => String::new(),
+            _ => provider_key_id.to_owned(),
+        };
+        self.record(
+            state,
+            AttemptRecord {
+                index,
+                kind,
+                target_model: target.target_model.to_owned(),
+                target_model_id: target.model_id.to_owned(),
+                provider_key_id,
+                status: error.status().as_u16(),
+                success: false,
+                error_class,
+                error_message,
+                latency_ms: 0,
+                dispatched: false,
+            },
+        );
     }
 
     /// The `aisix_deployment_*` half of [`Self::record`], for the surfaces
@@ -313,9 +346,15 @@ pub(crate) fn error_class(err: &ProxyError) -> &'static str {
 pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
     match err {
         BridgeError::Timeout { .. } => "timeout",
-        // A relayed answer is still the upstream's own status answer.
-        BridgeError::UpstreamStatus { .. } | BridgeError::UpstreamRelay(_) => "upstream_status",
+        BridgeError::Headroom { .. } => "headroom_error",
+        BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
+        BridgeError::UpstreamStatus { .. }
+        | BridgeError::UpstreamRelay(_)
+        | BridgeError::TokenExchangeStatus {
+            status: 500..=599, ..
+        } => "upstream_status",
         BridgeError::UpstreamDecode(_)
+        | BridgeError::UpstreamDecodeWithPublicMessage(_)
         | BridgeError::UpstreamBodyUnread { .. }
         | BridgeError::TokenExchangeDecode(_) => "upstream_decode",
         BridgeError::UpstreamInBand { .. } => "upstream_in_band",
@@ -323,18 +362,22 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
         // spelled as a `Config` until #1093, and giving it a class of its
         // own would retire one series and create another for a failure that
         // did not change.
-        BridgeError::Config(_) | BridgeError::UnsupportedCapability(_) => "config",
-        BridgeError::InvalidUpstreamConfig(_) => "invalid_config",
+        BridgeError::Config(_)
+        | BridgeError::UnsupportedCapability(_)
+        | BridgeError::TokenExchangeStatus { .. } => "config",
+        BridgeError::InvalidUpstreamConfig(_) | BridgeError::InvalidUpstreamEndpoint { .. } => {
+            "invalid_config"
+        }
         // A refusal of the caller's request, not of the target's
         // configuration: the class the gateway's own refusals of a request
         // (`ProxyError::InvalidRequest` / `RequestTooLarge`) record, and the
         // `error.type` the caller is sent, so one refusal reads the same
         // whichever layer raised it.
-        BridgeError::InvalidRequest(_) | BridgeError::RequestTooLarge { .. } => {
-            "invalid_request_error"
-        }
+        BridgeError::InvalidRequest(_)
+        | BridgeError::InvalidRequestWithDiagnostic { .. }
+        | BridgeError::RequestTooLarge { .. } => "invalid_request_error",
         BridgeError::InvalidUpstreamCredentials(_) => "invalid_credentials",
-        BridgeError::Transport(_) => "transport",
+        BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => "transport",
         BridgeError::StreamAborted => "stream_aborted",
     }
 }
@@ -472,10 +515,18 @@ pub(crate) fn stream_status(reached_end: bool, failure: Option<&StreamFailure>) 
     }
 }
 
-/// Failure class + reason for the access log's `error_class` / `error`
-/// fields: every variant contributes its `Display`.
+/// Failure class and reason for the access log and usage event.
 pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
-    (error_class(err), sanitize_error_message(&err.to_string()))
+    let message = match err {
+        ProxyError::AllCandidatesUnavailable {
+            unhealthy_candidates,
+            ..
+        } => format!(
+            "{err}: background health checks marked every candidate unhealthy ({unhealthy_candidates} checked)"
+        ),
+        _ => err.to_string(),
+    };
+    (error_class(err), sanitize_error_message(&message))
 }
 
 /// Bounded error class + short message for a per-attempt record, derived
@@ -679,7 +730,39 @@ mod tests {
             },
             BridgeError::upstream_status(502, "bad gateway"),
             BridgeError::UpstreamDecode("unparseable body".into()),
+            BridgeError::UpstreamDecodeWithPublicMessage("missing response field".into()),
+            BridgeError::UpstreamBodyUnread {
+                status: None,
+                decode_error: "error decoding response body".into(),
+                reason: "upstream closed the response body early".into(),
+            },
+            BridgeError::Headroom {
+                phase: "compression",
+                diagnostic: "Headroom call timed out".into(),
+            },
+            BridgeError::Headroom {
+                phase: "response relay",
+                diagnostic: "Headroom retrieval did not finish".into(),
+            },
+            BridgeError::RedriveRateLimited {
+                message: "request limit exceeded for selected model".into(),
+                dimension: "rpm",
+                limit: 1,
+                remaining: 0,
+                reset_secs: 10,
+                policy: None,
+            },
             BridgeError::TokenExchangeDecode("unparseable token".into()),
+            BridgeError::TokenExchangeStatus {
+                status: 503,
+                retry_after: None,
+                diagnostic: "token issuer unavailable".into(),
+            },
+            BridgeError::TokenExchangeStatus {
+                status: 401,
+                retry_after: None,
+                diagnostic: "token issuer refused the credentials".into(),
+            },
             BridgeError::UpstreamInBand {
                 status: Some(500),
                 message: "overloaded".into(),
@@ -687,11 +770,23 @@ mod tests {
                 wire: UpstreamWire::Unknown,
             },
             BridgeError::Transport("connection refused".into()),
+            BridgeError::TransportWithDiagnostic {
+                message: "TLS certificate verification failed",
+                diagnostic: "diagnostic marker".into(),
+            },
             BridgeError::StreamAborted,
             BridgeError::Config("serialize request body: eof".into()),
             BridgeError::UnsupportedCapability(BridgeCapability::Embeddings),
             BridgeError::InvalidUpstreamConfig("model.model_name missing".into()),
+            BridgeError::InvalidUpstreamEndpoint {
+                message: "invalid endpoint".into(),
+                diagnostic: "invalid endpoint: diagnostic marker".into(),
+            },
             BridgeError::InvalidRequest("`functions` is not supported for this model".into()),
+            BridgeError::InvalidRequestWithDiagnostic {
+                message: "media fetch failed".into(),
+                diagnostic: "media fetch failed: diagnostic marker".into(),
+            },
             BridgeError::RequestTooLarge {
                 limit_bytes: 1024,
                 inbound_bytes: 1000,
@@ -719,12 +814,22 @@ mod tests {
             ("upstream_status", "upstream_error"),
             ("upstream_decode", "upstream_decode_error"),
             ("upstream_decode", "upstream_decode_error"),
+            ("upstream_decode", "upstream_decode_error"),
+            ("headroom_error", "headroom_error"),
+            ("headroom_error", "headroom_error"),
+            ("rate_limit_exceeded", "rate_limit_exceeded"),
+            ("upstream_decode", "upstream_decode_error"),
+            ("upstream_status", "upstream_error"),
+            ("config", "config_error"),
             ("upstream_in_band", "upstream_in_band_error"),
+            ("transport", "transport_error"),
             ("transport", "transport_error"),
             ("stream_aborted", "stream_aborted"),
             ("config", "config_error"),
             ("config", "config_error"),
             ("invalid_config", "invalid_request_error"),
+            ("invalid_config", "invalid_request_error"),
+            ("invalid_request_error", "invalid_request_error"),
             ("invalid_request_error", "invalid_request_error"),
             ("invalid_request_error", "invalid_request_error"),
             ("invalid_credentials", "authentication_error"),
@@ -763,23 +868,36 @@ mod tests {
                 // tried to reach the provider and could not. Excluding these
                 // would hide the outage the family exists to show.
                 BridgeError::Timeout { .. } => (true, "timeout"),
-                BridgeError::UpstreamStatus { .. } | BridgeError::UpstreamRelay(_) => {
-                    (true, "upstream_status")
-                }
+                BridgeError::UpstreamStatus { .. }
+                | BridgeError::UpstreamRelay(_)
+                | BridgeError::TokenExchangeStatus {
+                    status: 500..=599, ..
+                } => (true, "upstream_status"),
                 BridgeError::UpstreamDecode(_)
+                | BridgeError::UpstreamDecodeWithPublicMessage(_)
                 | BridgeError::UpstreamBodyUnread { .. }
                 | BridgeError::TokenExchangeDecode(_) => (true, "upstream_decode"),
                 BridgeError::UpstreamInBand { .. } => (true, "upstream_in_band"),
-                BridgeError::Transport(_) => (true, "transport"),
+                BridgeError::Headroom { .. } => (false, "headroom_error"),
+                BridgeError::RedriveRateLimited { .. } => (false, "rate_limit_exceeded"),
+                BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => {
+                    (true, "transport")
+                }
                 BridgeError::StreamAborted => (true, "stream_aborted"),
-                BridgeError::Config(_) => (false, "config"),
+                BridgeError::Config(_) | BridgeError::TokenExchangeStatus { .. } => {
+                    (false, "config")
+                }
                 // Raised by the `Bridge` default impl itself, so no request
                 // was ever assembled — and it keeps the class `Config`
                 // reports, because until #1093 it WAS a `Config`. A class of
                 // its own would retire a series nothing else feeds.
                 BridgeError::UnsupportedCapability(_) => (false, "config"),
-                BridgeError::InvalidUpstreamConfig(_) => (false, "invalid_config"),
-                BridgeError::InvalidRequest(_) => (false, "invalid_request_error"),
+                BridgeError::InvalidUpstreamConfig(_)
+                | BridgeError::InvalidUpstreamEndpoint { .. } => (false, "invalid_config"),
+                BridgeError::InvalidRequest(_)
+                | BridgeError::InvalidRequestWithDiagnostic { .. } => {
+                    (false, "invalid_request_error")
+                }
                 BridgeError::RequestTooLarge { .. } => (false, "invalid_request_error"),
                 BridgeError::InvalidUpstreamCredentials(_) => (false, "invalid_credentials"),
             };
