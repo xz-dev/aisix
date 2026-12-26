@@ -3,7 +3,7 @@ pub(crate) mod native;
 mod request;
 mod response;
 
-use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse};
+use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
 use axum::response::sse::Event;
 use axum::{
@@ -18,12 +18,25 @@ use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyS
 
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
+pub(crate) const COUNT_ENDPOINT: &str = "/v1beta/models/:model:countTokens";
+
+/// The endpoint label of a route serving `action`.
+pub(crate) fn endpoint(action: GeminiAction) -> &'static str {
+    match action {
+        GeminiAction::Generate => ENDPOINT,
+        GeminiAction::Stream => STREAM_ENDPOINT,
+        GeminiAction::CountTokens => COUNT_ENDPOINT,
+    }
+}
 
 pub(crate) fn unsupported_target() -> ProxyError {
     ProxyError::InvalidRequest("this model has no Gemini or OpenAI Chat Completions target".into())
 }
 
-pub(crate) fn path(path: &str) -> Option<(&str, bool)> {
+/// The model and method a request path names on the Gemini routes this
+/// gateway serves. Every reader of such a path goes through here, so a
+/// method served by one is reserved, authenticated and labelled by all.
+pub(crate) fn path(path: &str) -> Option<(&str, GeminiAction)> {
     let model_action = if let Some(short) = path.strip_prefix("/v1beta/models/") {
         short
     } else {
@@ -43,11 +56,14 @@ pub(crate) fn path(path: &str) -> Option<(&str, bool)> {
     if model.is_empty() {
         return None;
     }
-    match method {
-        "generateContent" => Some((model, false)),
-        "streamGenerateContent" => Some((model, true)),
-        _ => None,
-    }
+    [
+        GeminiAction::Generate,
+        GeminiAction::Stream,
+        GeminiAction::CountTokens,
+    ]
+    .into_iter()
+    .find(|action| action.method() == method)
+    .map(|action| (model, action))
 }
 
 pub(crate) async fn entry(
@@ -58,7 +74,7 @@ pub(crate) async fn entry(
     let (mut parts, raw_body) = req.into_parts();
     let started = std::time::Instant::now();
     let route = path(parts.uri.path()).map(|(m, s)| (m.to_owned(), s));
-    let Some((model, stream)) = route.filter(|_| parts.method == Method::POST) else {
+    let Some((model, action)) = route.filter(|_| parts.method == Method::POST) else {
         let client = ClientContext::from_request_parts(&mut parts, &state)
             .await
             .unwrap();
@@ -68,6 +84,11 @@ pub(crate) async fn entry(
             axum::extract::Request::from_parts(parts, raw_body),
         )
         .await;
+    };
+    let stream = action == GeminiAction::Stream;
+    let operation = match action {
+        GeminiAction::Generate | GeminiAction::Stream => crate::operation::CHAT,
+        GeminiAction::CountTokens => crate::operation::COUNT_TOKENS,
     };
     let auth = match AuthenticatedKey::from_request_parts(&mut parts, &state).await {
         Ok(auth) => auth,
@@ -104,7 +125,7 @@ pub(crate) async fn entry(
             crate::usage_attr::emit_error_usage_event(
                 &state,
                 snapshot,
-                crate::operation::CHAT,
+                operation,
                 crate::inbound_protocol_for_endpoint(client.endpoint),
                 &client.request_id,
                 requested_model,
@@ -162,10 +183,17 @@ pub(crate) async fn entry(
             );
         }
     };
+    let body = match action {
+        GeminiAction::CountTokens => request::counted_request(body),
+        GeminiAction::Generate | GeminiAction::Stream => body,
+    };
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
         Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
     };
+    if action == GeminiAction::CountTokens {
+        return crate::count_tokens::serve_gemini(&state, auth, client, chat, body, started).await;
+    }
     crate::chat::serve(&state, auth, client, chat, Some(body), started).await
 }
 
@@ -201,7 +229,12 @@ pub(crate) fn native_error(err: &BridgeError) -> Option<&Value> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
     OpenAi,
-    Converted { audio_mime: Option<&'static str> },
+    Converted {
+        audio_mime: Option<&'static str>,
+        /// The origin tag of the provider key that answered: the
+        /// signatures it issued are tagged with it.
+        origin: Option<[u8; 8]>,
+    },
     Native,
 }
 
@@ -212,14 +245,19 @@ impl Wire {
         } else if native {
             Self::Native
         } else {
-            Self::Converted { audio_mime: None }
+            Self::Converted {
+                audio_mime: None,
+                origin: None,
+            }
         }
     }
 
-    pub(crate) fn with_chat_audio(self, ctx: &aisix_gateway::BridgeContext) -> Self {
+    pub(crate) fn for_attempt(self, ctx: &aisix_gateway::BridgeContext) -> Self {
         match self {
             Self::Converted { .. } => Self::Converted {
                 audio_mime: ctx.chat_audio_mime.get().copied(),
+                origin: aisix_gateway::tool_calls::thought_signature_origin(&ctx.provider_key_id)
+                    .and_then(|o| o.into_bytes().try_into().ok()),
             },
             wire => wire,
         }
@@ -250,12 +288,21 @@ impl Wire {
                     content,
                 );
             }
-            Self::Native => native::render_response(&resp),
-            Self::Converted { audio_mime } => {
+            // A native body goes out as `native_unary` renders it.
+            Self::Native => {
+                let openai = crate::render::render_response(now, resp, &req.model);
+                response::unary(
+                    serde_json::to_value(openai).expect("serializable chat completion"),
+                    None,
+                    None,
+                )
+            }
+            Self::Converted { audio_mime, origin } => {
                 let openai = crate::render::render_response(now, resp, &req.model);
                 response::unary(
                     serde_json::to_value(openai).expect("serializable chat completion"),
                     audio_mime,
+                    origin,
                 )
             }
         };
@@ -270,10 +317,42 @@ impl Wire {
     }
 }
 
+/// A non-streamed native response: `raw`, the upstream's body as
+/// [`native::chat`] returned it, with what the output policy rewrote in
+/// `resp` spliced in.
+pub(crate) fn native_unary(
+    raw: Vec<u8>,
+    resp: ChatResponse,
+    req: &ChatFormat,
+    content_cap: Option<u32>,
+) -> (Response, Option<CapturedContent>) {
+    let body = native::render_body(raw, &resp);
+    let content = content_cap.map(|cap| {
+        CapturedContent::new(
+            &crate::chat::captured_request_json(req),
+            &resp.message.content_str(),
+            cap as usize,
+        )
+        .with_output(
+            serde_json::from_slice(&body)
+                .ok()
+                .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
+        )
+    });
+    let response = (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response();
+    (response, content)
+}
+
 #[derive(Default)]
 pub(crate) struct Encoder {
     converted: response::Stream,
-    native: native::ChunkRenderer,
 }
 
 impl Encoder {
@@ -284,24 +363,24 @@ impl Encoder {
         chunk: ChatChunk,
         alias: &str,
     ) -> Option<Event> {
-        if wire == Wire::Native {
-            return self
-                .native
-                .render(&chunk)
-                .map(|v| Event::default().data(v.to_string()));
-        }
         let openai = crate::render::render_chunk(now, chunk, alias);
-        let Wire::Converted { audio_mime } = wire else {
-            return Some(
-                Event::default()
-                    .json_data(openai)
-                    .expect("serializable chat chunk"),
-            );
+        // A native stream is relayed frame by frame, never encoded here.
+        let (audio_mime, origin) = match wire {
+            Wire::Converted { audio_mime, origin } => (audio_mime, origin),
+            Wire::Native => (None, None),
+            Wire::OpenAi => {
+                return Some(
+                    Event::default()
+                        .json_data(openai)
+                        .expect("serializable chat chunk"),
+                )
+            }
         };
         self.converted
             .chunk(
                 serde_json::to_value(openai).expect("serializable chat chunk"),
                 audio_mime,
+                origin,
             )
             .map(|v| Event::default().data(v.to_string()))
     }
@@ -341,6 +420,11 @@ pub(crate) fn stream_error(
         }
         return Event::default().event("error").data(payload);
     }
+    Event::default().data(stream_error_body(code, payload, native))
+}
+
+/// The `data` of a Gemini stream's error frame, as [`stream_error`] sends it.
+pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Value>) -> String {
     let body = native.cloned().unwrap_or_else(|| {
         let v = serde_json::from_str::<Value>(&payload).unwrap_or_default();
         error(
@@ -354,7 +438,9 @@ pub(crate) fn stream_error(
     if aisix_gateway::wants_upstream_error_body() {
         crate::attribution::note_client_error_body(format!("data: {body}\n\n"));
     }
-    Event::default().data(body)
+    body
 }
 
-pub(crate) use request::{has_execution, policy_input, redact, translate, with_model_effort};
+pub(crate) use request::{
+    has_execution, needs_policy_input, policy_input, redact, translate, with_model_effort,
+};

@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   keyHash,
   fileId,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   type OpenAiUpstream,
@@ -278,23 +279,27 @@ describe("api_base path prefix is preserved on every endpoint", () => {
     if (!app) throw new Error("setup failed");
 
     const listPath = await onShared(() =>
-      fetch(`${app!.proxyUrl}/v1/files?model=m-v2-root`, { headers: auth }),
+      fetch(`${app!.proxyUrl}/v1/batches?model=m-v2-root`, { headers: auth }),
     );
-    expect(listPath).toBe("/v2/files");
+    expect(listPath).toBe("/v2/batches?limit=100");
 
-    const batchPath = await onShared(() =>
-      fetch(`${app!.proxyUrl}/v1/batches`, {
+    // A key limited to some models has the input file read first.
+    const seen = upstream!.receivedRequests.length;
+    await (
+      await fetch(`${app!.proxyUrl}/v1/batches`, {
         method: "POST",
         headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify({
-          model: "m-v2-root",
-          input_file_id: "file-1",
+          input_file_id: signedJobId("file-1", "m-v2-root", fileId("api_keys/apibase-caller")),
           endpoint: "/v1/chat/completions",
           completion_window: "24h",
         }),
-      }),
-    );
-    expect(batchPath).toBe("/v2/batches");
+      })
+    ).text();
+    expect(upstream!.receivedRequests.slice(seen).map((r) => r.path)).toEqual([
+      "/v2/files/file-1/content",
+      "/v2/batches",
+    ]);
   });
 
   test("videos submit keeps the /v2 root", async () => {

@@ -1,0 +1,21 @@
+name: setup-rust
+description: >-
+  Install the toolchain rust-toolchain.toml pins, with the components it
+  names, using the runner's own rustup, and leave it the only one installed.
+  rust-cache hashes the version of every installed toolchain into its key, so
+  a floating `stable` (or the one the runner image carries) would throw away
+  every cache whenever it moves, although nothing here builds with it.
+runs:
+  using: composite
+  steps:
+    - name: install the pinned Rust toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+        rustup toolchain install --no-self-update
+        rustup default "$channel"
+        rustup toolchain list --quiet | { grep -v "^$channel-" || true; } | xargs -r rustup toolchain uninstall
+        if [ -z "${CARGO_INCREMENTAL+set}" ]; then echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"; fi
+        if [ -z "${CARGO_TERM_COLOR+set}" ]; then echo CARGO_TERM_COLOR=always >> "$GITHUB_ENV"; fi
+        rustc --version --verbose

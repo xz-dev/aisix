@@ -24,14 +24,15 @@ use futures::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use std::time::{Duration, Instant};
 
-use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
-use aisix_gateway::structured_output::{response_into_fake_stream_chunks, unwrap_json_tool_call};
+use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding};
 
 use crate::wire::{
-    anthropic_needs_fetch, apply_auto_prompt_caching, build_request, response_into_chat_response,
-    split_system_with, structured_output_for, AnthropicResponse, AnthropicStreamEvent, MediaUrls,
-    StreamState, StructuredOutput,
+    anthropic_needs_fetch, apply_auto_prompt_caching, build_request, has_positional_system,
+    response_into_chat_response_from, split_system_with, AnthropicResponse, AnthropicStreamEvent,
+    MediaUrls, StreamState,
 };
+use aisix_gateway::instructions::with_system_placement_hint;
+use aisix_gateway::reasoning_state::{Publisher, ReasoningOrigin};
 
 /// Matches the API header that Anthropic bakes backwards-compat into.
 /// Pinned here rather than config-driven so each bridge version ships
@@ -126,6 +127,70 @@ fn declared_messages_base(ctx: &BridgeContext) -> &str {
         .unwrap_or("")
 }
 
+/// The Anthropic Messages body a chat request becomes for a token count: the
+/// conversion the chat call to the same upstream takes. `platform` names a
+/// platform serving Claude (as in [`MediaUrls::Refused`]); `None` is an
+/// Anthropic-wire upstream.
+///
+/// The caller applies the provider key's body overrides, then
+/// [`retain_counted_fields`].
+pub async fn count_tokens_body(
+    req: std::borrow::Cow<'_, ChatFormat>,
+    ctx: &BridgeContext,
+    platform: Option<&'static str>,
+) -> Result<serde_json::Value, BridgeError> {
+    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+    let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+    let upstream = upstream_model(ctx)?;
+    let (urls, reads_claude_state, mid_system) = match platform {
+        Some(name) => (
+            MediaUrls::Refused(name),
+            true,
+            crate::wire::keeps_mid_system(&ctx.model),
+        ),
+        None => {
+            let url = messages_url(ctx)?;
+            (
+                MediaUrls::Accepted,
+                is_anthropic_api(&url),
+                keeps_mid_system(&url, &ctx.model),
+            )
+        }
+    };
+    let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
+        anthropic_needs_fetch(m, urls)
+    })
+    .await?;
+    let (system, messages) =
+        split_system_with(&req, reads_claude_state, mid_system, urls, &fetched)
+            .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+    let body = build_request(&req, upstream, system, messages, false)?;
+    serde_json::to_value(&body)
+        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))
+}
+
+/// Drop the fields of a Messages body that only shape generation, which
+/// token counting refuses.
+pub fn retain_counted_fields(body: &mut serde_json::Value) {
+    if let Some(fields) = body.as_object_mut() {
+        fields.retain(|name, _| COUNTED_FIELDS.contains(&name.as_str()));
+    }
+}
+
+/// The request fields Anthropic's token counting takes.
+/// <https://platform.claude.com/docs/en/api/messages-count-tokens>
+const COUNTED_FIELDS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "output_config",
+    "mcp_servers",
+    "context_management",
+];
+
 /// The verbatim `/v1/messages` and `count_tokens` passthrough builds its
 /// URL without this bridge, through `resolve_base_url_for` in
 /// `aisix-proxy`'s dispatch module; its `falls_back_to_anthropic_default`
@@ -207,13 +272,30 @@ fn messages_url(ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
     )
 }
 
-fn mid_system_model<'a>(url: &EndpointUrl, model: &'a str) -> Option<&'a str> {
+/// Whether the endpoint is Anthropic's own Messages API.
+fn is_anthropic_api(url: &EndpointUrl) -> bool {
     matches!(url, EndpointUrl::Parsed(url)
         if url.scheme() == "https"
             && url.host_str() == Some("api.anthropic.com")
             && url.port().is_none()
             && url.path() == "/v1/messages")
-    .then_some(model)
+}
+
+/// Anthropic's own Messages API takes mid-conversation `system` turns; a
+/// compatible endpoint elsewhere gets them as annotated user turns.
+fn keeps_mid_system(url: &EndpointUrl, model: &aisix_core::Model) -> bool {
+    is_anthropic_api(url) && crate::wire::keeps_mid_system(model)
+}
+
+/// Who the reasoning state this endpoint returns comes from: Claude only
+/// on Anthropic's own API, never a compatible endpoint elsewhere.
+fn reasoning_origin(url: &EndpointUrl, ctx: &BridgeContext) -> ReasoningOrigin {
+    let publisher = if is_anthropic_api(url) {
+        Publisher::Claude
+    } else {
+        Publisher::Other
+    };
+    ReasoningOrigin::new(publisher, &ctx.provider_key_id)
 }
 
 fn api_key(ctx: &BridgeContext) -> Result<&str, BridgeError> {
@@ -369,6 +451,26 @@ fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeE
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))
 }
 
+/// [`outbound_bytes`] with the Provider Key's `request.*` body overrides
+/// applied. A key that rewrites nothing keeps the typed serialization.
+fn outbound_bytes_with_overrides<T: serde::Serialize>(
+    body: &T,
+    ctx: &BridgeContext,
+) -> Result<bytes::Bytes, BridgeError> {
+    let Some(overrides) = ctx
+        .provider_key
+        .request
+        .as_ref()
+        .filter(|r| r.rewrites_body())
+    else {
+        return outbound_bytes(body);
+    };
+    let mut body = serde_json::to_value(body)
+        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    aisix_gateway::body_overrides::apply_request_body_overrides(&mut body, overrides);
+    outbound_bytes(&body)
+}
+
 #[async_trait]
 impl Bridge for AnthropicBridge {
     fn name(&self) -> &'static str {
@@ -402,28 +504,30 @@ impl Bridge for AnthropicBridge {
         let upstream = upstream_model(ctx)?;
 
         let url = messages_url(ctx)?;
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let origin = reasoning_origin(&url, ctx);
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let body = {
+        let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
-                mid_system_model(&url, upstream),
+                is_anthropic_api(&url),
+                keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, false)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            outbound_bytes(&body)?
+            (
+                outbound_bytes_with_overrides(&body, ctx)?,
+                positional_system,
+            )
         };
-        let synthetic_json_tool = matches!(
-            structured_output_for(&req, upstream),
-            StructuredOutput::Tool(_)
-        );
         // The owned request is not needed past its wire bytes.
         drop(req);
         let client = self.client_for(ctx);
@@ -446,15 +550,15 @@ impl Bridge for AnthropicBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                return Err(map_http_error(status, resp).await);
+                return Err(with_system_placement_hint(
+                    map_http_error(status, resp).await,
+                    positional_system,
+                    &ctx.model,
+                ));
             }
 
             let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
-            let mut chat = response_into_chat_response(parsed);
-            if synthetic_json_tool {
-                unwrap_json_tool_call(&mut chat);
-            }
-            Ok(legacy.reply(chat))
+            Ok(legacy.reply(response_into_chat_response_from(parsed, &origin)))
         })
         .await
     }
@@ -478,44 +582,30 @@ impl Bridge for AnthropicBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        // The tool path's JSON only exists once the synthetic tool call
-        // has been assembled, so it cannot be streamed as it arrives.
-        // Run the request non-streaming and fake-stream the translated
-        // result: the client sees an ordinary chunk sequence, and usage
-        // rides its own terminal chunk exactly as on a real stream.
-        if matches!(
-            structured_output_for(&req, upstream),
-            StructuredOutput::Tool(_)
-        ) {
-            // The leg is not streaming, so it runs under the budget a
-            // non-streaming call would have got — the streaming budget
-            // this context carries bounds a chunk gap, not a completion.
-            let chunks = response_into_fake_stream_chunks(
-                self.chat_cow(req, &ctx.non_streaming_ctx()).await?,
-            );
-            return Ok(
-                legacy.reply_stream(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
-            );
-        }
-
         let url = messages_url(ctx)?;
-        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
+        let origin = reasoning_origin(&url, ctx);
+        let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, user_and_tool_turns, |m| {
             anthropic_needs_fetch(m, MediaUrls::Accepted)
         })
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let body = {
+        let (body, positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
-                mid_system_model(&url, upstream),
+                is_anthropic_api(&url),
+                keeps_mid_system(&url, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
+            let positional_system = has_positional_system(&messages);
             let mut body = build_request(&req, upstream, system, messages, true)?;
             apply_auto_prompt_caching(&mut body, &ctx.model);
-            outbound_bytes(&body)?
+            (
+                outbound_bytes_with_overrides(&body, ctx)?,
+                positional_system,
+            )
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -538,22 +628,25 @@ impl Bridge for AnthropicBridge {
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
         if !status.is_success() {
-            return Err(
+            return Err(with_system_placement_hint(
                 aisix_gateway::upstream_error_within(ctx.deadline, resp, |resp| {
                     map_http_error(status, resp)
                 })
                 .await,
-            );
+                positional_system,
+                &ctx.model,
+            ));
         }
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(byte_stream);
+        let stream = build_chunk_stream(byte_stream, origin);
         Ok(legacy.reply_stream(Box::pin(stream)))
     }
 }
 
 fn build_chunk_stream<S>(
     byte_stream: S,
+    origin: ReasoningOrigin,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
@@ -561,7 +654,7 @@ where
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
         let mut stream = Box::pin(byte_stream);
-        let mut state = StreamState::default();
+        let mut state = StreamState::from_origin(origin);
 
         loop {
             // At EOF, `finish` flushes a last frame the upstream never
@@ -613,7 +706,9 @@ mod tests {
                 .into_iter()
                 .map(|c| Ok::<_, reqwest::Error>(bytes::Bytes::from(c))),
         );
-        build_chunk_stream(bytes).collect().await
+        build_chunk_stream(bytes, ReasoningOrigin::new(Publisher::Claude, "pk"))
+            .collect()
+            .await
     }
 
     fn sse(event: &str, data: serde_json::Value) -> String {
@@ -721,77 +816,6 @@ mod tests {
             })))
             .mount(server)
             .await;
-    }
-
-    #[tokio::test]
-    async fn a_small_stream_budget_does_not_cut_the_fake_stream_leg() {
-        // On a streaming dispatch the deadline is the streaming budget,
-        // which bounds a chunk gap rather than a whole completion. The
-        // tool route's upstream leg is not streaming, so it runs under
-        // the end-to-end budget carried beside it.
-        let server = MockServer::builder().start().await;
-        Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/messages"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(250))
-                    .set_body_json(serde_json::json!({
-                        "id": "msg_json",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-3-5-haiku-20241022",
-                        "content": [{
-                            "type": "tool_use",
-                            "id": "toolu_json",
-                            "name": "json_tool_call",
-                            "input": {"name": "Ada"},
-                        }],
-                        "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 9, "output_tokens": 4},
-                    })),
-            )
-            .mount(&server)
-            .await;
-
-        let model: Model = serde_json::from_value(serde_json::json!({
-            "display_name": "my-claude",
-            "provider": "anthropic",
-            // Older family: takes the tool route, which cannot stream.
-            "model_name": "claude-3-5-haiku-20241022",
-            "provider_key_id": "11111111-1111-1111-1111-111111111111",
-        }))
-        .unwrap();
-        let ctx = BridgeContext::new("req-1", Arc::new(model), sample_provider_key(&server.uri()))
-            .with_deadline(std::time::Duration::from_millis(50))
-            .with_non_streaming_deadline(Some(std::time::Duration::from_secs(30)));
-
-        let mut req = ChatFormat::new("my-claude", vec![ChatMessage::user("who is Ada")]);
-        req.stream = Some(true);
-        req.extra.insert(
-            "response_format".into(),
-            serde_json::json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "person",
-                    "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
-                    "strict": true,
-                },
-            }),
-        );
-
-        let stream = AnthropicBridge::new()
-            .chat_stream(&req, &ctx)
-            .await
-            .expect("the fake-stream leg must not be cut by the chunk-gap budget");
-        let chunks: Vec<ChatChunk> = futures::StreamExt::collect::<Vec<_>>(stream)
-            .await
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
     }
 
     #[tokio::test]
@@ -1087,6 +1111,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let req = ChatFormat::new(
             "my-claude",
             vec![ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some("tool output".into()),
                 content_blocks: None,
@@ -1316,7 +1341,7 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
     }
 
     #[test]
-    fn positional_system_requires_the_official_messages_endpoint_and_a_supported_model() {
+    fn positional_system_follows_the_endpoint_and_the_model_setting() {
         let req = ChatFormat::new(
             "alias",
             vec![
@@ -1325,26 +1350,21 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             ],
         );
         let fetched = aisix_gateway::media_fetch::FetchedMedia::default();
-        for (base, messages_base, model, role) in [
-            (None, None, "claude-opus-4-8", "system"),
-            (None, None, "claude-sonnet-5", "user"),
-            (None, None, "claude-sonnet-5-5", "system"),
-            (
-                Some("https://compatible.example"),
-                None,
-                "claude-opus-4-8",
-                "user",
-            ),
+        for (base, messages_base, setting, role) in [
+            (None, None, None, "system"),
+            (None, None, Some("preserve"), "system"),
+            (None, None, Some("as_user"), "user"),
+            (Some("https://compatible.example"), None, None, "user"),
             (
                 Some("https://api.anthropic.com"),
                 Some("https://compatible.example/v1"),
-                "claude-opus-4-8",
+                None,
                 "user",
             ),
             (
                 Some("https://compatible.example"),
                 Some("https://api.anthropic.com/v1/messages"),
-                "claude-opus-4-8",
+                None,
                 "system",
             ),
         ] {
@@ -1357,20 +1377,34 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             if let Some(base) = messages_base {
                 pk["apis"] = serde_json::json!({"messages": {"base": base}});
             }
+            let mut model = serde_json::json!({
+                "display_name": "my-claude",
+                "provider": "anthropic",
+                "model_name": "claude-haiku-4-5",
+                "provider_key_id": "11111111-1111-1111-1111-111111111111"
+            });
+            if let Some(setting) = setting {
+                model["mid_conversation_system"] = setting.into();
+            }
             let ctx = BridgeContext::new(
                 "rid",
-                sample_model(),
+                Arc::new(serde_json::from_value(model).unwrap()),
                 Arc::new(serde_json::from_value(pk).unwrap()),
             );
             let endpoint = messages_url(&ctx).unwrap();
             let (_, messages) = split_system_with(
                 &req,
-                mid_system_model(&endpoint, model),
+                is_anthropic_api(&endpoint),
+                keeps_mid_system(&endpoint, &ctx.model),
                 MediaUrls::Accepted,
                 &fetched,
             )
             .unwrap();
-            assert_eq!(messages.last().unwrap().role, role, "{endpoint:?}, {model}");
+            assert_eq!(
+                messages.last().unwrap().role,
+                role,
+                "{endpoint:?}, {setting:?}"
+            );
             assert_eq!(
                 messages.last().unwrap().content.last().unwrap()["text"],
                 "reminder"

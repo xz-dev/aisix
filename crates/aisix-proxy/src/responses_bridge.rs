@@ -10,19 +10,22 @@
 //! — non-streaming JSON and streaming SSE. This mirrors the cross-provider
 //! path of `/v1/messages` (`messages::cross_provider_dispatch`).
 //!
-//! Only the Responses fields that map cleanly onto chat completions are
-//! carried (`instructions`, `input` — including its image / file / audio
-//! content parts —, `tools`, `tool_choice`, `temperature`, `top_p`,
-//! `max_output_tokens`, `stream`, `reasoning.effort`, and `text.format` as
-//! `response_format`). Other OpenAI-only knobs (`store`,
-//! `previous_response_id`, `text.verbosity`, …) are dropped rather than
-//! forwarded — the downstream provider bridges flatten unknown `extra`
-//! fields onto the upstream wire, where an OpenAI-only key would 400 (e.g.
-//! Anthropic).
+//! The Responses fields that map onto chat completions are translated
+//! (`instructions`, `input` — including its image / file / audio content
+//! parts —, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`,
+//! `top_p`, `max_output_tokens`, `stream`, `reasoning.effort`, and
+//! `text.format` as `response_format`). Every other field the Responses API
+//! defines ([`RESPONSES_FIELDS`]) is dropped, `store`, `include`,
+//! `previous_response_id`, `prompt_cache_key` and `service_tier` among
+//! them. A top-level field the Responses API does not define — a provider's
+//! own parameter such as `anthropic_beta` or `thinking`, or a vendor field —
+//! goes into the chat request as the chat ingress would take it, and the
+//! provider bridge handles it by its platform's contract.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use aisix_gateway::reasoning_envelope::{CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::tool_calls::{
     client_tool_search_arguments, client_tool_search_function, client_tool_search_item_call_id,
     client_tool_search_output_text, is_client_tool_search, CLIENT_TOOL_SEARCH_NAME,
@@ -36,12 +39,74 @@ use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
 
+/// Every top-level field of the Responses create request, and the Codex
+/// CLI's own `client_metadata`. The translation reads some of them
+/// (`input`, `instructions`, `tools`, …); the rest have no faithful place in
+/// a chat request — server-side state, hosted features, fields whose chat
+/// namesake means something else or that an upstream behind the bridge
+/// rejects (`prompt_cache_key` on Google's OpenAI-compatible endpoint) —
+/// and are dropped.
+/// <https://platform.openai.com/docs/api-reference/responses/create>
+const RESPONSES_FIELDS: &[&str] = &[
+    "access_programs",
+    "background",
+    "background_options",
+    "client_metadata",
+    "context_management",
+    "conversation",
+    "image",
+    "include",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "model",
+    "moderation",
+    "parallel_tool_calls",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
+    "storage_routing",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "text",
+    "tool_choice",
+    "tools",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+];
+
+/// Fields outside the Responses API the translation still reads or that
+/// name a chat request member: `max_tokens` (taken as the cap) and
+/// `messages`.
+const CHAT_MEMBER_FIELDS: &[&str] = &["max_tokens", "messages"];
+
 /// Translate a `/v1/responses` request body into the gateway's canonical
 /// [`ChatFormat`]. Unlike `responses::responses_input_to_chat` (which is a
 /// lossy, text-only projection used solely for input-guardrail scanning),
 /// this is the faithful transform actually dispatched upstream: it carries
 /// roles, tool calls, tool results, tools, and sampling params.
-pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
+///
+/// `target_provider_key` is the provider key of the attempt this request is
+/// for: the reasoning state a replayed turn carries is restored only as far
+/// as that target can read it (see
+/// [`aisix_gateway::reasoning_envelope::TurnState::restore_onto`]).
+pub fn responses_request_to_chat(
+    model: &str,
+    body: &Value,
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) -> ChatFormat {
     let mut messages: Vec<ChatMessage> = Vec::new();
 
     // Top-level `instructions` is the Responses-API system prompt.
@@ -59,7 +124,7 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
         }
         Some(Value::Array(items)) => {
             for item in items {
-                append_input_item(&mut messages, item);
+                append_input_item(&mut messages, item, target_provider_key, envelope_key);
             }
             messages = attach_replayed_reasoning(messages);
         }
@@ -68,6 +133,17 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
 
     let mut chat = ChatFormat::new(model, messages);
     chat.translated_from_other_api = true;
+    if let Some(body) = body.as_object() {
+        chat.extra.extend(
+            body.iter()
+                .filter(|(key, value)| {
+                    !value.is_null()
+                        && !RESPONSES_FIELDS.contains(&key.as_str())
+                        && !CHAT_MEMBER_FIELDS.contains(&key.as_str())
+                })
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
     chat.temperature = body.get("temperature").and_then(|v| v.as_f64());
     chat.top_p = body.get("top_p").and_then(|v| v.as_f64());
     // Responses calls the cap `max_output_tokens`; tolerate `max_tokens`
@@ -80,6 +156,11 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
     chat.stream = body.get("stream").and_then(|v| v.as_bool());
+    chat.responses_store = body.get("store").and_then(Value::as_bool);
+    chat.responses_reasoning_summary = body
+        .pointer("/reasoning/summary")
+        .filter(|v| !v.is_null())
+        .cloned();
 
     // Tools/tool_choice ride `extra` in OpenAI chat shape; every provider
     // bridge translates that shape to its own (Anthropic, Gemini, …), so
@@ -132,7 +213,12 @@ pub fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
 }
 
 /// Append one Responses-API `input` array element as chat message(s).
-fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
+fn append_input_item(
+    messages: &mut Vec<ChatMessage>,
+    item: &Value,
+    target_provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) {
     // A bare-string element is user text.
     if let Some(text) = item.as_str() {
         if !text.is_empty() {
@@ -189,6 +275,7 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
         Some("tool_search_output") => {
             if let Some(call_id) = client_tool_search_item_call_id(item, "tool_search_output") {
                 messages.push(ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some(client_tool_search_output_text(item)),
                     content_blocks: None,
@@ -242,33 +329,50 @@ fn append_input_item(messages: &mut Vec<ChatMessage>, item: &Value) {
                     text: String::new(),
                     blocks: None,
                 });
-            messages.push(ChatMessage {
+            let mut message = ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some(output.text),
                 content_blocks: output.blocks,
                 name: None,
                 tool_call_id: Some(call_id.to_string()),
                 extra: Map::new(),
-            });
+            };
+            message.drop_derived_content();
+            messages.push(message);
         }
         // The model's own earlier chain-of-thought. It becomes an assistant
-        // message carrying nothing but `reasoning_content`, which
-        // [`attach_replayed_reasoning`] then folds onto the assistant turn it
-        // belongs to. An item with no readable text (only
-        // `encrypted_content`, which is another provider's ciphertext)
-        // replays nothing.
+        // message carrying nothing but `reasoning_content` and the reasoning
+        // state the gateway packed into `encrypted_content` on an earlier
+        // converted turn, as far as this target can read it;
+        // [`attach_replayed_reasoning`] then folds it onto the assistant turn
+        // it belongs to. Any other `encrypted_content` is another provider's
+        // ciphertext and replays nothing.
         Some("reasoning") => {
+            let mut message = ChatMessage {
+                reasoning_blocks: Vec::new(),
+                role: Role::Assistant,
+                content: None,
+                content_blocks: None,
+                name: None,
+                tool_call_id: None,
+                extra: Map::new(),
+            };
             if let Some(text) = replayed_reasoning_text(item) {
-                let mut extra = Map::new();
-                extra.insert(REASONING_CONTENT.to_string(), Value::String(text));
-                messages.push(ChatMessage {
-                    role: Role::Assistant,
-                    content: None,
-                    content_blocks: None,
-                    name: None,
-                    tool_call_id: None,
-                    extra,
-                });
+                message
+                    .extra
+                    .insert(REASONING_CONTENT.to_string(), Value::String(text));
+            }
+            if let Some(state) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .zip(envelope_key)
+                .and_then(|(value, key)| TurnState::open(value, key))
+            {
+                state.restore_onto(&mut message, target_provider_key);
+            }
+            if is_replayed_reasoning(&message) {
+                messages.push(message);
             }
         }
         // A `message` item (or an untyped `{role, content}` element).
@@ -340,6 +444,7 @@ fn push_tool_call(messages: &mut Vec<ChatMessage>, tc: Value) {
     let mut extra = Map::new();
     extra.insert("tool_calls".to_string(), Value::Array(vec![tc]));
     messages.push(ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: Role::Assistant,
         content: None,
         content_blocks: None,
@@ -396,46 +501,56 @@ fn replayed_reasoning_text(item: &Value) -> Option<String> {
 /// a tool result, or the end of the input) stays a message of its own so it
 /// is still passed back rather than dropped.
 fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    fn flush_standalone(pending: &mut Vec<String>, out: &mut Vec<ChatMessage>) {
-        for text in pending.drain(..) {
-            let mut extra = Map::new();
-            extra.insert(REASONING_CONTENT.to_string(), Value::String(text));
+    fn flush_standalone(pending: &mut Vec<ChatMessage>, out: &mut Vec<ChatMessage>) {
+        for mut m in pending.drain(..) {
             // `""`, not `null`: a turn with no tool call and no text still
             // states an (empty) answer.
-            out.push(ChatMessage {
-                role: Role::Assistant,
-                content: Some(String::new()),
-                content_blocks: None,
-                name: None,
-                tool_call_id: None,
-                extra,
-            });
+            m.content = Some(String::new());
+            out.push(m);
         }
     }
 
     let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<ChatMessage> = Vec::new();
     for mut m in messages {
-        if m.is_reasoning_only() {
-            if let Some(Value::String(text)) = m.extra.remove(REASONING_CONTENT) {
-                pending.push(text);
-            }
+        if is_replayed_reasoning(&m) {
+            pending.push(m);
             continue;
         }
         if !pending.is_empty() {
             if matches!(m.role, Role::Assistant) {
-                let existing = m
-                    .extra
-                    .get(REASONING_CONTENT)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                pending.extend(existing);
-                m.extra.insert(
-                    REASONING_CONTENT.to_string(),
-                    Value::String(pending.join("\n")),
+                let mut texts: Vec<String> = Vec::new();
+                let mut blocks = Vec::new();
+                // One turn's carried fields, which a stream may have sealed
+                // in parts across its reasoning items, fold back into one.
+                let mut carried = Map::new();
+                for mut r in pending.drain(..) {
+                    if let Some(Value::String(text)) = r.extra.remove(REASONING_CONTENT) {
+                        texts.push(text);
+                    }
+                    blocks.append(&mut r.reasoning_blocks);
+                    for (key, value) in r.extra {
+                        CarriedFields::merge_streamed(&mut carried, &key, &value);
+                    }
+                }
+                for (key, value) in carried {
+                    m.extra.entry(key).or_insert(value);
+                }
+                texts.extend(
+                    m.extra
+                        .get(REASONING_CONTENT)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                 );
-                pending.clear();
+                if !texts.is_empty() {
+                    m.extra.insert(
+                        REASONING_CONTENT.to_string(),
+                        Value::String(texts.join("\n")),
+                    );
+                }
+                blocks.append(&mut m.reasoning_blocks);
+                m.reasoning_blocks = blocks;
             } else {
                 flush_standalone(&mut pending, &mut out);
             }
@@ -444,6 +559,17 @@ fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     }
     flush_standalone(&mut pending, &mut out);
     out
+}
+
+/// An assistant message built from a replayed `reasoning` item: no text,
+/// no content blocks and no tool call, only readable reasoning, reasoning
+/// state or carried message fields.
+fn is_replayed_reasoning(m: &ChatMessage) -> bool {
+    matches!(m.role, Role::Assistant)
+        && m.text().is_none_or(|t| t.is_empty())
+        && m.content_blocks.is_none()
+        && !m.extra.contains_key("tool_calls")
+        && (!m.extra.is_empty() || !m.reasoning_blocks.is_empty())
 }
 
 /// A Responses-API content slot rendered for a chat message: the
@@ -464,6 +590,7 @@ struct ChatContent {
 impl ChatContent {
     fn into_message(self, role: Role) -> ChatMessage {
         let mut message = ChatMessage {
+            reasoning_blocks: Vec::new(),
             role,
             content: Some(self.text),
             content_blocks: self.blocks,
@@ -586,8 +713,24 @@ fn input_file_block(part: &Value) -> Option<Value> {
 
 /// `input_audio` → the chat `input_audio` part (`data` + `format`).
 fn input_audio_block(part: &Value) -> Option<Value> {
-    // The Responses part nests the pair under `input_audio`; tolerate the
-    // flattened spelling some clients send.
+    // The Responses API reads inline audio as a `data:` URL in `audio_url`.
+    if let Some((media, data)) = part
+        .get("audio_url")
+        .and_then(Value::as_str)
+        .and_then(|url| url.strip_prefix("data:audio/"))
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        let format = match media {
+            "mpeg" | "mp3" => "mp3",
+            "x-wav" | "wave" => "wav",
+            other => other,
+        };
+        return Some(
+            json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}),
+        );
+    }
+    // The SDK's typed part nests the pair under `input_audio`; tolerate
+    // the flattened spelling some clients send.
     let src = part.get("input_audio").unwrap_or(part);
     let mut audio = Map::new();
     for key in ["data", "format"] {
@@ -600,14 +743,10 @@ fn input_audio_block(part: &Value) -> Option<Value> {
 
 /// A `function_call_output.output` rendered as chat `tool` content.
 ///
-/// The chat `tool` role is text-only, so the output is always a plain
-/// string: OpenAI rejects a `tool` message carrying an `image_url` part
-/// outright ("Image URLs are only allowed for messages with role 'user'"),
-/// and the bridges that do not speak content blocks (Anthropic, Gemini,
-/// Bedrock) read the concatenated text anyway — so forwarding the image
-/// would turn a tool result that used to answer into a 400 without any
-/// upstream gaining the image. Non-text parts are dropped and their text
-/// siblings still reach the model.
+/// Text stays a plain string. An image, file or audio part the tool
+/// returned rides `blocks` in its chat part form, beside the text parts,
+/// and each provider bridge places it where its protocol carries a tool
+/// result's media.
 fn function_call_output_to_chat(output: &Value) -> ChatContent {
     // A tool that returned JSON reaches the upstream as that JSON
     // serialised — a chat `tool` message carries a string, and rendering
@@ -615,10 +754,10 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
     // it is the Responses content-part shape when its elements are parts,
     // and a plain JSON array (a list of records, say) otherwise, which
     // would parse as parts and come out empty. An array that is both
-    // keeps its parts as text and serialises the rest in place, so no
-    // element the tool returned is silently dropped. `null` and an
-    // absent output stay the empty string.
-    match output {
+    // keeps its parts and serialises the rest in place, so no element the
+    // tool returned is silently dropped. `null` and an absent output stay
+    // the empty string.
+    let items = match output {
         Value::Object(_) | Value::Number(_) | Value::Bool(_) => {
             return ChatContent {
                 text: serde_json::to_string(output).unwrap_or_default(),
@@ -633,32 +772,55 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
                 blocks: None,
             }
         }
-        // A mixed array is rendered element by element: every element
-        // the model would otherwise never see arrives as its own JSON,
-        // in the position the tool put it in.
-        Value::Array(items) => {
-            let mut text = String::new();
-            for item in items {
-                if is_content_part(item) {
-                    if let Some(s) = item.as_str() {
-                        text.push_str(s);
-                    } else if let Some(t) = item.get("text").and_then(Value::as_str) {
-                        text.push_str(t);
-                    }
-                    // A typed non-text part (an image, a file, audio) has
-                    // no text and no `tool`-role counterpart; it is the
-                    // one thing this role cannot carry.
-                } else {
-                    text.push_str(&serde_json::to_string(item).unwrap_or_default());
+        Value::Array(items) => items,
+        _ => return responses_content_to_chat(output, false),
+    };
+    // A mixed array is rendered element by element: every element the
+    // model would otherwise never see arrives as its own JSON, in the
+    // position the tool put it in.
+    let mut text = String::new();
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut has_media = false;
+    fn push_text(text: &mut String, blocks: &mut Vec<Value>, t: &str) {
+        text.push_str(t);
+        blocks.push(json!({"type": "text", "text": t}));
+    }
+    for item in items {
+        if !is_content_part(item) {
+            let json = serde_json::to_string(item).unwrap_or_default();
+            push_text(&mut text, &mut blocks, &json);
+            continue;
+        }
+        if let Some(s) = item.as_str() {
+            push_text(&mut text, &mut blocks, s);
+            continue;
+        }
+        let media = match item.get("type").and_then(Value::as_str) {
+            Some("input_image") => Some(input_image_block(item)),
+            Some("input_file") => Some(input_file_block(item)),
+            Some("input_audio") => Some(input_audio_block(item)),
+            _ => None,
+        };
+        match media {
+            Some(block) => {
+                // A part with no chat form (an `input_image` carrying only
+                // a `file_id`) is left out, as it is from a user turn.
+                if let Some(block) = block {
+                    blocks.push(block);
+                    has_media = true;
                 }
             }
-            return ChatContent { text, blocks: None };
+            None => {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    push_text(&mut text, &mut blocks, t);
+                }
+            }
         }
-        _ => {}
     }
-    let mut content = responses_content_to_chat(output, false);
-    content.blocks = None;
-    content
+    ChatContent {
+        text,
+        blocks: has_media.then_some(blocks),
+    }
 }
 
 /// Whether one array element is a Responses content part rather than a
@@ -780,6 +942,9 @@ fn function_chat_tool(t: &Value, rename: Option<(String, Option<String>)>) -> Op
     if let Some(p) = t.get("parameters") {
         func.insert("parameters".to_string(), p.clone());
     }
+    if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {
+        func.insert("strict".to_string(), strict.clone());
+    }
     Some(json!({"type": "function", "function": Value::Object(func)}))
 }
 
@@ -897,7 +1062,7 @@ fn custom_tool_parameters(name: &str) -> Value {
 
 /// A custom tool's freeform input, wrapped as the function `arguments`
 /// string the single-parameter schema above describes.
-fn wrap_custom_tool_input(input: &str) -> String {
+pub(crate) fn wrap_custom_tool_input(input: &str) -> String {
     json!({ CUSTOM_TOOL_INPUT_PARAM: input }).to_string()
 }
 
@@ -910,6 +1075,11 @@ fn wrap_custom_tool_input(input: &str) -> String {
 /// to receive either way, and dropping it would lose the call's whole
 /// payload.
 fn unwrap_custom_tool_input(arguments: &str) -> String {
+    wrapped_custom_tool_input(arguments).unwrap_or_else(|| arguments.to_string())
+}
+
+/// The freeform input inside `arguments`, when they are the wrapper object.
+pub(crate) fn wrapped_custom_tool_input(arguments: &str) -> Option<String> {
     serde_json::from_str::<Value>(arguments)
         .ok()
         .as_ref()
@@ -925,7 +1095,6 @@ fn unwrap_custom_tool_input(arguments: &str) -> String {
         .and_then(|o| o.get(CUSTOM_TOOL_INPUT_PARAM))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| arguments.to_string())
 }
 
 /// What the reply translators need to know about the Responses request
@@ -997,6 +1166,21 @@ impl ResponsesReplyContext {
     pub fn echo_previous_response_id(&mut self, id: &str) {
         self.echo
             .insert("previous_response_id".into(), Value::String(id.to_string()));
+    }
+
+    /// Mark each call to a `custom` tool for the output guardrails
+    /// ([`crate::redact::WRAPPED_INPUT`]).
+    pub(crate) fn mark_custom_calls(&self, tool_calls: &mut Value) {
+        for call in tool_calls.as_array_mut().into_iter().flatten() {
+            let name = call.pointer("/function/name").and_then(Value::as_str);
+            if name.is_some_and(|name| self.is_custom_call(name)) {
+                call["function"][crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+            }
+        }
+    }
+
+    fn is_custom_call(&self, chat_name: &str) -> bool {
+        !self.is_tool_search_call(chat_name) && self.tool_call(chat_name).custom
     }
 
     fn is_tool_search_call(&self, chat_name: &str) -> bool {
@@ -1131,15 +1315,20 @@ fn responses_tool_choice_to_chat(tc: &Value) -> Option<Value> {
 /// [`ChatResponse`]. `requested_model` is echoed back (not the upstream
 /// id). `created_at` is a unix timestamp stamped by the caller. `reply`
 /// carries what the request declared (see [`ResponsesReplyContext`]).
+/// `provider_key` is the provider key whose upstream answered, recorded as
+/// the origin of the carried message fields.
 pub fn chat_response_to_responses_json(
     resp: &ChatResponse,
     requested_model: &str,
     created_at: i64,
     reply: &ResponsesReplyContext,
+    provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
 ) -> Value {
     let (status, incomplete_reason) = responses_status(&resp.finish_reason);
     let output = build_output_items(
         resp.message.reasoning_text().as_deref(),
+        turn_envelope(&resp.message, provider_key, envelope_key).as_deref(),
         resp.message.text().as_deref(),
         resp.message
             .extra
@@ -1380,13 +1569,43 @@ fn responses_status(fr: &FinishReason) -> (&'static str, Option<&'static str>) {
 /// human-readable reasoning a client is allowed to render (its `content`
 /// parts are the provider's own opaque/`reasoning_text` material, which a
 /// chat upstream does not give us).
-fn reasoning_item_json(item_id: &str, text: &str) -> Value {
-    json!({
+fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Value {
+    let mut item = json!({
         "type": "reasoning",
         "id": item_id,
         "status": "completed",
-        "summary": [{"type": "summary_text", "text": text}],
-    })
+        "summary": if text.is_empty() {
+            json!([])
+        } else {
+            json!([{"type": "summary_text", "text": text}])
+        },
+    });
+    if let Some(envelope) = envelope {
+        item["encrypted_content"] = envelope.into();
+    }
+    item
+}
+
+/// The fields of a chat message this ingress renders itself, and the
+/// generated media (`images`, `audio`) it discards; whatever else an
+/// upstream put on the message is carried in the turn's envelope.
+const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT, "images", "audio"];
+
+/// The envelope a response's assistant turn carries its reasoning state in
+/// (see [`aisix_gateway::reasoning_envelope`]): its reasoning items and the
+/// message fields this ingress does not render, as returned by
+/// `provider_key`'s upstream, sealed under `envelope_key`. `None` when there
+/// is none, or no key to seal it with.
+fn turn_envelope(
+    message: &ChatMessage,
+    provider_key: &str,
+    envelope_key: Option<&EnvelopeKey>,
+) -> Option<String> {
+    TurnState {
+        items: message.reasoning_blocks.clone(),
+        fields: CarriedFields::unrendered(&message.extra, RENDERED_MESSAGE_FIELDS, provider_key),
+    }
+    .seal(envelope_key?)
 }
 
 /// A completed assistant `message` item carrying `text`.
@@ -1408,6 +1627,7 @@ fn message_item_json(item_id: &str, text: &str) -> Value {
 /// [`ResponsesReplyContext`]).
 fn build_output_items(
     reasoning: Option<&str>,
+    envelope: Option<&str>,
     text: Option<&str>,
     tool_calls: Option<&Vec<Value>>,
     reply: &ResponsesReplyContext,
@@ -1416,10 +1636,12 @@ fn build_output_items(
     // Reasoning leads the output array, as it does on a native Responses
     // upstream: a client renders the items in order, and the thinking that
     // produced an answer belongs before it.
-    if let Some(reasoning) = reasoning {
+    // State with no readable reasoning still needs an item to ride in.
+    if reasoning.is_some() || envelope.is_some() {
         output.push(reasoning_item_json(
             &format!("rs_{}", Uuid::new_v4().simple()),
-            reasoning,
+            reasoning.unwrap_or_default(),
+            envelope,
         ));
     }
     if let Some(text) = text.filter(|s| !s.is_empty()) {
@@ -1664,6 +1886,8 @@ struct ReasoningState {
     item_id: String,
     output_index: u32,
     text: String,
+    /// The envelope the item went out with, if it carried one.
+    envelope: Option<String>,
 }
 
 /// Per-tool-call streaming state.
@@ -1771,6 +1995,9 @@ pub struct ResponsesSseEncoder {
     reasoning_done: Vec<ReasoningState>,
     // Tool-call items keyed by the OpenAI delta index.
     tool_calls: std::collections::BTreeMap<u64, ToolCallState>,
+    /// The delta indexes [`Self::mark_custom_calls`] found to be calls to a
+    /// `custom` tool.
+    custom_calls: std::collections::BTreeSet<u64>,
     /// What the request declared (see [`ResponsesReplyContext`]).
     reply: ResponsesReplyContext,
     /// Withheld terminal status + incomplete reason while waiting on a
@@ -1778,7 +2005,6 @@ pub struct ResponsesSseEncoder {
     pending_status: Option<&'static str>,
     pending_reason: Option<&'static str>,
     // Accumulated usage (max semantics, robust to double-emit).
-    usage_seen: bool,
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
@@ -1791,6 +2017,29 @@ pub struct ResponsesSseEncoder {
     cache_read_tokens: u32,
     /// The last tier an OpenAI-shape upstream reported on this stream.
     service_tier: Option<String>,
+    /// The provider key whose upstream is streaming, the origin of the
+    /// carried message fields.
+    provider_key: String,
+    /// The turn's reasoning state so far, folded from the stream.
+    state_items: Vec<aisix_gateway::reasoning_state::ReasoningItem>,
+    /// Every delta field this ingress does not render, folded.
+    state_fields: Map<String, Value>,
+    /// The turn's first reasoning item when state had arrived by its close:
+    /// its `output_item.done` is held until the other items close, so it
+    /// carries the envelope the whole stream built.
+    carrier: Option<ReasoningState>,
+    /// A reasoning item opened at the close only to carry state no
+    /// reasoning item was there to hold: `(item id, envelope, anchor)`, the
+    /// anchor being the `output_index` of the first item still open when it
+    /// went out, which its `output_item.done` preceded.
+    late_carrier: Option<(String, String, Option<u32>)>,
+    /// How many of `state_items` an envelope already went out with. A turn
+    /// whose reasoning resumes after its text carries the later state on a
+    /// later item; `state_fields` holds only fields not yet sent.
+    items_sent: usize,
+    /// What envelopes are sealed under; without one the turn carries no
+    /// state.
+    envelope_key: Option<EnvelopeKey>,
 }
 
 impl ResponsesSseEncoder {
@@ -1819,9 +2068,9 @@ impl ResponsesSseEncoder {
             reasoning_open: None,
             reasoning_done: Vec::new(),
             tool_calls: std::collections::BTreeMap::new(),
+            custom_calls: std::collections::BTreeSet::new(),
             pending_status: None,
             pending_reason: None,
-            usage_seen: false,
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
@@ -1833,7 +2082,113 @@ impl ResponsesSseEncoder {
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             service_tier: None,
+            provider_key: String::new(),
+            state_items: Vec::new(),
+            state_fields: Map::new(),
+            carrier: None,
+            late_carrier: None,
+            items_sent: 0,
+            envelope_key: None,
         }
+    }
+
+    /// Record the provider key whose upstream is streaming, so the message
+    /// fields the turn's envelope carries name their origin.
+    pub fn with_provider_key(mut self, provider_key: &str) -> Self {
+        self.provider_key = provider_key.to_owned();
+        self
+    }
+
+    /// Seal the turn's reasoning state under `key`; without a key the
+    /// stream carries none.
+    pub fn with_envelope_key(mut self, key: Option<EnvelopeKey>) -> Self {
+        self.envelope_key = key;
+        self
+    }
+
+    fn has_state(&self) -> bool {
+        self.envelope_key.is_some()
+            && (self.state_items.len() > self.items_sent
+                || (!self.state_fields.is_empty() && !self.provider_key.is_empty()))
+    }
+
+    /// The envelope for the state not yet sent, marking it sent.
+    fn take_envelope(&mut self) -> Option<String> {
+        let envelope = self.envelope();
+        self.items_sent = self.state_items.len();
+        self.state_fields.clear();
+        envelope
+    }
+
+    fn envelope(&self) -> Option<String> {
+        TurnState {
+            items: self.state_items[self.items_sent.min(self.state_items.len())..].to_vec(),
+            fields: (!self.state_fields.is_empty() && !self.provider_key.is_empty()).then(|| {
+                CarriedFields {
+                    provider_key: self.provider_key.clone(),
+                    fields: self.state_fields.clone(),
+                }
+            }),
+        }
+        .seal(self.envelope_key.as_ref()?)
+    }
+
+    /// The held reasoning item's `output_item.done`, carrying the envelope
+    /// built so far. Empty when no item is held.
+    fn release_carrier(&mut self) -> Vec<ResponsesSseEvent> {
+        let Some(r) = self.carrier.take() else {
+            return Vec::new();
+        };
+        let envelope = self.take_envelope();
+        let item = reasoning_item_json(&r.item_id, &r.text, envelope.as_deref());
+        let output_index = r.output_index;
+        self.reasoning_done.push(ReasoningState { envelope, ..r });
+        vec![self.event(
+            "response.output_item.done",
+            json!({"output_index": output_index, "item": item}),
+        )]
+    }
+
+    /// At the close, a reasoning item for state that arrived after every
+    /// reasoning item had closed, or on a turn with no readable reasoning.
+    fn late_carrier_events(&mut self) -> Vec<ResponsesSseEvent> {
+        if !self.has_state() {
+            return Vec::new();
+        }
+        let Some(envelope) = self.take_envelope() else {
+            return Vec::new();
+        };
+        let item_id = format!("rs_{}", Uuid::new_v4().simple());
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let added = self.event(
+            "response.output_item.added",
+            json!({
+                "output_index": output_index,
+                "item": {"type": "reasoning", "id": item_id, "status": "in_progress", "summary": []},
+            }),
+        );
+        let done = self.event(
+            "response.output_item.done",
+            json!({
+                "output_index": output_index,
+                "item": reasoning_item_json(&item_id, "", Some(&envelope)),
+            }),
+        );
+        let anchor = self
+            .text_item_id
+            .as_ref()
+            .map(|_| self.text_output_index)
+            .into_iter()
+            .chain(
+                self.tool_calls
+                    .values()
+                    .filter(|tc| tc.item_added)
+                    .map(|tc| tc.output_index),
+            )
+            .min();
+        self.late_carrier = Some((item_id, envelope, anchor));
+        vec![added, done]
     }
 
     /// Take the next `sequence_number` for an event this relay emits
@@ -1870,7 +2225,6 @@ impl ResponsesSseEncoder {
 
     fn accumulate_usage(&mut self, chunk: &ChatChunk) {
         if let Some(u) = chunk.usage.as_ref() {
-            self.usage_seen = true;
             self.prompt_tokens = self.prompt_tokens.max(u.prompt_tokens);
             self.completion_tokens = self.completion_tokens.max(u.completion_tokens);
             self.total_tokens = self.total_tokens.max(u.total_tokens);
@@ -1960,6 +2314,21 @@ impl ResponsesSseEncoder {
         })
     }
 
+    /// Mark the fragments of each call to a `custom` tool for the output
+    /// guardrails, as [`ResponsesReplyContext::mark_custom_calls`] does.
+    fn mark_custom_calls(&mut self, chunk: &mut ChatChunk) {
+        for call in chunk.delta.tool_calls.iter_mut().flatten() {
+            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let name = call.pointer("/function/name").and_then(Value::as_str);
+            if name.is_some_and(|name| self.reply.is_custom_call(name)) {
+                self.custom_calls.insert(index);
+            }
+            if self.custom_calls.contains(&index) && call["function"].is_object() {
+                call["function"][crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+            }
+        }
+    }
+
     /// The assembled assistant output for an end-of-stream output guardrail
     /// scan: the full accumulated text plus the fully-reassembled tool calls
     /// in canonical OpenAI `{id, type, function:{name, arguments}}` shape (so
@@ -1970,23 +2339,26 @@ impl ResponsesSseEncoder {
             .tool_calls
             .values()
             .map(|tc| {
+                let mut function = json!({"name": tc.name, "arguments": tc.arguments});
+                if tc.custom && !tc.tool_search {
+                    function[crate::redact::WRAPPED_INPUT] = Value::Bool(true);
+                }
                 (
                     tc.output_index,
-                    json!({
-                        "id": tc.call_id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments},
-                    }),
+                    json!({"id": tc.call_id, "type": "function", "function": function}),
                 )
             })
             .collect();
         tool_calls.sort_by_key(|(idx, _)| *idx);
+        // Each message item is a text of its own.
         let text = self
             .text_done
             .iter()
             .map(|(_, _, text)| text.as_str())
             .chain([self.text_accum.as_str()])
-            .collect();
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         (text, tool_calls.into_iter().map(|(_, v)| v).collect())
     }
 
@@ -2028,8 +2400,16 @@ impl ResponsesSseEncoder {
     /// Rebuild the completed `output` array from accumulated state.
     fn final_output_items(&self) -> Vec<Value> {
         let mut items: Vec<(u32, Value)> = Vec::new();
-        for r in self.reasoning_done.iter().chain(self.reasoning_open.iter()) {
-            items.push((r.output_index, reasoning_item_json(&r.item_id, &r.text)));
+        for r in self
+            .reasoning_done
+            .iter()
+            .chain(self.reasoning_open.iter())
+            .chain(self.carrier.iter())
+        {
+            items.push((
+                r.output_index,
+                reasoning_item_json(&r.item_id, &r.text, r.envelope.as_deref()),
+            ));
         }
         let open_text = self
             .text_item_id
@@ -2046,8 +2426,19 @@ impl ResponsesSseEncoder {
         for tc in self.tool_calls.values() {
             items.push((tc.output_index, tc.done_item()));
         }
-        items.sort_by_key(|(idx, _)| *idx);
-        items.into_iter().map(|(_, v)| v).collect()
+        // The late carrier was announced last but went out ahead of the
+        // items still open at the close; a client replaying this output must
+        // find it there too, ahead of the part of the turn it belongs to.
+        let mut keyed: Vec<((u32, u8), Value)> =
+            items.into_iter().map(|(idx, v)| ((idx, 1), v)).collect();
+        if let Some((item_id, envelope, anchor)) = &self.late_carrier {
+            keyed.push((
+                (anchor.unwrap_or(u32::MAX), 0),
+                reasoning_item_json(item_id, "", Some(envelope)),
+            ));
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, v)| v).collect()
     }
 
     /// Translate one chunk into the SSE events to emit (possibly empty).
@@ -2055,6 +2446,7 @@ impl ResponsesSseEncoder {
         if self.finished {
             return Vec::new();
         }
+        let trailing_usage = chunk.is_usage_only();
         // A Responses response is one answer.
         let chunk = &*chunk.first_choice_only();
         self.accumulate_usage(chunk);
@@ -2062,10 +2454,11 @@ impl ResponsesSseEncoder {
             self.service_tier = Some(tier.to_owned());
         }
 
-        // Terminal status withheld for a trailing usage frame: release it
-        // once usage lands. Post-finish chunks carry no renderable content.
+        // Terminal status withheld for the trailing usage-only frame:
+        // release it once that lands. Post-finish chunks carry no
+        // renderable content.
         if let Some(status) = self.pending_status {
-            if self.usage_seen {
+            if trailing_usage {
                 self.pending_status = None;
                 let reason = self.pending_reason.take();
                 return vec![self.completed_event(status, reason)];
@@ -2107,7 +2500,9 @@ impl ResponsesSseEncoder {
             if self.reasoning_open.is_none() {
                 // Reasoning that follows text ends its message item, so the
                 // text after it opens a new one and the items keep the
-                // order the model produced them in.
+                // order the model produced them in. A held reasoning item
+                // goes out first, keeping that order too.
+                events.extend(self.release_carrier());
                 events.extend(self.close_text());
                 let item_id = format!("rs_{}", Uuid::new_v4().simple());
                 let output_index = self.next_output_index;
@@ -2116,6 +2511,7 @@ impl ResponsesSseEncoder {
                     item_id: item_id.clone(),
                     output_index,
                     text: String::new(),
+                    envelope: None,
                 });
                 events.push(self.event(
                     "response.output_item.added",
@@ -2148,6 +2544,17 @@ impl ResponsesSseEncoder {
                     "delta": delta,
                 }),
             ));
+        }
+
+        // Folded after a held item that this chunk's reasoning run releases
+        // went out, so that item carries only the state that preceded it.
+        for delta in &chunk.delta.reasoning_blocks {
+            aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
+        }
+        for (key, value) in &chunk.delta.extra {
+            if !RENDERED_MESSAGE_FIELDS.contains(&key.as_str()) {
+                CarriedFields::merge_streamed(&mut self.state_fields, key, value);
+            }
         }
 
         // The first content or tool-call delta after a reasoning run ends it,
@@ -2295,14 +2702,12 @@ impl ResponsesSseEncoder {
         // ── Finish ──
         if let Some(fr) = chunk.finish_reason.as_ref() {
             events.extend(self.close_items());
+            // Hold response.completed until the trailing usage-only frame or
+            // the end of the stream: usage reported up to here is
+            // provisional (vLLM's running counts carry no cache hit).
             let (status, reason) = responses_status(fr);
-            if self.usage_seen {
-                events.push(self.completed_event(status, reason));
-            } else {
-                // Hold response.completed until the trailing usage frame.
-                self.pending_status = Some(status);
-                self.pending_reason = reason;
-            }
+            self.pending_status = Some(status);
+            self.pending_reason = reason;
         }
 
         events
@@ -2316,8 +2721,15 @@ impl ResponsesSseEncoder {
             return Vec::new();
         };
         let (item_id, output_index, text) = (r.item_id.clone(), r.output_index, r.text.clone());
-        self.reasoning_done.push(r);
-        vec![
+        // A reasoning item closing with state not yet sent is held open to
+        // carry it: more state can still arrive with the answer.
+        let hold = self.carrier.is_none() && self.has_state();
+        if hold {
+            self.carrier = Some(r);
+        } else {
+            self.reasoning_done.push(r);
+        }
+        let mut events = vec![
             self.event(
                 "response.reasoning_summary_text.done",
                 json!({
@@ -2336,14 +2748,17 @@ impl ResponsesSseEncoder {
                     "part": {"type": "summary_text", "text": text},
                 }),
             ),
-            self.event(
+        ];
+        if !hold {
+            events.push(self.event(
                 "response.output_item.done",
                 json!({
                     "output_index": output_index,
-                    "item": reasoning_item_json(&item_id, &text),
+                    "item": reasoning_item_json(&item_id, &text, None),
                 }),
-            ),
-        ]
+            ));
+        }
+        events
     }
 
     /// Close the open message item, if any: its text, then its part, then
@@ -2394,6 +2809,8 @@ impl ResponsesSseEncoder {
         // A stream that ended inside its reasoning run (nothing but thinking,
         // or a truncation) still owes the item's closing events.
         let mut events = self.close_reasoning();
+        events.extend(self.release_carrier());
+        events.extend(self.late_carrier_events());
         events.extend(self.close_text());
         let pending: Vec<u64> = self
             .tool_calls
@@ -2476,12 +2893,6 @@ impl ResponsesSseEncoder {
     /// a usage-only frame, is not an answer.
     pub fn has_output(&self) -> bool {
         self.sent_created
-    }
-
-    /// The upstream sent its finish reason and the terminal event is being
-    /// held for the trailing usage frame.
-    pub fn awaiting_usage(&self) -> bool {
-        !self.finished && self.pending_status.is_some()
     }
 
     /// Flush a clean close when the upstream stream ended without a finish
@@ -2571,6 +2982,9 @@ pub struct ResponsesStreamCompletion {
     /// wants full content (bounded to the capture cap). Empty otherwise.
     /// Read by the on_complete telemetry closure; never reaches the CP sink.
     pub response_text: String,
+    /// Set under a window hold, whose `response_text` is what went out plus
+    /// the held text masked: a refused stream still reports it.
+    pub capture_refused: bool,
     /// Which of the prompt and completion counts a usage frame reported.
     pub usage_reported: aisix_gateway::ReportedCounts,
     /// True when the Drop guard filled any token counter from the local
@@ -2711,6 +3125,26 @@ pub fn build_responses_bridge_stream(
     use futures::StreamExt;
 
     let mut encoder = encoder;
+    // A window policy holds the chunks before they are encoded and releases
+    // them window by window (`crate::chunk_window`); the other hold-back
+    // policies hold the encoded events until the end-of-stream scan.
+    let stream_policy = output_guardrail
+        .as_deref()
+        .map(aisix_guardrails::Guardrail::stream_output_policy)
+        .unwrap_or_default();
+    let mut window = output_guardrail
+        .as_ref()
+        .filter(|_| hold_back)
+        .and_then(|chain| {
+            let chain: Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
+            crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
+        });
+    let windowed = window.is_some();
+    // Masks the content capture's held text; records nothing on the request.
+    let capture_chain = output_guardrail
+        .as_ref()
+        .filter(|_| windowed && content_cap.is_some())
+        .map(|chain| chain.without_audit());
     let stream = async_stream::stream! {
         let mut guard = CompleteOnDrop {
             slot: Some((on_complete, ResponsesStreamCompletion::default())),
@@ -2734,9 +3168,19 @@ pub fn build_responses_bridge_stream(
                 }
             };
         }
-        let mut upstream = upstream;
+        let mut upstream = crate::answer_finish::complete_chunks(
+            upstream,
+            crate::answer_finish::AnswerFinish::single(&model_label),
+        );
         let mut first_chunk_seen = false;
-        let mut buffering = output_guardrail.is_some() && hold_back;
+        let mut buffering = output_guardrail.is_some() && hold_back && !windowed;
+        guard.comp().capture_refused = windowed;
+        // Under a window: the chunks it holds, and the tool-call text every
+        // window scans whole, bounded by the policy's cap.
+        let mut held_chunks: Vec<ChatChunk> = Vec::new();
+        let mut tool_text = crate::sse_window::ScanText::default();
+        let mut tool_text_cap = window.as_ref().and(stream_policy.hold_cap());
+        let mut tool_text_overflowed = false;
         // Held SSE events when an output guardrail is attached; empty (and
         // unused) on the live-forward path.
         let mut held: Vec<bytes::Bytes> = Vec::new();
@@ -2750,7 +3194,7 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        while let Some(item) = upstream.next().await {
+        'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
                     // First upstream chunk of ANY type stops the TTFT clock —
@@ -2780,8 +3224,9 @@ pub fn build_responses_bridge_stream(
                         // bounded to the cap so a long stream can't grow the
                         // buffer without limit. Only when an exporter wants
                         // full content — mirrors chat.rs's stream capture.
-                        if let (Some(cap), Some(text)) =
-                            (content_cap, chunk.delta.content.as_deref())
+                        // Under a window the capture reads what goes out.
+                        if let (Some(cap), Some(text), false) =
+                            (content_cap, chunk.delta.content.as_deref(), windowed)
                         {
                             if comp.response_text.len() < cap as usize {
                                 comp.response_text.push_str(text);
@@ -2799,20 +3244,9 @@ pub fn build_responses_bridge_stream(
                             if let Some(text) = chunk.delta.reasoning_content.as_deref() {
                                 push_capped(&mut comp.est_output_text, text);
                             }
-                            if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                                for tc in tcs {
-                                    if let Some(f) = tc.get("function") {
-                                        if let Some(n) =
-                                            f.get("name").and_then(|v| v.as_str())
-                                        {
-                                            push_capped(&mut comp.est_output_text, n);
-                                        }
-                                        if let Some(a) =
-                                            f.get("arguments").and_then(|v| v.as_str())
-                                        {
-                                            push_capped(&mut comp.est_output_text, a);
-                                        }
-                                    }
+                            for tc in chunk.delta.tool_calls.iter().flatten() {
+                                for text in crate::token_estimate::tool_call_texts(tc) {
+                                    push_capped(&mut comp.est_output_text, text);
                                 }
                             }
                         }
@@ -2834,9 +3268,125 @@ pub fn build_responses_bridge_stream(
                             comp.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
                         }
                     }
-                    if buffering {
-                        held_content.hold(crate::held_content::chat_delta(&chunk.delta), 0);
+                    // Window hold: the chunk waits until its window scans
+                    // clean; reasoning goes out as it arrives.
+                    let mut release: Vec<ChatChunk> = Vec::new();
+                    let mut window_end = None;
+                    let mut chunk = chunk;
+                    match window.as_mut().filter(|_| !released) {
+                        None => release.push(chunk),
+                        Some(w) => {
+                            encoder.mark_custom_calls(&mut chunk);
+                            w.push_text(&chunk);
+                            if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
+                                crate::chunk_window::push_tool_call_text(&mut tool_text, tcs);
+                                tool_text_overflowed =
+                                    tool_text_cap.is_some_and(|(cap, _)| tool_text.len() > cap);
+                            }
+                            // The tool-call text just outgrew the window's cap.
+                            if let (Some((max, fail_open)), true) = (tool_text_cap, tool_text_overflowed) {
+                                if !fail_open {
+                                    window_end = Some(crate::chunk_window::WindowStep::OverCap {
+                                        max_buffer_bytes: max,
+                                        fail_open,
+                                    });
+                                } else {
+                                    if let Some(chain) = output_guardrail.as_ref() {
+                                        crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                                    }
+                                    tool_text_cap = None;
+                                }
+                            }
+                            if window_end.is_some() {
+                                // Refused below; the chunk never goes out.
+                            } else if w.passes(&held_chunks, &chunk) {
+                                release.push(chunk);
+                            } else {
+                                let model = model_label.clone();
+                                let synth = move |text: String| ChatResponse {
+                                    logprobs: None,
+                                    more_choices: Vec::new(),
+                                    id: String::new(),
+                                    model: model.clone(),
+                                    message: aisix_gateway::ChatMessage::assistant(text),
+                                    finish_reason: FinishReason::Stop,
+                                    usage: UsageStats::new(0, 0),
+                                    service_tier: None,
+                                };
+                                // The chain's audit log records a bypass.
+                                let mut bypass = String::new();
+                                let mut counts = crate::redact::RedactionCounts::new();
+                                let mut hits = Vec::new();
+                                let step = w
+                                    .hold(&mut held_chunks, chunk, |stopped| crate::chunk_window::window_tool_scan(stopped, tool_text.len(), || tool_text.text().into_owned(), || tool_text.window_scan()), tool_text.len(), |stopped| crate::chunk_window::streaming_calls(&tool_text, stopped), crate::chunk_window::ToolTextCut { cap: &mut tool_text_cap, stopped: &mut tool_text_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
+                                    .await;
+                                {
+                                    let comp = guard.comp();
+                                    comp.monitor_hits.extend(hits);
+                                    crate::redact::merge_counts(&mut comp.redacted_entity_counts, counts);
+                                }
+                                match step {
+                                    crate::chunk_window::WindowStep::Held => {}
+                                    crate::chunk_window::WindowStep::Released(chunks) => release = chunks,
+                                    end => window_end = Some(end),
+                                }
+                                held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                            }
+                        }
                     }
+                    match window_end {
+                        None => {}
+                        Some(crate::chunk_window::WindowStep::OverCap { fail_open: true, .. }) => {
+                            // `on_buffer_exceeded: fail_open`: what is held
+                            // goes out unscanned, with the masks a window
+                            // member already decided for it, and the rest
+                            // streams live.
+                            released = true;
+                            if let Some(w) = window.as_mut() {
+                                let counts = w.held_rewrites(&mut held_chunks);
+                                crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                            }
+                            if let Some(chain) = output_guardrail.as_ref() {
+                                crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                            }
+                            release.append(&mut held_chunks);
+                            held_bytes.clear();
+                        }
+                        Some(crate::chunk_window::WindowStep::OverCap { .. }) => {
+                            overflowed = true;
+                            break 'relay;
+                        }
+                        Some(crate::chunk_window::WindowStep::Blocked { reason, guardrail_name, unavailable }) => {
+                            tracing::warn!(
+                                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                guardrail_hook = "output",
+                                model = %model_label,
+                                reason = %reason,
+                                "guardrail blocked streaming /v1/responses (cross-provider) response (window)",
+                            );
+                            guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                            if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
+                                w.held_rewrites(&mut held_chunks);
+                                crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                            }
+                            yield Ok(guardrail_failure_frames(
+                                &mut encoder,
+                                sent_downstream,
+                                false,
+                                guardrail_name.as_deref(),
+                                unavailable.as_deref(),
+                            ));
+                            return;
+                        }
+                        Some(_) => {}
+                    }
+                    for chunk in release {
+                        if buffering {
+                            held_content.hold(crate::held_content::chat_delta(&chunk.delta), 0);
+                        }
+                        if let (true, Some(cap)) = (windowed, content_cap) {
+                            crate::chunk_window::push_captured(&mut guard.comp().response_text, &chunk, cap as usize);
+                        }
                     let mut events = encoder.next_events(&chunk);
                     if encoder.is_finished() {
                         // The terminal event this chunk produced reports the
@@ -2875,25 +3425,17 @@ pub fn build_responses_bridge_stream(
                         held_bytes.clear();
                     }
                     if encoder.is_finished() {
-                        break;
+                        break 'relay;
+                    }
                     }
                 }
                 Err(e) => {
-                    // The upstream had already finished its answer and the
-                    // connection dropped before the usage frame or `[DONE]`:
-                    // nothing the caller asked for is missing, so the
-                    // response completes, on estimated usage if need be.
-                    if matches!(
-                        e,
-                        aisix_gateway::BridgeError::Transport(_)
-                        | aisix_gateway::BridgeError::TransportWithDiagnostic { .. }
-                    )
-                        && encoder.awaiting_usage()
-                    {
-                        break;
-                    }
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
+                    if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
+                        w.held_rewrites(&mut held_chunks);
+                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                    }
                     // The loop stops at the terminal event, so none went out.
                     yield Ok(failure_frames(
                         &mut encoder,
@@ -2908,12 +3450,108 @@ pub fn build_responses_bridge_stream(
             }
         }
 
+        // Window hold, end of stream: each member scans what it has not,
+        // the segment pass masks the held chunks as the hold-back release
+        // does, and what passes goes out before the closing events.
+        if let (Some(w), Some(chain), false, false) =
+            (window.as_mut(), output_guardrail.as_ref(), overflowed, released)
+        {
+            guard.comp().reached_end = true;
+            let counts = w.held_rewrites(&mut held_chunks);
+            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+            let synth = |text: String| ChatResponse {
+                logprobs: None,
+                more_choices: Vec::new(),
+                id: String::new(),
+                model: model_label.clone(),
+                message: aisix_gateway::ChatMessage::assistant(text),
+                finish_reason: FinishReason::Stop,
+                usage: UsageStats::new(0, 0),
+                service_tier: None,
+            };
+            let rest = w.scan_rest(&tool_text.text(), &synth).await;
+            if rest.is_some() || crate::chunk_window::holds_text(&held_chunks) {
+                let (verdict, hits) =
+                    rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
+                guard.comp().monitor_hits.extend(hits);
+                let mut seg_counts = crate::redact::RedactionCounts::new();
+                let mut seg_hits = Vec::new();
+                let verdict = crate::redact::moderate_body(
+                    chain.as_ref(),
+                    crate::redact::Direction::Output,
+                    None,
+                    verdict,
+                    &mut seg_counts,
+                    &mut seg_hits,
+                    |g| crate::redact::redact_chat_chunks(g, &mut held_chunks),
+                )
+                .await;
+                {
+                    let comp = guard.comp();
+                    comp.monitor_hits.extend(seg_hits);
+                    crate::redact::merge_counts(&mut comp.redacted_entity_counts, seg_counts);
+                }
+                if let aisix_guardrails::GuardrailVerdict::Block {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                } = verdict
+                {
+                    tracing::warn!(
+                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                        guardrail_hook = "output",
+                        model = %model_label,
+                        reason = %reason,
+                        "guardrail blocked streaming /v1/responses (cross-provider) response",
+                    );
+                    guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                    if let (Some(chain), Some(cap)) = (capture_chain.as_ref(), content_cap) {
+                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+                    }
+                    yield Ok(guardrail_failure_frames(
+                        &mut encoder,
+                        sent_downstream,
+                        false,
+                        guardrail_name.as_deref(),
+                        unavailable.as_deref(),
+                    ));
+                    return;
+                }
+            }
+            let counts = crate::redact::redact_chat_chunks(chain.as_ref(), &mut held_chunks);
+            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+            for chunk in held_chunks.drain(..) {
+                if let Some(cap) = content_cap {
+                    crate::chunk_window::push_captured(&mut guard.comp().response_text, &chunk, cap as usize);
+                }
+                let mut events = encoder.next_events(&chunk);
+                if encoder.is_finished() {
+                    if let Some(filled) = guard.counted_ahead().await {
+                        encoder.estimate_into_terminal(&mut events, &filled);
+                    }
+                }
+                for ev in events {
+                    downstream_mark!();
+                    yield Ok(bytes::Bytes::from(ev.to_sse_string()));
+                }
+                if encoder.is_finished() {
+                    break;
+                }
+            }
+        }
+        // A fail-closed window cap: what it held goes to the capture masked.
+        if let (true, Some(w), Some(chain), Some(cap)) =
+            (overflowed, window.as_mut(), capture_chain.as_ref(), content_cap)
+        {
+            w.held_rewrites(&mut held_chunks);
+            crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
+        }
         // The upstream closed a stream that never carried a single piece of
         // a response. Completing it would hand the caller an empty answer
         // as a success; failing it with a retryable code lets the client
         // retry the turn. Accounted exactly like a mid-stream upstream
         // failure: the usage record comes from the Drop guard.
-        if !encoder.is_finished() && !encoder.has_output() {
+        if !encoder.is_finished() && !encoder.has_output() && !overflowed {
             tracing::warn!(
                 model = %model_label,
                 "streaming /v1/responses (cross-provider) upstream returned an empty stream",
@@ -3013,7 +3651,8 @@ pub fn build_responses_bridge_stream(
         // No output-hook guardrail, or its cap was exceeded under fail-open:
         // nothing to scan.
         let Some(chain) = output_guardrail.as_ref() else { return; };
-        if released {
+        // A window hold scanned as it released.
+        if released || (windowed && !overflowed) {
             return;
         }
 
@@ -3053,10 +3692,6 @@ pub fn build_responses_bridge_stream(
         // EndOfStreamCheck behavior.
         let (text, tool_calls) = encoder.assembled_assistant_message();
         // Consulted with no text as well: a `custom` row decides for itself.
-        // Live mode has no held frames for the segment pass to walk —
-        // offer the flattened text as one segment so monitor-mode
-        // segment moderators still record their observations.
-        let live_seg_text = (!buffering).then(|| text.clone());
         let mut message = aisix_gateway::ChatMessage::assistant(text);
         if !tool_calls.is_empty() {
             message.extra.insert("tool_calls".to_string(), Value::Array(tool_calls));
@@ -3086,10 +3721,10 @@ pub fn build_responses_bridge_stream(
             joined.extend_from_slice(b);
         }
         let mut seg_rewrote = false;
-        // Live-forward: the local kinds judge the assembled message the
-        // way the buffered walk would split it — the text, and each
-        // tool call's arguments — not the flattened text (#1027).
-        let live_local = live_seg_text.as_ref().map(|_| {
+        // Live-forward has no held frames to walk: the assembled message is
+        // judged the way the buffered walk would split it — the text, and
+        // each tool call's arguments — not the flattened text (#1027).
+        let live_segments = (!buffering).then(|| {
             let mut probe = synth.clone();
             crate::redact::collect_segments(|g| {
                 let _ = crate::redact::redact_chat_response(g, &mut probe);
@@ -3102,30 +3737,22 @@ pub fn build_responses_bridge_stream(
             verdict,
             &mut seg_counts,
             &mut seg_hits,
-            live_local,
-            |g| match live_seg_text.as_deref() {
-                // Live-forward: observation only — nothing to rewrite.
-                Some(t) => {
-                    let _ = g.redact_output_text(t);
-                    crate::redact::RedactionCounts::new()
+            live_segments,
+            |g| match crate::redact::redact_responses_sse(g, &joined) {
+                Some((rewritten, counts)) => {
+                    joined = rewritten;
+                    seg_rewrote = true;
+                    counts
                 }
-                None => match crate::redact::redact_responses_sse(g, &joined) {
-                    Some((rewritten, counts)) => {
-                        joined = rewritten;
-                        seg_rewrote = true;
-                        counts
-                    }
-                    None => crate::redact::RedactionCounts::new(),
-                },
+                None => crate::redact::RedactionCounts::new(),
             },
         )
         .await;
         guard.comp().monitor_hits.extend(seg_hits);
-        // `buffering` gate: only the hold-back walk can actually rewrite
-        // wire bytes — the live walk is read-only, so a masked outcome
-        // there (unreachable today) must not clobber the capture with a
-        // rebuild from the empty `joined`.
-        if buffering && !seg_counts.is_empty() {
+        // Only the hold-back walk rewrites wire bytes; the live walk is
+        // read-only. Not read off the counts: a service may rewrite without
+        // naming anything.
+        if seg_rewrote {
             // Bedrock masked the held bytes — rebuild the content-
             // capture accumulator from the masked text channels,
             // keeping the original soft cap (#932 × AISIX-Cloud#947).
@@ -3229,7 +3856,7 @@ pub fn build_responses_bridge_stream(
 ///
 /// `sequence_number` continues the encoder's own numbering, so the error is
 /// an ordinary member of the stream a client has been counting.
-fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
+pub(crate) fn responses_error_frame(seq: u64, code: &str, message: &str) -> String {
     format!(
         "event: error\ndata: {}\n\n",
         json!({
@@ -3360,6 +3987,51 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_url_audio_part_becomes_chat_input_audio() {
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,AAA="})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "mp3"}}))
+        );
+        assert_eq!(
+            input_audio_block(
+                &json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}})
+            ),
+            Some(json!({"type": "input_audio", "input_audio": {"data": "AAA=", "format": "wav"}}))
+        );
+    }
+
+    const PREFIX_FOR_TEST: &str = aisix_gateway::reasoning_envelope::PREFIX;
+
+    /// The rendering of a response no provider key answered.
+    fn chat_response_to_responses_json(
+        resp: &ChatResponse,
+        requested_model: &str,
+        created_at: i64,
+        reply: &ResponsesReplyContext,
+    ) -> Value {
+        super::chat_response_to_responses_json(
+            resp,
+            requested_model,
+            created_at,
+            reply,
+            "",
+            Some(&test_key()),
+        )
+    }
+
+    /// The environment key the tests seal envelopes under.
+    fn test_key() -> EnvelopeKey {
+        EnvelopeKey::derive(b"test-environment-secret")
+    }
+
+    /// The translation for an attempt on provider key `pk-test`.
+    fn responses_request_to_chat(model: &str, body: &Value) -> ChatFormat {
+        super::responses_request_to_chat(model, body, "pk-test", Some(&test_key()))
+    }
     use aisix_gateway::{ChatDelta, Role};
     use std::collections::BTreeSet;
 
@@ -3378,6 +4050,50 @@ mod tests {
     }
 
     // ── Request translation ──────────────────────────────────────
+
+    #[test]
+    fn only_fields_the_responses_api_does_not_define_go_into_the_chat_request() {
+        let mut body = json!({
+            "model": "m",
+            "input": "hi",
+            "anthropic_beta": ["interleaved-thinking-2025-05-14"],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "x_vendor_knob": {"a": 1},
+            "x_unset": null,
+            "messages": [{"role": "user", "content": "not the conversation"}],
+        });
+        // Responses fields the translation does not read, Codex's six
+        // included: Google's OpenAI-compatible endpoint rejects several.
+        let dropped = [
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "service_tier",
+            "stream_options",
+            "user",
+            "store",
+            "include",
+            "previous_response_id",
+            "metadata",
+            "client_metadata",
+            "truncation",
+            "background",
+            "conversation",
+            "prompt",
+        ];
+        for field in dropped {
+            body[field] = json!("x");
+        }
+        let chat = responses_request_to_chat("m", &body);
+        let extra: BTreeSet<&str> = chat.extra.keys().map(String::as_str).collect();
+        assert_eq!(
+            extra,
+            BTreeSet::from(["anthropic_beta", "thinking", "x_vendor_knob"])
+        );
+        assert_eq!(chat.extra["x_vendor_knob"], json!({"a": 1}));
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].content_str(), "hi");
+    }
 
     #[test]
     fn instructions_become_system_and_input_string_becomes_user() {
@@ -3559,27 +4275,53 @@ mod tests {
         assert!(chat.messages[0].content_blocks.is_none());
     }
 
-    /// A tool result carrying an image forwards it as an `image_url` part;
-    /// a text-only tool result stays a plain string.
+    /// A tool result's image, file and audio parts ride the tool message
+    /// in their chat part form beside its text, for each provider bridge
+    /// to place; a `file_id`-only image has no chat form and is left out,
+    /// as it is from a user turn.
     #[test]
-    fn tool_output_array_keeps_its_text_and_drops_the_image() {
-        // OpenAI answers 400 "Image URLs are only allowed for messages
-        // with role 'user'" to a `tool` message carrying an image part,
-        // and no bridge reads blocks off a tool message, so the image is
-        // dropped and its text siblings still reach the model.
+    fn tool_output_array_keeps_its_media_beside_its_text() {
         let chat = responses_request_to_chat(
             "m",
             &json!({
                 "model": "m",
-                "input": [{"type": "function_call_output", "call_id": "call_1", "output": [
-                    {"type": "input_text", "text": "screenshot:"},
-                    {"type": "input_image", "image_url": "https://example.com/s.png"},
-                ]}],
+                "input": [
+                    {"type": "function_call_output", "call_id": "call_1", "output": [
+                        {"type": "input_text", "text": "screenshot:"},
+                        {"type": "input_image", "image_url": "https://example.com/s.png"},
+                        {"type": "input_image", "file_id": "file-1"},
+                        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"},
+                        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                    ]},
+                    {"type": "custom_tool_call_output", "call_id": "call_2", "output": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,iVBOR"},
+                    ]},
+                ],
             }),
         );
         assert!(matches!(chat.messages[0].role, Role::Tool));
         assert_eq!(chat.messages[0].content_str(), "screenshot:");
-        assert!(chat.messages[0].content_blocks.is_none());
+        assert_eq!(
+            chat.messages[0].content_blocks.as_deref(),
+            Some(
+                [
+                    json!({"type": "text", "text": "screenshot:"}),
+                    json!({"type": "image_url", "image_url": {"url": "https://example.com/s.png"}}),
+                    json!({"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}}),
+                    json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(chat.messages[1].content_str(), "");
+        assert_eq!(
+            chat.messages[1].content_blocks.as_deref(),
+            Some(
+                [json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}})]
+                    .as_slice()
+            )
+        );
     }
 
     #[test]
@@ -3717,7 +4459,10 @@ mod tests {
             "max_output_tokens": 256,
             "temperature": 0.5,
             "stream": true,
-            "tools": [{"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}}],
+            "tools": [
+                {"type": "function", "name": "get_weather", "description": "d", "parameters": {"type": "object"}},
+                {"type": "function", "name": "strict_one", "parameters": {"type": "object"}, "strict": true},
+            ],
             "tool_choice": {"type": "function", "name": "get_weather"},
             // Only the portable effort value is translated; the Responses
             // carrier object itself must not leak to another protocol.
@@ -3731,6 +4476,8 @@ mod tests {
         let tools = chat.extra.get("tools").unwrap().as_array().unwrap();
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["name"], "get_weather");
+        assert!(tools[0]["function"].get("strict").is_none());
+        assert_eq!(tools[1]["function"]["strict"], true);
         assert_eq!(
             chat.extra.get("tool_choice").unwrap()["function"]["name"],
             "get_weather"
@@ -4125,6 +4872,7 @@ mod tests {
             id: "id".into(),
             model: "m".into(),
             message: ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Assistant,
                 content: text.map(|s| s.to_string()),
                 content_blocks: None,
@@ -4259,6 +5007,14 @@ mod tests {
         }
     }
 
+    /// The events of the finish chunk and of the end of the stream after it.
+    fn finish(enc: &mut ResponsesSseEncoder, chunk: &ChatChunk) -> Vec<ResponsesSseEvent> {
+        let mut events = enc.next_events(chunk);
+        assert!(!enc.is_finished());
+        events.extend(enc.force_finish());
+        events
+    }
+
     fn types_of(events: &[ResponsesSseEvent]) -> Vec<&'static str> {
         events.iter().map(|e| e.event_type).collect()
     }
@@ -4270,17 +5026,20 @@ mod tests {
         all.extend(enc.next_events(&content_chunk("Hel")));
         all.extend(enc.next_events(&content_chunk("lo")));
         // Finish chunk carrying usage (Anthropic attaches it here).
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Some(UsageStats::new(5, 2)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::Stop),
+                usage: Some(UsageStats::new(5, 2)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert_eq!(
             types,
@@ -4382,17 +5141,20 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert!(types.contains(&"response.output_item.added"));
         assert!(types.contains(&"response.function_call_arguments.delta"));
@@ -4445,17 +5207,20 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
 
         assert_eq!(
             types_of(&all),
@@ -4611,17 +5376,20 @@ mod tests {
             finish_reason: None,
             usage: None,
             service_tier: None, accounting_usage: None, });
-        all.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(4, 6)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        all.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(4, 6)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        ));
         let types = types_of(&all);
         assert!(types.contains(&"response.function_call_arguments.delta"));
         assert!(types.contains(&"response.function_call_arguments.done"));
@@ -4725,17 +5493,20 @@ mod tests {
         fn closing_usage(usage: UsageStats) -> Value {
             let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
             let _ = enc.next_events(&content_chunk("hi"));
-            let done = enc.next_events(&ChatChunk {
-                choice_index: 0,
-                logprobs: None,
-                id: "c".into(),
-                model: "m".into(),
-                delta: ChatDelta::default(),
-                finish_reason: Some(FinishReason::Stop),
-                usage: Some(usage),
-                service_tier: None,
-                accounting_usage: None,
-            });
+            let done = finish(
+                &mut enc,
+                &ChatChunk {
+                    choice_index: 0,
+                    logprobs: None,
+                    id: "c".into(),
+                    model: "m".into(),
+                    delta: ChatDelta::default(),
+                    finish_reason: Some(FinishReason::Stop),
+                    usage: Some(usage),
+                    service_tier: None,
+                    accounting_usage: None,
+                },
+            );
             done.last().unwrap().data["response"]["usage"].clone()
         }
 
@@ -4768,17 +5539,20 @@ mod tests {
     fn streaming_length_finish_emits_incomplete_with_reason() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let _ = enc.next_events(&content_chunk("partial"));
-        let done = enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Length),
-            usage: Some(UsageStats::new(3, 9)),
-            service_tier: None,
-            accounting_usage: None,
-        });
+        let done = finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta::default(),
+                finish_reason: Some(FinishReason::Length),
+                usage: Some(UsageStats::new(3, 9)),
+                service_tier: None,
+                accounting_usage: None,
+            },
+        );
         let completed = done.last().unwrap();
         assert_eq!(completed.event_type, "response.incomplete");
         assert_eq!(completed.data["response"]["status"], "incomplete");
@@ -4964,6 +5738,101 @@ mod tests {
         }
     }
 
+    fn signed_thinking_chunk(index: u32, text: &str, signature: &str) -> ChatChunk {
+        let mut chunk = reasoning_chunk(text);
+        chunk.delta.reasoning_blocks = vec![aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::thinking(
+                aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                    aisix_gateway::reasoning_state::Publisher::Claude,
+                    "pk",
+                ),
+                text.into(),
+                Some(signature.into()),
+            ),
+        }];
+        chunk
+    }
+
+    fn envelope_items(item: &Value) -> Vec<aisix_gateway::reasoning_state::ReasoningItem> {
+        item["encrypted_content"]
+            .as_str()
+            .and_then(|v| TurnState::open(v, &test_key()))
+            .map(|s| s.items)
+            .unwrap_or_default()
+    }
+
+    /// Reasoning that resumes after the answer's text carries its own state
+    /// on its own item; the first item keeps the state that preceded the
+    /// text, each item ahead of the text it led to.
+    #[test]
+    fn streaming_state_after_text_rides_the_later_reasoning_item() {
+        let mut enc = ResponsesSseEncoder::new("resp_1", "m", 1, no_custom_tools())
+            .with_provider_key("pk")
+            .with_envelope_key(Some(test_key()));
+        let mut all = enc.next_events(&signed_thinking_chunk(0, "first", "S1"));
+        all.extend(enc.next_events(&content_chunk("text one")));
+        all.extend(enc.next_events(&signed_thinking_chunk(1, "second", "S2")));
+        all.extend(enc.next_events(&content_chunk("text two")));
+        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::default()))));
+        let done: Vec<&Value> = all
+            .iter()
+            .filter(|e| e.event_type == "response.output_item.done")
+            .map(|e| &e.data["item"])
+            .collect();
+        let kinds: Vec<&str> = done.iter().map(|i| i["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["reasoning", "message", "reasoning", "message"]);
+        let texts = |item: &Value| -> Vec<String> {
+            envelope_items(item)
+                .into_iter()
+                .map(|i| match i.block {
+                    aisix_gateway::reasoning_state::ReasoningBlock::Thinking { text, .. } => text,
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        assert_eq!(texts(done[0]), ["first"]);
+        assert_eq!(texts(done[2]), ["second"]);
+    }
+
+    /// Fields an upstream writes on every message whatever it returned
+    /// (`refusal: null`, `annotations: []`) are not state: an answer that
+    /// carries nothing else gets no reasoning item.
+    #[test]
+    fn empty_message_fields_are_not_state() {
+        let mut resp = chat_response_with(Some("hi"), None, FinishReason::Stop);
+        resp.message.extra.insert("refusal".into(), Value::Null);
+        resp.message.extra.insert("annotations".into(), json!([]));
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
+        assert!(out["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["type"] != "reasoning"));
+        resp.message
+            .extra
+            .insert("reasoning_details".into(), json!([{"k": 1}]));
+        let out = super::chat_response_to_responses_json(
+            &resp,
+            "m",
+            1,
+            &no_custom_tools(),
+            "pk",
+            Some(&test_key()),
+        );
+        assert!(out["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(PREFIX_FOR_TEST));
+    }
+
     fn finish_chunk(usage: Option<UsageStats>) -> ChatChunk {
         ChatChunk {
             choice_index: 0,
@@ -4986,7 +5855,7 @@ mod tests {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let mut all = enc.next_events(&reasoning_chunk("think"));
         all.extend(enc.next_events(&reasoning_chunk("ing")));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(4, 6)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(4, 6)))));
         assert_eq!(
             types_of(&all),
             vec![
@@ -5052,7 +5921,7 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(1, 2)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(1, 2)))));
         assert_eq!(
             types_of(&all),
             vec![
@@ -5098,7 +5967,7 @@ mod tests {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let mut all = enc.next_events(&content_chunk("first"));
         all.extend(enc.next_events(&reasoning_chunk("second thoughts")));
-        all.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(1, 1)))));
+        all.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(1, 1)))));
         let reasoning_added: Vec<&ResponsesSseEvent> = all
             .iter()
             .filter(|e| {
@@ -5160,6 +6029,18 @@ mod tests {
         let (text, tool_calls) = enc.assembled_assistant_message();
         assert_eq!(text, "visible");
         assert!(tool_calls.is_empty());
+    }
+
+    /// Text closed by reasoning and the text after it are two message
+    /// items: read apart, so their edges never form a match.
+    #[test]
+    fn assembled_assistant_message_keeps_message_items_apart() {
+        let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
+        let _ = enc.next_events(&content_chunk("do_foo"));
+        let _ = enc.next_events(&reasoning_chunk("thinking"));
+        let _ = enc.next_events(&content_chunk("bar_x"));
+        let (text, _) = enc.assembled_assistant_message();
+        assert_eq!(text, "do_foo\nbar_x");
     }
 
     /// A stream whose upstream never sent a usage frame must report the
@@ -5599,22 +6480,25 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         });
-        events.extend(enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "m".into(),
-            delta: ChatDelta {
-                tool_calls: Some(vec![
-                    json!({"index": 0, "function": {"arguments": "\"x\"}"}}),
-                ]),
-                ..Default::default()
+        events.extend(finish(
+            &mut enc,
+            &ChatChunk {
+                choice_index: 0,
+                logprobs: None,
+                id: "c".into(),
+                model: "m".into(),
+                delta: ChatDelta {
+                    tool_calls: Some(vec![
+                        json!({"index": 0, "function": {"arguments": "\"x\"}"}}),
+                    ]),
+                    ..Default::default()
+                },
+                finish_reason: Some(FinishReason::ToolCalls),
+                usage: Some(UsageStats::new(3, 2)),
+                service_tier: None,
+                accounting_usage: None,
             },
-            finish_reason: Some(FinishReason::ToolCalls),
-            usage: Some(UsageStats::new(3, 2)),
-            service_tier: None,
-            accounting_usage: None,
-        }));
+        ));
         let item_of = |t: &str| {
             events
                 .iter()
@@ -5762,7 +6646,7 @@ mod tests {
             let mut first = content_chunk("hi");
             first.service_tier = tier;
             let mut events = enc.next_events(&first);
-            events.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(3, 1)))));
+            events.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(3, 1)))));
             events
                 .iter()
                 .filter_map(|e| e.data.get("response"))
@@ -5791,7 +6675,7 @@ mod tests {
             ResponsesReplyContext::from_request(&json!({"instructions": "sys"})),
         );
         let mut events = enc.next_events(&content_chunk("hi"));
-        events.extend(enc.next_events(&finish_chunk(Some(UsageStats::new(3, 1)))));
+        events.extend(finish(&mut enc, &finish_chunk(Some(UsageStats::new(3, 1)))));
         let lifecycle: Vec<&ResponsesSseEvent> = events
             .iter()
             .filter(|e| e.data.get("response").is_some())
@@ -5942,6 +6826,46 @@ mod tests {
         assert_eq!(names.last(), Some(&"response.completed"));
         assert!(!names.contains(&"error"));
         assert!(comp.reached_end);
+    }
+
+    /// Every way the upstream can fail while the terminal event waits for the
+    /// trailing usage frame completes the response, on the usage reported so
+    /// far.
+    #[tokio::test]
+    async fn a_failure_after_the_finish_reason_keeps_the_usage_reported_so_far() {
+        use aisix_gateway::{BridgeError, UpstreamWire};
+        for failure in [
+            BridgeError::Transport("unexpected EOF".into()),
+            BridgeError::Timeout {
+                elapsed_ms: 1,
+                cause: String::new(),
+            },
+            BridgeError::UpstreamDecode("not a chunk".into()),
+            BridgeError::UpstreamInBand {
+                status: Some(502),
+                message: "overloaded".into(),
+                parsed: None,
+                wire: UpstreamWire::OpenAI,
+            },
+        ] {
+            let (events, comp) = relay(vec![
+                Ok(content_chunk("whole answer")),
+                Ok(finish_chunk(Some(UsageStats::new(4823, 8)))),
+                Err(failure),
+            ])
+            .await;
+            let names = event_names(&events);
+            assert_eq!(
+                names.iter().filter(|n| **n == "response.completed").count(),
+                1
+            );
+            assert!(!names.contains(&"error"));
+            let usage = &events.last().unwrap().1["response"]["usage"];
+            assert_eq!(usage["input_tokens"], 4823);
+            assert_eq!(usage["output_tokens"], 8);
+            assert!(comp.reached_end && comp.failure.is_none());
+            assert_eq!((comp.prompt_tokens, comp.completion_tokens), (4823, 8));
+        }
     }
 
     /// The same drop BEFORE the finish reason is a failure: the flat error
@@ -6276,10 +7200,13 @@ mod tests {
                 "function": {"name": "tool_search", "arguments": "{\"query\""}}),
             None,
         ));
-        all.extend(enc.next_events(&tool_chunk(
-            json!({"index": 0, "function": {"arguments": ":\"docs\"}"}}),
-            Some(FinishReason::ToolCalls),
-        )));
+        all.extend(finish(
+            &mut enc,
+            &tool_chunk(
+                json!({"index": 0, "function": {"arguments": ":\"docs\"}"}}),
+                Some(FinishReason::ToolCalls),
+            ),
+        ));
         assert_eq!(
             types_of(&all),
             [

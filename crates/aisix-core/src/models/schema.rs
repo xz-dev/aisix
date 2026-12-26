@@ -73,6 +73,7 @@ pub struct Schemas {
     pub budget: Validator,
     pub budget_policy: Validator,
     pub usage_accounting: Validator,
+    pub id_signing_key: Validator,
 }
 
 pub static SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::compile(true)));
@@ -86,7 +87,7 @@ pub static LENIENT_SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::
 /// [`resource_root_schema`] takes. The published schema files and the
 /// validator sets are built from this list, so a new resource cannot reach
 /// one without reaching the other.
-pub const RESOURCES: [&str; 21] = [
+pub const RESOURCES: [&str; 22] = [
     "model",
     "api_key",
     "provider_key",
@@ -108,6 +109,7 @@ pub const RESOURCES: [&str; 21] = [
     "budget",
     "budget_policy",
     "usage_accounting",
+    "id_signing_key",
 ];
 
 /// Whether a resource's write contract closes unknown top-level fields.
@@ -151,6 +153,7 @@ pub fn resource_root_schema(resource: &str, strict: bool) -> Value {
         "budget" => budget_root_schema(strict),
         "budget_policy" => budget_policy_root_schema(),
         "usage_accounting" => usage_accounting_root_schema(strict),
+        "id_signing_key" => id_signing_key_root_schema(),
         other => panic!("unknown resource {other:?}"),
     };
     if strict {
@@ -192,6 +195,7 @@ impl Schemas {
             budget: build("budget"),
             budget_policy: build("budget_policy"),
             usage_accounting: build("usage_accounting"),
+            id_signing_key: build("id_signing_key"),
         }
     }
 }
@@ -825,6 +829,14 @@ pub fn validate_usage_accounting_lenient(value: &Value) -> Result<(), SchemaErro
     validate(&LENIENT_SCHEMAS.usage_accounting, value)
 }
 
+pub fn validate_id_signing_key(value: &Value) -> Result<(), SchemaError> {
+    validate(&SCHEMAS.id_signing_key, value)
+}
+
+pub fn validate_id_signing_key_lenient(value: &Value) -> Result<(), SchemaError> {
+    validate(&LENIENT_SCHEMAS.id_signing_key, value)
+}
+
 pub fn validate_observability_exporter_lenient(value: &Value) -> Result<(), SchemaError> {
     validate(&LENIENT_SCHEMAS.observability_exporter, value)?;
     validate_exporter_sse_debug(value)
@@ -1425,6 +1437,10 @@ pub fn provider_key_root_schema(strict: bool) -> Value {
         .and_then(Value::as_object_mut)
         .expect("resolve_addresses declares its item schema")
         .insert("pattern".to_string(), json!("^[0-9A-Fa-f:.]+$"));
+    // The default is omitted when serializing the resource.
+    schema
+        .pointer_mut("/definitions/RequestOverrides/properties/drop_params")
+        .expect("provider_key schema declares request.drop_params")["default"] = json!([]);
     schema
 }
 
@@ -1816,17 +1832,7 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
             defs,
             "PiiDetectorConfig",
             "type",
-            json!([
-                "email",
-                "china_mobile",
-                "china_id_card",
-                "bank_card",
-                "us_ssn",
-                "ip_address",
-                "api_key",
-                "jwt",
-                "private_key"
-            ]),
+            json!(crate::models::pii_detectors::builtin_detector_ids().collect::<Vec<_>>()),
         );
         set_definition_property_enum(
             defs,
@@ -1965,6 +1971,11 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                 }
                 "pii" => {
                     set_property_enum(b, "default_action", json!(["mask", "block"]));
+                    set_property_enum(
+                        b,
+                        "stream_processing_mode",
+                        json!(["window", "buffer_full"]),
+                    );
                 }
                 "openai_moderation" => {
                     set_property_additional_properties_description(
@@ -2413,6 +2424,13 @@ pub fn usage_accounting_root_schema(strict: bool) -> Value {
         require_property(&mut schema, "exclude_estimated_usage");
     }
     schema
+}
+
+/// Canonical JSON Schema for the `id_signing_key` resource, derived from
+/// the [`IdSigningKey`](crate::models::IdSigningKey) struct. `secret` is
+/// required on both sets: a row without one cannot sign anything.
+pub fn id_signing_key_root_schema() -> Value {
+    struct_root_schema::<crate::models::IdSigningKey>(false)
 }
 
 /// Canonical JSON Schema for the `team` resource, derived from the
@@ -5625,6 +5643,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provider_key_accepts_chat_completions_settings() {
+        for entry in [
+            json!({}),
+            json!({"enabled": true, "base": ""}),
+            json!({"enabled": false, "base": "https://chat.example/v2"}),
+        ] {
+            let row =
+                json!({"display_name":"dual", "api_key":"k", "apis":{"chat_completions":entry}});
+            validate_provider_key(&row).unwrap();
+            validate_provider_key_lenient(&row).unwrap();
+        }
+    }
+
     /// The surface key set is closed on the write path, so a typo (or a
     /// surface this release does not serve) fails loudly rather than
     /// sitting in the document doing nothing.
@@ -5732,9 +5764,7 @@ mod tests {
             "display_name": "deepseek-prod",
             "api_key": "sk-x",
             "response": {
-                "stream_done_marker":     "required",
                 "content_list_to_string": false,
-                "error_envelope":         "openai",
                 "reasoning_field":        "delta.reasoning_content"
             }
         });
@@ -5775,13 +5805,22 @@ mod tests {
     }
 
     #[test]
-    fn provider_key_response_rejects_unknown_stream_done_marker() {
-        let v = json!({
-            "display_name": "x",
-            "api_key": "k",
-            "response": { "stream_done_marker": "maybe" }
-        });
-        assert!(validate_provider_key(&v).is_err());
+    fn provider_key_drop_params_takes_dot_separated_key_paths() {
+        let with = |paths: Value| json!({ "display_name": "x", "api_key": "k", "request": { "drop_params": paths } });
+        let ok = with(json!(["output_config.effort", "top_k", "top_k"]));
+        validate_provider_key(&ok).unwrap();
+        validate_provider_key_lenient(&ok).unwrap();
+        for bad in ["", ".effort", "output_config.", "output_config..effort"] {
+            let doc = with(json!([bad]));
+            assert!(
+                validate_provider_key(&doc).is_err(),
+                "strict accepted {bad:?}"
+            );
+            assert!(
+                validate_provider_key_lenient(&doc).is_err(),
+                "lenient accepted {bad:?}"
+            );
+        }
     }
 
     #[test]

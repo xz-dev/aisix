@@ -54,6 +54,11 @@ pub struct SseFrameTooLarge {
     pub limit: usize,
 }
 
+/// The offset of the first line terminator byte in `bytes`.
+pub(crate) fn line_end(bytes: &[u8]) -> Option<usize> {
+    memchr::memchr2(b'\r', b'\n', bytes)
+}
+
 /// Scan `buf` from `from` for the blank line that ends a frame. Returns
 /// `(blank_start, frame_end)`: where that blank line begins, and the offset
 /// just past it.
@@ -73,7 +78,7 @@ fn scan(buf: &[u8], from: usize) -> Option<(usize, usize)> {
         }
         Some(_) => false,
     };
-    while let Some(off) = buf[i..].iter().position(|&b| b == b'\r' || b == b'\n') {
+    while let Some(off) = line_end(&buf[i..]) {
         let at = i + off;
         if off > 0 {
             at_line_start = false;
@@ -142,7 +147,7 @@ impl FrameBoundary {
                 return Some(from);
             }
         }
-        while let Some(at) = bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n') {
+        while let Some(at) = line_end(&bytes[from..]) {
             let blank = self.line_start && at == 0;
             self.line_start = true;
             from += at + 1;
@@ -175,10 +180,14 @@ impl FrameBoundary {
 #[derive(Debug)]
 pub struct SseFrameSplitter {
     buf: Vec<u8>,
-    /// Bytes of `buf` already scanned without finding a frame end.
+    /// Bytes at the front of `buf` already taken as frames. Dropping them
+    /// waits until no complete frame is left, so splitting a chunk of many
+    /// frames moves its unconsumed tail once rather than once per frame.
+    start: usize,
+    /// Bytes of `buf[start..]` already scanned without finding a frame end.
     scanned: usize,
-    /// The last frame ended on a `\r` that was the last buffered byte, so a
-    /// `\n` arriving next is the rest of that `\r\n`, not a blank line.
+    /// The last frame ended on a `\r` at the end of a chunk. Stays set
+    /// while its optional `\n` is the first buffered byte of the next frame.
     after_cr: bool,
     max_frame_bytes: usize,
 }
@@ -187,6 +196,7 @@ impl SseFrameSplitter {
     pub fn new(max_frame_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
+            start: 0,
             scanned: 0,
             after_cr: false,
             max_frame_bytes,
@@ -194,6 +204,7 @@ impl SseFrameSplitter {
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
+        self.compact();
         self.buf.extend_from_slice(chunk);
     }
 
@@ -202,20 +213,21 @@ impl SseFrameSplitter {
     /// once the incomplete frame has outgrown the bound. The bytes stay
     /// buffered either way — [`Self::take_rest`] hands them over.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, SseFrameTooLarge> {
-        if self.after_cr && !self.buf.is_empty() {
-            self.after_cr = false;
-            if self.buf[0] == b'\n' && self.scanned == 0 {
-                self.scanned = 1;
-            }
+        let pending = &self.buf[self.start..];
+        if self.after_cr && self.scanned == 0 && !pending.is_empty() {
+            self.after_cr = pending[0] == b'\n';
+            self.scanned = usize::from(self.after_cr);
         }
-        match scan(&self.buf, self.scanned) {
+        match scan(pending, self.scanned) {
             Some((_, end)) => {
-                let frame: Vec<u8> = self.buf.drain(..end).collect();
+                let frame = pending[..end].to_vec();
+                self.start += end;
                 self.scanned = 0;
-                self.after_cr = self.buf.is_empty() && frame.last() == Some(&b'\r');
+                self.after_cr = self.start == self.buf.len() && frame.last() == Some(&b'\r');
                 Ok(Some(frame))
             }
             None => {
+                self.compact();
                 self.scanned = self.buf.len();
                 if self.buf.len() > self.max_frame_bytes {
                     return Err(SseFrameTooLarge {
@@ -227,14 +239,29 @@ impl SseFrameSplitter {
         }
     }
 
-    /// The buffered bytes of the incomplete frame.
+    /// Drop the bytes already taken as frames.
+    fn compact(&mut self) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    /// Whether nothing of a frame is buffered.
+    pub fn at_frame_boundary(&self) -> bool {
+        let pending = self.buffered();
+        pending.is_empty() || (self.after_cr && pending == b"\n")
+    }
+
+    /// Raw buffered bytes, including any retained LF from the previous delimiter.
     pub fn buffered(&self) -> &[u8] {
-        &self.buf
+        &self.buf[self.start..]
     }
 
     /// Take the buffered bytes — the unterminated tail at end-of-stream, or
     /// an oversized frame a caller releases rather than refuses.
     pub fn take_rest(&mut self) -> Vec<u8> {
+        self.compact();
         self.scanned = 0;
         self.after_cr = false;
         std::mem::take(&mut self.buf)
@@ -264,10 +291,7 @@ pub fn lines(frame: &[u8]) -> impl Iterator<Item = SseLine> + '_ {
             return None;
         }
         let start = pos;
-        let (end, term_end) = match frame[start..]
-            .iter()
-            .position(|&b| b == b'\r' || b == b'\n')
-        {
+        let (end, term_end) = match line_end(&frame[start..]) {
             Some(off) => {
                 let end = start + off;
                 let len = if frame[end] == b'\r' && frame.get(end + 1) == Some(&b'\n') {
@@ -295,7 +319,7 @@ pub fn parse_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
     if line.is_empty() || line[0] == b':' {
         return None;
     }
-    match line.iter().position(|&b| b == b':') {
+    match memchr::memchr(b':', line) {
         Some(colon) => {
             let value = &line[colon + 1..];
             Some((&line[..colon], value.strip_prefix(b" ").unwrap_or(value)))
@@ -405,6 +429,10 @@ impl SseDecoder {
         }
     }
 
+    pub(crate) fn at_frame_boundary(&self) -> bool {
+        self.overflow.is_none() && self.frames.at_frame_boundary()
+    }
+
     /// Feed a chunk of bytes. Returns every event this feed completed, or
     /// the error that ends the stream: a frame outgrew the bound. Events
     /// completed ahead of the oversized frame are returned first, and the
@@ -442,7 +470,9 @@ impl SseDecoder {
     }
 }
 
-fn decode_event(frame: &[u8]) -> Option<SseEvent> {
+/// The event one complete frame carries, as [`SseDecoder`] reads it:
+/// `None` for a frame with no `data`, or only empty `data`.
+pub fn decode_event(frame: &[u8]) -> Option<SseEvent> {
     let data = parse_frame(frame).data?;
     if data.is_empty() {
         return None;
@@ -528,6 +558,24 @@ mod tests {
                 SseEvent::Data(r#"{"y":2}"#.into()),
             ],
         );
+    }
+
+    #[test]
+    fn retained_delimiter_lf_leaves_the_decoder_at_a_frame_boundary() {
+        let mut decoder = SseDecoder::new();
+        assert_eq!(
+            decoder.feed(b"data: complete\r\n\r".as_slice()).unwrap(),
+            vec![SseEvent::Data("complete".into())]
+        );
+        assert!(decoder.at_frame_boundary());
+        assert!(decoder.feed(b"\n".as_slice()).unwrap().is_empty());
+        assert_eq!(decoder.frames.buffered(), b"\n");
+        assert!(decoder.at_frame_boundary());
+        assert!(decoder
+            .feed(b"data: partial".as_slice())
+            .unwrap()
+            .is_empty());
+        assert!(!decoder.at_frame_boundary());
     }
 
     #[test]
@@ -887,6 +935,136 @@ mod tests {
             d.feed(&b"data: 0123456789abc"[..]),
             Err(SseFrameTooLarge { limit: 16 })
         );
+    }
+
+    /// A chunk of many frames comes out frame by frame, and a caller that
+    /// stops partway still finds every unread byte in `buffered` and
+    /// `take_rest`, in order.
+    #[test]
+    fn many_frames_in_one_push_and_take_rest_after_partial_consumption() {
+        let raw: Vec<u8> = (0..50)
+            .flat_map(|i| format!("data: {i}\n\n").into_bytes())
+            .chain(b"data: tail".iter().copied())
+            .collect();
+        let mut s = SseFrameSplitter::new(MAX_SSE_FRAME_BYTES);
+        s.push(&raw);
+        let mut taken = Vec::new();
+        for i in 0..20 {
+            let f = s.next_frame().unwrap().expect("a complete frame");
+            assert_eq!(f, format!("data: {i}\n\n").into_bytes());
+            taken.extend(f);
+        }
+        assert_eq!(s.buffered(), &raw[taken.len()..]);
+        assert!(!s.at_frame_boundary());
+        assert_eq!(s.take_rest(), &raw[taken.len()..]);
+        assert!(s.buffered().is_empty());
+        assert!(s.at_frame_boundary());
+        assert_eq!(s.next_frame(), Ok(None));
+    }
+
+    /// Pushing while earlier frames are still unread keeps every byte in
+    /// order, and a frame split across those pushes is reassembled.
+    #[test]
+    fn frames_split_across_pushes_with_unread_frames_buffered() {
+        let mut s = SseFrameSplitter::new(MAX_SSE_FRAME_BYTES);
+        s.push(b"data: 1\n\ndata: 2\n\ndata: 3");
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: 1\n\n"[..])
+        );
+        s.push(b"4\n");
+        assert_eq!(s.buffered(), b"data: 2\n\ndata: 34\n");
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: 2\n\n"[..])
+        );
+        assert_eq!(s.next_frame(), Ok(None));
+        s.push(b"\ndata: 5\n\n");
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: 34\n\n"[..])
+        );
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: 5\n\n"[..])
+        );
+        assert_eq!(s.next_frame(), Ok(None));
+        assert!(s.at_frame_boundary());
+    }
+
+    /// A frame whose `\r` blank line ends the buffer after other frames in
+    /// the same chunk still owns the `\n` that arrives next; one whose `\r`
+    /// is followed by more bytes does not.
+    #[test]
+    fn a_cr_ended_frame_after_others_in_the_chunk_keeps_its_lf() {
+        let mut s = SseFrameSplitter::new(MAX_SSE_FRAME_BYTES);
+        s.push(b"data: a\n\ndata: b\r\n\r");
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: a\n\n"[..])
+        );
+        assert_eq!(
+            s.next_frame().unwrap().as_deref(),
+            Some(&b"data: b\r\n\r"[..])
+        );
+        assert_eq!(s.next_frame(), Ok(None));
+        s.push(b"\n");
+        assert!(s.at_frame_boundary());
+        s.push(b"data: c\r\n\r\n");
+        let f = s.next_frame().unwrap().expect("a complete frame");
+        assert_eq!(f, b"\ndata: c\r\n\r\n");
+        assert_eq!(data_of(&f).as_deref(), Some(&b"c"[..]));
+
+        let (frames, rest) = split_all(&[b"data: a\r\rdata: b\r\r", b"\ndata: c\n\n"]);
+        assert!(rest.is_empty());
+        assert_eq!(
+            frames,
+            vec![
+                b"data: a\r\r".to_vec(),
+                b"data: b\r\r".to_vec(),
+                b"\ndata: c\n\n".to_vec()
+            ]
+        );
+    }
+
+    /// The bound applies to the unfinished frame alone, never to frames
+    /// already taken from the same chunk.
+    #[test]
+    fn the_bound_counts_only_the_unfinished_frame() {
+        let mut s = SseFrameSplitter::new(16);
+        s.push(b"data: 0123456789\n\ndata: 0123456789\n\ndata: 012345678");
+        assert!(s.next_frame().unwrap().is_some());
+        assert!(s.next_frame().unwrap().is_some());
+        assert_eq!(s.next_frame(), Ok(None));
+        assert_eq!(s.buffered(), b"data: 012345678");
+        s.push(b"9a");
+        assert_eq!(s.next_frame(), Err(SseFrameTooLarge { limit: 16 }));
+        assert_eq!(s.take_rest(), b"data: 0123456789a");
+    }
+
+    /// Splitting is linear in the bytes pushed. A splitter that shifted the
+    /// remaining buffer down for every frame it took would move ~n²/2
+    /// bytes here — terabytes, many minutes of work — where a linear one
+    /// needs about a second even unoptimised.
+    #[test]
+    fn splitting_one_large_chunk_is_linear() {
+        let frame = b"data: {\"delta\":\"ab\"}\n\n";
+        let count = 1_000_000;
+        let raw = frame.repeat(count);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = SseFrameSplitter::new(MAX_SSE_FRAME_BYTES);
+            s.push(&raw);
+            let mut n = 0;
+            while s.next_frame().unwrap().is_some() {
+                n += 1;
+            }
+            let _ = tx.send(n);
+        });
+        let n = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("splitting a large chunk did not finish in linear time");
+        assert_eq!(n, count);
     }
 
     /// Events completed in the same chunk as an oversized tail are returned

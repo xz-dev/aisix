@@ -314,7 +314,7 @@
           "type": "string"
         },
         "type": {
-          "description": "Built-in detector to enable for this PII guardrail entry.",
+          "description": "Built-in detector to enable for this PII guardrail entry.\n\n`api_key` matches every credential format that a `secret_*` detector matches, plus API keys with an `sk-` prefix and no service-specific marker. Text that more than one enabled detector matches is masked once and counted under the first of them in this order: the `secret_*` detectors before `api_key`, and otherwise the order of `detectors`.\n\nSeveral detectors match a value only near a keyword that names it, within a few characters before or after the value: `de_tax_id`, `nl_bsn`, `au_tfn`, `ca_sin`, `ca_ohip`, `ca_on_drivers_licence`, `ca_immigration_doc`, `ca_bank_account`, `sg_bank_account`, `passport_number`, `eu_vat_id` in its generic form, `india_aadhaar` written as 12 digits without separators, and the postal-code detectors. `us_ssn_no_dash` matches any nine-digit number outside the ranges never issued as a Social Security number.",
           "enum": [
             "email",
             "china_mobile",
@@ -322,9 +322,118 @@
             "bank_card",
             "us_ssn",
             "ip_address",
-            "api_key",
             "jwt",
-            "private_key"
+            "private_key",
+            "iban",
+            "us_itin",
+            "us_ssn_no_dash",
+            "uk_nino",
+            "eu_vat_id",
+            "de_tax_id",
+            "phone_number",
+            "india_pan",
+            "india_aadhaar",
+            "nl_bsn",
+            "br_cpf",
+            "br_cnpj",
+            "br_rg",
+            "au_tfn",
+            "au_abn",
+            "au_medicare",
+            "fr_nir",
+            "uae_emirates_id",
+            "sg_nric",
+            "ca_sin",
+            "ca_ohip",
+            "ca_on_drivers_licence",
+            "passport_number",
+            "sg_bank_account",
+            "ca_bank_account",
+            "ca_immigration_doc",
+            "fr_postal_code",
+            "sg_postal_code",
+            "ca_postal_code",
+            "api_key",
+            "secret_1password_secret_key",
+            "secret_1password_service_account_token",
+            "secret_adobe_client_secret",
+            "secret_age_secret_key",
+            "secret_airtable_token",
+            "secret_alibaba_access_key_id",
+            "secret_anthropic_api_key",
+            "secret_artifactory_token",
+            "secret_atlassian_api_token",
+            "secret_authress_access_key",
+            "secret_aws_access_key_id",
+            "secret_aws_bedrock_api_key",
+            "secret_azure_ad_client_secret",
+            "secret_brevo_api_key",
+            "secret_clickhouse_api_secret",
+            "secret_clojars_token",
+            "secret_cloudflare_origin_ca_key",
+            "secret_database_connection_string",
+            "secret_databricks_token",
+            "secret_defined_networking_token",
+            "secret_digitalocean_token",
+            "secret_doppler_token",
+            "secret_duffel_token",
+            "secret_dynatrace_token",
+            "secret_easypost_api_key",
+            "secret_facebook_access_token",
+            "secret_flutterwave_key",
+            "secret_flyio_token",
+            "secret_frameio_token",
+            "secret_github_token",
+            "secret_gitlab_token",
+            "secret_google_api_key",
+            "secret_google_oauth_client_secret",
+            "secret_grafana_token",
+            "secret_harness_token",
+            "secret_hashicorp_terraform_token",
+            "secret_hashicorp_vault_token",
+            "secret_heroku_api_key",
+            "secret_huggingface_token",
+            "secret_infracost_token",
+            "secret_intra42_client_secret",
+            "secret_langfuse_api_key",
+            "secret_linear_api_key",
+            "secret_mapbox_token",
+            "secret_maxmind_license_key",
+            "secret_microsoft_teams_webhook_url",
+            "secret_new_relic_api_key",
+            "secret_notion_token",
+            "secret_npm_token",
+            "secret_octopus_deploy_api_key",
+            "secret_openai_api_key",
+            "secret_openrouter_api_key",
+            "secret_openshift_token",
+            "secret_perplexity_api_key",
+            "secret_planetscale_token",
+            "secret_plaid_access_token",
+            "secret_postman_api_key",
+            "secret_prefect_token",
+            "secret_pulumi_token",
+            "secret_pypi_token",
+            "secret_readme_api_key",
+            "secret_rubygems_token",
+            "secret_scalingo_token",
+            "secret_sendgrid_api_key",
+            "secret_sentry_token",
+            "secret_settlemint_token",
+            "secret_shippo_token",
+            "secret_shopify_token",
+            "secret_sidekiq_credential_url",
+            "secret_slack_token",
+            "secret_slack_webhook_url",
+            "secret_sonarqube_token",
+            "secret_sourcegraph_token",
+            "secret_square_token",
+            "secret_stripe_api_key",
+            "secret_twilio_api_key",
+            "secret_twitter_bearer_token",
+            "secret_typeform_token",
+            "secret_yandex_api_key",
+            "secret_yandex_iam_token"
           ],
           "minLength": 1,
           "type": "string"
@@ -547,7 +656,7 @@
       "description": "Azure AI Content Safety Prompt Shield. Detects jailbreak and indirect injection attacks via the `/contentsafety/text:shieldPrompt` API.",
       "properties": {
         "api_key": {
-          "description": "Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "Azure subscription key sent with the `Ocp-Apim-Subscription-Key` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -732,7 +841,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies: in `buffer_full` mode, and in `window` mode wherever output is held whole (the whole stream on `/v1/messages` and `/v1/responses`, and tool-call arguments on `/v1/chat/completions`) and no output guardrail in the chain uses `buffer_full`, whose rows alone then set the cap. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the whole response, which is held until it is scanned. In `window` mode it caps the tool calls' names and arguments, which are kept to the end of the response so that every window scan reads them, and, when a `pii` row or an `aliyun_ai_guardrail` or `custom` row (both can mask) in `window` mode also applies, everything the relay still holds: text not yet released, including text still waiting for a window scan, and the tool calls, which are then held until the response ends. Text held only for rows that block is otherwise not capped: each such row scans its own `window_size`, and the text goes out once every row has scanned it. The exception is while a tool call's arguments are still streaming (they do not parse yet): the output behind such a call waits for it to complete, and everything held then counts against the cap, less the held arguments of the calls still streaming, which the cap on tool calls bounds. On a passthrough route the cap applies to everything held, in either mode. One cap applies per request, taken from the output guardrails that can block or mask (a row with `enforcement_mode: monitor` sets none): when any of them holds the whole response — a row in `buffer_full` mode, or a kind that always does (`lakera`, `presidio`, `semantic`, and, at a fixed 262,144 bytes and always fail-closed, `keyword`, `bedrock`, `azure_content_safety` and `openai_moderation`) — the smallest `max_buffer_bytes` among those rows applies and the `window` rows' caps do not; otherwise the smallest among the `window` rows applies. Past the cap the response is refused, unless every one of those rows sets `on_buffer_exceeded` to `fail_open`; then what is held and the rest of the response go out with no further output scan and unmasked — except in `window` mode with only blocking rows, outside passthrough routes, where the tool calls already complete and the tool calls' names and arguments within the cap are scanned at once, text is still scanned by window, and only the names and arguments past the cap go out unscanned (a call cut off there is treated as read; its later pieces go out as they arrive, behind any text still waiting for its window scan). Counts the assistant text, tool calls and reasoning that are held; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -839,7 +948,7 @@
           "type": "string"
         },
         "access_key_secret": {
-          "description": "Aliyun AccessKey secret. Decrypted before projection. Plaintext is held in memory only and is not logged. Used to sign the request.",
+          "description": "Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged. Used to sign the request.",
           "minLength": 1,
           "type": "string"
         },
@@ -901,7 +1010,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies: in `buffer_full` mode, and in `window` mode wherever output is held whole (the whole stream on `/v1/messages` and `/v1/responses`, and tool-call arguments on `/v1/chat/completions`) and no output guardrail in the chain uses `buffer_full`, whose rows alone then set the cap. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the whole response, which is held until it is scanned. In `window` mode it caps the tool calls' names and arguments, which are kept to the end of the response so that every window scan reads them, and, when a `pii` row or an `aliyun_ai_guardrail` or `custom` row (both can mask) in `window` mode also applies, everything the relay still holds: text not yet released, including text still waiting for a window scan, and the tool calls, which are then held until the response ends. Text held only for rows that block is otherwise not capped: each such row scans its own `window_size`, and the text goes out once every row has scanned it. The exception is while a tool call's arguments are still streaming (they do not parse yet): the output behind such a call waits for it to complete, and everything held then counts against the cap, less the held arguments of the calls still streaming, which the cap on tool calls bounds. On a passthrough route the cap applies to everything held, in either mode. One cap applies per request, taken from the output guardrails that can block or mask (a row with `enforcement_mode: monitor` sets none): when any of them holds the whole response — a row in `buffer_full` mode, or a kind that always does (`lakera`, `presidio`, `semantic`, and, at a fixed 262,144 bytes and always fail-closed, `keyword`, `bedrock`, `azure_content_safety` and `openai_moderation`) — the smallest `max_buffer_bytes` among those rows applies and the `window` rows' caps do not; otherwise the smallest among the `window` rows applies. Past the cap the response is refused, unless every one of those rows sets `on_buffer_exceeded` to `fail_open`; then what is held and the rest of the response go out with no further output scan and unmasked — except in `window` mode with only blocking rows, outside passthrough routes, where the tool calls already complete and the tool calls' names and arguments within the cap are scanned at once, text is still scanned by window, and only the names and arguments past the cap go out unscanned (a call cut off there is treated as read; its later pieces go out as they arrive, behind any text still waiting for its window scan). Counts the assistant text, tool calls and reasoning that are held; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -979,7 +1088,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "Aliyun AI Guardrails. Policy-driven moderation through the `MultiModalGuard` action: the verdict follows the policy configured in the provider's console. Content that policy marks for masking is released with the provider's desensitized text in place of the original, and blocked when no desensitized text is returned. Applies on input and/or output, including streaming output.",
+      "description": "Aliyun AI Guardrails. Policy-driven moderation through the `MultiModalGuard` action: the verdict follows the policy configured in the provider's console. Content that policy marks for masking is released with the provider's desensitized text in place of the original, and blocked when no desensitized text is returned. Where the call site cannot rewrite, it is released as it was and reported as `mask_unsupported`. Applies on input and/or output, including streaming output.",
       "properties": {
         "access_key_id": {
           "description": "Aliyun AccessKey ID.",
@@ -987,7 +1096,7 @@
           "type": "string"
         },
         "access_key_secret": {
-          "description": "Aliyun AccessKey secret. Decrypted before projection. Plaintext is held in memory only and is not logged. Used to sign the request.",
+          "description": "Aliyun AccessKey secret. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged. Used to sign the request.",
           "minLength": 1,
           "type": "string"
         },
@@ -1049,7 +1158,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies: in `buffer_full` mode, and in `window` mode wherever output is held whole (the whole stream on `/v1/messages` and `/v1/responses`, and tool-call arguments on `/v1/chat/completions`) and no output guardrail in the chain uses `buffer_full`, whose rows alone then set the cap. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the whole response, which is held until it is scanned. In `window` mode it caps everything the relay still holds: text not yet released, including text still waiting for a window scan (this row also holds the last `window_overlap_size` characters of each window until its next window has scanned them, so that its mask can still replace them), and the tool-call arguments, which are held until the response ends. On a passthrough route the cap applies to everything held, in either mode. One cap applies per request, taken from the output guardrails that can block or mask (a row with `enforcement_mode: monitor` sets none): when any of them holds the whole response — a row in `buffer_full` mode, or a kind that always does (`lakera`, `presidio`, `semantic`, and, at a fixed 262,144 bytes and always fail-closed, `keyword`, `bedrock`, `azure_content_safety` and `openai_moderation`) — the smallest `max_buffer_bytes` among those rows applies and the `window` rows' caps do not; otherwise the smallest among the `window` rows applies. Past the cap the response is refused, unless every one of those rows sets `on_buffer_exceeded` to `fail_open`; then what is held and the rest of the response go out with no further output scan and unmasked — except in `window` mode with only blocking rows, outside passthrough routes, where the tool calls already complete and the tool calls' names and arguments within the cap are scanned at once, text is still scanned by window, and only the names and arguments past the cap go out unscanned (a call cut off there is treated as read; its later pieces go out as they arrive, behind any text still waiting for its window scan). Counts the assistant text, tool calls and reasoning that are held; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1118,7 +1227,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "Built-in sensitive-data detection and redaction inside AISIX. Built-in detectors and custom regex patterns can mask matched spans or block traffic on input, output, or both, including buffered streaming output. Always available and does not call an external service.",
+      "description": "Built-in sensitive-data detection and redaction inside AISIX. Built-in detectors and custom regex patterns can mask matched spans or block traffic on input, output, or both, including streaming output. Always available and does not call an external service.",
       "properties": {
         "created_at": {
           "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
@@ -1197,7 +1306,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the whole response, which is held until it is scanned. In `window` mode it caps the text not yet released — text still waiting for its window scan, and the end of each window, held back and scanned again with the next one — and the tool-call arguments, which are held until the response ends. One cap applies per request, taken from the output guardrails that can block or mask (a row with `enforcement_mode: monitor` sets none): when any of them holds the whole response — a row in `buffer_full` mode, or a kind that always does (`lakera`, `presidio`, `semantic`, and, at a fixed 262,144 bytes and always fail-closed, `keyword`, `bedrock`, `azure_content_safety` and `openai_moderation`) — the smallest `max_buffer_bytes` among those rows applies and the `window` rows' caps do not; otherwise the smallest among the `window` rows applies. Past the cap the response is refused, unless every one of those rows sets `on_buffer_exceeded` to `fail_open`; then what is held and the rest of the response go out with no further output scan and unmasked — except in `window` mode with only blocking rows, outside passthrough routes, where the tool calls already complete and the tool calls' names and arguments within the cap are scanned at once, text is still scanned by window, and only the names and arguments past the cap go out unscanned (a call cut off there is treated as read; its later pieces go out as they arrive, behind any text still waiting for its window scan). Counts the assistant text, tool calls and reasoning that are held; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1211,6 +1320,29 @@
           "default": "fail_closed",
           "description": "Buffer-overflow policy for streamed output when the buffer cap is hit.",
           "type": "string"
+        },
+        "stream_processing_mode": {
+          "default": "window",
+          "description": "Streaming output mode. `window` releases a streamed response in windows as each scans clean, and holds back the end of each window that a detector could still match once more text arrives; `buffer_full` holds the whole response until it is scanned.",
+          "enum": [
+            "window",
+            "buffer_full"
+          ],
+          "type": "string"
+        },
+        "window_overlap_size": {
+          "default": 64,
+          "description": "Characters at the end of each window that are held back and scanned again with the next window in `window` mode, so a match split across windows is masked or blocked whole. A custom pattern whose match is longer than this can be released in part before it is complete.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "window_size": {
+          "default": 256,
+          "description": "Window size in characters for `window` mode.",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": "integer"
         }
       },
       "required": [
@@ -1223,7 +1355,7 @@
       "description": "Lakera Guard screening via `POST /v2/guard`. Prompt-injection, jailbreak, and content-policy detections block traffic. Detections that involve only PII mask spans using the returned offsets. Applies on input, output, or both, including buffered streaming output.",
       "properties": {
         "api_key": {
-          "description": "Lakera API key sent as a `Authorization: Bearer` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "Lakera API key sent as a `Authorization: Bearer` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -1285,7 +1417,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool calls; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1330,7 +1462,7 @@
       "description": "OpenAI Moderation API category screening via `POST /moderations`. Flagged content or configured category thresholds block traffic. This guardrail is detection-only and never rewrites content. Applies on input, output, or both, including buffered streaming output.",
       "properties": {
         "api_key": {
-          "description": "OpenAI API key sent as a `Authorization: Bearer` header. Decrypted before projection. Plaintext is held in memory only and is not logged.",
+          "description": "OpenAI API key sent as a `Authorization: Bearer` header. Delivered to the gateway decrypted. Plaintext is held in memory only and is not logged.",
           "minLength": 1,
           "type": "string"
         },
@@ -1520,7 +1652,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool calls; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1669,7 +1801,7 @@
           "type": "array"
         },
         "deny_threshold": {
-          "description": "Cosine-similarity threshold for `deny_examples`, in `[-1, 1]`. Lower it to block more. Required whenever `deny_examples` is non-empty.\n\nThere is no portable value. Cosine scores are not comparable across embedding models — the same pair of texts can fall on opposite sides of a fixed threshold depending on which model produced the vectors, and a threshold carried over from another model under-screens without any sign that it is doing so. Measure one against the model named in `embedding_model`, on your own traffic: a request that emits a usage event reports what it scored in `guardrail_scores`, including the requests this guardrail allowed. Not every surface can produce that sample. `/a2a`, `rerank`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos`, `/v1/audio/speech` and `/v1/messages/count_tokens` run the INPUT hook only, so an output-hook row scores nothing on them (audio transcription and translation do run both); `/a2a` also resolves no model and no MCP server, so only a row attached at the environment, API-key or team scope reaches it at all.",
+          "description": "Cosine-similarity threshold for `deny_examples`, in `[-1, 1]`. Lower it to block more. Required whenever `deny_examples` is non-empty.\n\nThere is no portable value. Cosine scores are not comparable across embedding models — the same pair of texts can fall on opposite sides of a fixed threshold depending on which model produced the vectors, and a threshold carried over from another model under-screens without any sign that it is doing so. Measure one against the model named in `embedding_model`, on your own traffic: a request that emits a usage event reports what it scored in `guardrail_scores`, including the requests this guardrail allowed. Not every surface can produce that sample. `rerank`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos`, `/v1/audio/speech` and the token-counting endpoints run the INPUT hook only, so an output-hook row scores nothing on them (audio transcription and translation do run both); `/a2a` resolves no model and no MCP server, so only a row attached at the environment, API-key or team scope reaches it at all.",
           "format": "float",
           "maximum": 1.0,
           "minimum": -1.0,
@@ -1736,7 +1868,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. Counts assistant text, reasoning, and tool calls; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1846,7 +1978,7 @@
         },
         "max_buffer_bytes": {
           "default": 262144,
-          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies: in `buffer_full` mode, and in `window` mode wherever output is held whole (the whole stream on `/v1/messages` and `/v1/responses`, and tool-call arguments on `/v1/chat/completions`) and no output guardrail in the chain uses `buffer_full`, whose rows alone then set the cap. Counts assistant text, reasoning, and tool-call arguments; SSE and JSON framing is not counted.",
+          "description": "Max bytes of model-generated content held back from a streamed response before `on_buffer_exceeded` applies. In `buffer_full` mode it caps the whole response, which is held until it is scanned. In `window` mode it caps everything the relay still holds: text not yet released, including text still waiting for a window scan (this row also holds the last `window_overlap_size` characters of each window until its next window has scanned them, so that its mask can still replace them), and the tool-call arguments, which are held until the response ends. On a passthrough route the cap applies to everything held, in either mode. One cap applies per request, taken from the output guardrails that can block or mask (a row with `enforcement_mode: monitor` sets none): when any of them holds the whole response — a row in `buffer_full` mode, or a kind that always does (`lakera`, `presidio`, `semantic`, and, at a fixed 262,144 bytes and always fail-closed, `keyword`, `bedrock`, `azure_content_safety` and `openai_moderation`) — the smallest `max_buffer_bytes` among those rows applies and the `window` rows' caps do not; otherwise the smallest among the `window` rows applies. Past the cap the response is refused, unless every one of those rows sets `on_buffer_exceeded` to `fail_open`; then what is held and the rest of the response go out with no further output scan and unmasked — except in `window` mode with only blocking rows, outside passthrough routes, where the tool calls already complete and the tool calls' names and arguments within the cap are scanned at once, text is still scanned by window, and only the names and arguments past the cap go out unscanned (a call cut off there is treated as read; its later pieces go out as they arrive, behind any text still waiting for its window scan). Counts the assistant text, tool calls and reasoning that are held; SSE and JSON framing is not counted. Wherever the cap applies, the raw bytes held, framing included, are bounded as well, at 128 times the cap (with extra room on some routes for frames that carry tool-call arguments or generated images), so that frames carrying little or no content cannot hold memory without limit; crossing that bound counts as crossing the cap.",
           "format": "uint64",
           "minimum": 1.0,
           "type": "integer"
@@ -1888,7 +2020,7 @@
             "description": "Value the script reads as ctx.secrets under this name.",
             "type": "string"
           },
-          "description": "Values the script reads as `ctx.secrets.<NAME>`, for credentials the screening service requires. Stored encrypted and decrypted before projection; plaintext is held in memory only and is never logged.",
+          "description": "Values the script reads as `ctx.secrets.<NAME>`, for credentials the screening service requires. Stored encrypted and delivered to the gateway decrypted; plaintext is held in memory only and is never logged.",
           "type": "object"
         },
         "stream_processing_mode": {

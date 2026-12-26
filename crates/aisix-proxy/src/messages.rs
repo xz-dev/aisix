@@ -58,9 +58,9 @@ use uuid::Uuid;
 use crate::attempt::RecordsStreamRefusal;
 use crate::attempt::{
     attempt_error_from_proxy, attempt_reached_upstream, ms_since, AttemptInfo, AttemptRecord,
-    RoutingTelemetry, StreamFailure,
+    RoutingTelemetry,
 };
-use crate::auth::AuthenticatedKey;
+use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
@@ -74,19 +74,10 @@ pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub async fn messages(
     State(state): State<ProxyState>,
-    auth: Result<AuthenticatedKey, ProxyError>,
+    AnthropicAuth(auth): AnthropicAuth,
     client: ClientContext,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    // Catch extractor rejections (auth fail / malformed JSON) HERE
-    // and re-wrap as Anthropic envelope. Without this, axum's default
-    // `IntoResponse for ProxyError` emits the OpenAI shape, which the
-    // Claude SDK can't parse on a /v1/messages 401/400 response
-    // (#336). Same envelope policy as dispatch-side errors below.
-    let auth = match auth {
-        Ok(a) => a,
-        Err(e) => return e.into_anthropic_response(),
-    };
     let started = Instant::now();
     let Json(mut body) = match body {
         Ok(j) => j,
@@ -188,7 +179,11 @@ pub async fn messages(
             let status = response.status().as_u16();
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
-            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &provider_key_id);
+            let target_id = routing
+                .winner()
+                .map_or("", |winner| winner.target_model_id.as_str());
+            let pk = crate::usage_attr::ResolvedPk::resolve(&snapshot, &provider_key_id)
+                .for_attempt(target_id);
             let request_upstream = crate::request_metrics::Upstream {
                 provider: &provider_label,
                 model: &model_name,
@@ -483,7 +478,8 @@ fn emit_failed_attempts_anthropic(
         .enumerate()
         .filter(|(_, a)| !a.success)
     {
-        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id);
+        let pk = crate::usage_attr::ResolvedPk::resolve(snap, &rec.provider_key_id)
+            .for_attempt(&rec.target_model_id);
         emit_anthropic_usage_event(
             state,
             snap,
@@ -727,6 +723,14 @@ async fn dispatch(
     // text), shared with /v1/chat/completions.
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
+    let pin = crate::context_pin::may_route(&model_entry.value)
+        .then(|| {
+            crate::context_pin::messages(
+                body,
+                crate::job_ids::envelope_key(state, snapshot).as_ref(),
+            )
+        })
+        .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
@@ -740,15 +744,16 @@ async fn dispatch(
             headers: Some(&client.headers),
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
-            context_origin: None,
-            gemini_target: None,
+            context_origin: pin.as_ref(),
+            target_filter: Some(crate::routing::TargetFilter::Messages),
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
         },
         crate::semantic::SessionRequest {
             metadata: body.get("metadata"),
-            create_pins: true,
+            updates_pins: true,
         },
     )
     .await;
@@ -937,8 +942,10 @@ async fn dispatch(
                         .await;
                     }
                     if state.expose_debug_headers {
-                        crate::dispatch_plan::insert_route_header(
+                        crate::dispatch_plan::insert_debug_headers(
                             outcome.response.headers_mut(),
+                            request_id,
+                            is_routing_request.then_some(target.model.display_name.as_str()),
                             plan.semantic_route.as_deref(),
                         );
                     }
@@ -1060,6 +1067,7 @@ async fn dispatch_to_target(
     input_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Result<DispatchOutcome, ProxyError> {
     let model = &target.model;
+    crate::dispatch::prepare_target_model(&state.hub, snapshot, model).await;
     // Anthropic-native clients prepend a billing-attribution line to the
     // system prompt that only Anthropic's own API consumes. It varies per
     // request in some deployments and sits at the very front of the
@@ -1076,6 +1084,16 @@ async fn dispatch_to_target(
     // Claude on Bedrock or Vertex AI is both: it is not Anthropic's API, and
     // it verifies thinking signatures exactly as Anthropic's API does.
     let platform = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model);
+    let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
+    // A natively forwarded history gets back the reasoning state its own
+    // key sealed, and never an envelope; a translated one is unpacked by
+    // the parse in `cross_provider_dispatch`.
+    let replayed = if speaks_anthropic {
+        crate::dispatch::replay_native_envelopes(state, snapshot, model, platform.is_some(), body)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    let body = replayed.as_ref();
     let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
         aisix_provider_anthropic::strip_unsigned_thinking_blocks(body)
     } else if platform.is_some() {
@@ -1090,12 +1108,7 @@ async fn dispatch_to_target(
     } else {
         aisix_provider_anthropic::strip_billing_header_attribution(body)
     };
-    let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
-    let (mapped, mapped_effort) = if speaks_anthropic {
-        crate::effort_mapping::anthropic_native_request(body.as_ref(), model, true)
-    } else {
-        crate::effort_mapping::anthropic_request(body.as_ref(), model)
-    };
+    let (mapped, mapped_effort) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
     // One owned-or-borrowed body for this target: a rewrite either step
     // made is the copy the passthrough edits in place, rather than a copy
     // of a copy held across the upstream wait.
@@ -1201,18 +1214,13 @@ async fn anthropic_passthrough_dispatch(
     input_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Result<DispatchOutcome, ProxyError> {
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
+    let platform_is_some = platform.is_some();
 
     // The outbound body exists only as its wire bytes past this block: they
     // are what reqwest holds for the upstream wait, next to the caller's
     // body the handler keeps for fail-over, so an owned `Value` copy alive
     // across the await would be a third copy of the whole request. Later
     // readers (content capture, token estimation) work from the bytes.
-    // A structured-output request to a Claude family without native
-    // structured output, on a platform's own route: the schema rides the
-    // synthetic JSON tool in the native body, and the answer is only
-    // complete once that call is, so the upstream leg does not stream. A
-    // format with no object schema injects nothing and goes out as sent.
-    let mut synthetic_json = false;
     let (body_bytes, is_stream, platform_body) = {
         let only_model_renamed = match &body {
             std::borrow::Cow::Borrowed(body) if platform.is_none() => {
@@ -1235,9 +1243,6 @@ async fn anthropic_passthrough_dispatch(
             )
         } else {
             let mut body = body.into_owned();
-            if platform.is_some() && needs_synthetic_structured_output(&body, model) {
-                synthetic_json = aisix_provider_anthropic::json_tool::inject(&mut body);
-            }
 
             // Rewrite the `model` field to the upstream value.
             if let Some(m) = body.get_mut("model") {
@@ -1256,37 +1261,21 @@ async fn anthropic_passthrough_dispatch(
             // the request directly here — without this block the override
             // pipeline silently no-ops on `/v1/messages` (issue #302 §5
             // contract; tracked as ai-gateway#335 for the gap-as-shipped).
-            //
-            // Apply order matches §5: renames → constraints → defaults. Each
-            // primitive is a no-op when its configured map is empty.
             if let Some(r) = pk_value.request.as_ref() {
-                aisix_provider_openai::overrides::apply_param_renames(&mut body, &r.param_renames);
-                if let Some(constraints) = &r.param_constraints {
-                    aisix_provider_openai::overrides::apply_param_constraints(
-                        &mut body,
-                        constraints,
-                    );
-                }
-                aisix_provider_openai::overrides::apply_default_body_fields(
-                    &mut body,
-                    &r.default_body_fields,
-                );
+                aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
             }
             // Check if the request wants streaming.
             let is_stream = body
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if synthetic_json && is_stream {
-                body["stream"] = Value::Bool(false);
-            }
             let bytes = crate::util::outbound_json(&body)?;
             // A platform bridge adapts the body itself, so it takes the value
             // rather than parsing the bytes back.
             (bytes, is_stream, platform.is_some().then_some(body))
         }
     };
-    let upstream_streams = is_stream && !synthetic_json;
+    let upstream_streams = is_stream;
 
     let wire_protocol = match &platform {
         Some(bridge) => bridge.wire_protocol(),
@@ -1454,20 +1443,7 @@ async fn anthropic_passthrough_dispatch(
                     )
                 })
                 .map_err(ProxyError::Bridge)?;
-            match native {
-                aisix_gateway::NativeMessages::Json(mut message) if synthetic_json => {
-                    aisix_provider_anthropic::json_tool::unwrap(&mut message);
-                    if is_stream {
-                        let frames = aisix_provider_anthropic::json_tool::into_sse_frames(&message);
-                        Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(
-                            futures::stream::iter(frames.into_iter().map(Ok)),
-                        )))
-                    } else {
-                        Upstream::Native(aisix_gateway::NativeMessages::Json(message))
-                    }
-                }
-                native => Upstream::Native(native),
-            }
+            Upstream::Native(native)
         }
     };
 
@@ -1652,6 +1628,7 @@ async fn anthropic_passthrough_dispatch(
             model_name.to_string(),
             content_cap,
             Some(estimator),
+            ReasoningSealer::for_target(state, snapshot, model, platform_is_some, pk_id),
             move |usage| {
                 // Streaming responses that got this far are 200 — the
                 // !status.is_success() guard above returned early on
@@ -1703,9 +1680,9 @@ async fn anthropic_passthrough_dispatch(
                     downstream_latency_ms: usage.downstream_latency_ms,
                 };
                 let attempt_elapsed = attempt_started.elapsed();
-                let terminal_status = anthropic_stream_status(
-                    usage.reached_end,
+                let terminal_status = crate::attempt::guarded_stream_status(
                     usage.guardrail_blocked,
+                    usage.reached_end,
                     usage.failure.as_ref(),
                 );
                 let snap_c = state_c.snapshot.load();
@@ -1731,14 +1708,11 @@ async fn anthropic_passthrough_dispatch(
                     // happened, so the event is emitted either way — only
                     // its outcome differs.
                     //
-                    // A guardrail refusal is not an abandonment, whatever
-                    // `reached_end` says: the hold-back-overflow arm returns
-                    // mid-stream, so the flag is the only thing that tells
-                    // "the gateway ended this" from "the caller went away".
-                    // chat.rs reaches 200 here by `break`ing to its
-                    // end-of-upstream marker instead; same answer, and this
-                    // way `reached_end` keeps meaning what it says
-                    // (AISIX-Cloud#1428).
+                    // A guardrail refusal is a 422, not an abandonment,
+                    // whatever `reached_end` says: the hold-back-overflow
+                    // arm returns mid-stream, so the flag is the only thing
+                    // that tells "the gateway ended this" from "the caller
+                    // went away".
                     //
                     // An upstream failure after the headers — a transport
                     // error, a read timeout, an in-band `error` event — is
@@ -1854,7 +1828,11 @@ async fn anthropic_passthrough_dispatch(
         fill_missing_anthropic_metrics(
             &mut metrics,
             &upstream_model,
-            || crate::util::outbound_value(&body_bytes),
+            || {
+                crate::token_estimate::PromptInput::Anthropic(crate::util::outbound_value(
+                    &body_bytes,
+                ))
+            },
             || anthropic_estimation_output_text(&json_body),
             || {
                 crate::token_estimate::RateCommit::new(
@@ -1878,8 +1856,8 @@ async fn anthropic_passthrough_dispatch(
 
         // #448 (#22): run output guardrails on the passthrough response.
         // The body is forwarded verbatim, so extract its text (content
-        // blocks + the raw content array, which covers tool_use args) into
-        // a synthetic ChatResponse for inspection before returning it.
+        // blocks, tool_use names and input) into a synthetic ChatResponse
+        // for inspection before returning it.
         let mut output_seg_counts = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
         if !resolved_chain.is_empty() {
@@ -1887,13 +1865,8 @@ async fn anthropic_passthrough_dispatch(
                 // Generated reasoning is out of the output-guardrail scope
                 // on every other `/v1/messages` path — the streaming
                 // accumulator reads `delta.text` and `delta.partial_json`
-                // and never `delta.thinking`. The raw-array dump below was
-                // added for tool-use arguments and swept thinking text in
-                // with them, so the buffered path scanned more than the
-                // streaming one for the same response. Drop the two
-                // reasoning block types from the dump; everything the dump
-                // exists for (`tool_use` name/input, and any block shape
-                // the loop above cannot name) is untouched.
+                // and never `delta.thinking`. Drop the two reasoning block
+                // types before reading the blocks.
                 let scannable: Vec<&Value> = content
                     .iter()
                     .filter(|b| {
@@ -1903,20 +1876,10 @@ async fn anthropic_passthrough_dispatch(
                         )
                     })
                     .collect();
-                let mut out_text = String::new();
-                for block in &scannable {
-                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                        if !out_text.is_empty() {
-                            out_text.push('\n');
-                        }
-                        out_text.push_str(t);
-                    }
-                }
-                if !out_text.is_empty() {
-                    out_text.push('\n');
-                }
-                // Tool-call ids left out.
-                out_text.push_str(&aisix_gateway::tool_calls::blocks_scan_text(scannable));
+                // Each block's content text in order (text, tool name and
+                // input, any other block's string values), tool-call ids
+                // and JSON framing left out.
+                let out_text = aisix_gateway::tool_calls::blocks_scan_text(scannable);
 
                 let synth = aisix_gateway::ChatResponse {
                     logprobs: None,
@@ -1972,6 +1935,15 @@ async fn anthropic_passthrough_dispatch(
         // than the one it was asked for (a dated snapshot, a server-side
         // remap), and the caller still addressed the alias.
         crate::model_echo::restamp_body(&mut json_body, model_name);
+        if let Some(sealer) =
+            ReasoningSealer::for_target(state, snapshot, model, platform_is_some, pk_id)
+        {
+            aisix_provider_anthropic::seal_reasoning_blocks(
+                &mut json_body,
+                &sealer.key,
+                &sealer.provider_key,
+            );
+        }
 
         // #932: mask-action PII rules rewrite the passthrough response body
         // (text blocks + tool_use input) AFTER the block check passes.
@@ -2041,19 +2013,6 @@ pub(crate) fn forward_client_anthropic_beta(
     }
 }
 
-fn needs_synthetic_structured_output(body: &Value, model: &aisix_core::Model) -> bool {
-    let asks = body.get("output_format").is_some_and(|v| !v.is_null())
-        || body
-            .get("output_config")
-            .and_then(|c| c.get("format"))
-            .is_some_and(|v| !v.is_null());
-    asks && !model
-        .model_name
-        .as_deref()
-        .map(aisix_provider_anthropic::platform::claude_name)
-        .is_some_and(aisix_provider_anthropic::wire::supports_native_structured_output)
-}
-
 /// What the upstream of an Anthropic-wire `/v1/messages` passthrough
 /// answered: Anthropic's own API (or any endpoint speaking its wire) over
 /// HTTP, or a platform bridge's native answer.
@@ -2063,7 +2022,9 @@ enum Upstream {
 }
 
 type AnthropicSseStream = futures::stream::BoxStream<'static, reqwest::Result<Bytes>>;
-type NativeFailure = Arc<OnceLock<StreamFailure>>;
+const MESSAGE_STOP_FRAME: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+type NativeFailure = Arc<OnceLock<aisix_gateway::BridgeError>>;
 
 impl Upstream {
     /// The SSE body and the content type to answer it under. A platform
@@ -2089,11 +2050,11 @@ impl Upstream {
                         match item {
                             Ok(bytes) => yield Ok(bytes),
                             Err(e) => {
-                                let _ = native_failure.set(StreamFailure::from_bridge(&e));
                                 let message = match &e {
                                     aisix_gateway::BridgeError::Transport(_) => "upstream stream failed".to_owned(),
                                     other => other.stream_frame_message(),
                                 };
+                                let _ = native_failure.set(e);
                                 yield Ok(aisix_provider_anthropic::platform::error_frame(
                                     "api_error",
                                     &message,
@@ -2138,7 +2099,7 @@ impl Upstream {
 async fn fill_missing_anthropic_metrics(
     metrics: &mut AnthropicUsageMetrics,
     upstream_model: &str,
-    prompt: impl FnOnce() -> Value,
+    prompt: impl FnOnce() -> crate::token_estimate::PromptInput,
     output_text: impl FnOnce() -> String,
     rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
     attempt_started: Option<Instant>,
@@ -2153,7 +2114,7 @@ async fn fill_missing_anthropic_metrics(
     }
     let est = crate::token_estimate::Estimator::new(
         upstream_model,
-        crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::Anthropic(prompt())),
+        crate::headroom::final_prompt(prompt),
     );
     let filled = crate::token_estimate::fill_missing_recorded(
         est,
@@ -2235,7 +2196,7 @@ pub(crate) fn anthropic_estimation_output_text(body: &Value) -> String {
 
 /// Extend the live-forward frame copy with `frames`, dropping the copy once
 /// it would outgrow the end-of-stream scan bound.
-fn keep_live_copy(copy: &mut Option<Vec<u8>>, frames: &[u8]) {
+pub(crate) fn keep_live_copy(copy: &mut Option<Vec<u8>>, frames: &[u8]) {
     if let Some(c) = copy.as_mut() {
         if c.len() + frames.len() <= aisix_guardrails::DEFAULT_STREAM_OUTPUT_BUFFER_BYTES {
             c.extend_from_slice(frames);
@@ -2245,16 +2206,15 @@ fn keep_live_copy(copy: &mut Option<Vec<u8>>, frames: &[u8]) {
     *copy = None;
 }
 
-/// Whether a streamed `/v1/messages` relay holds the whole response back
-/// for the output chain, as `(max_buffer_bytes, on_exceeded_fail_open)`;
-/// `None` relays live.
+/// Whether a streamed `/v1/messages` relay holds the response back for the
+/// output chain, as `(max_buffer_bytes, on_exceeded_fail_open)`; `None`
+/// relays live.
 ///
 /// A block- or mask-capable output chain holds, `Window` as well as
 /// `BufferFull`: a verdict reached after the content went out cannot take it
-/// back. The relay has no window-by-window release, so a `Window` chain is
-/// held whole, under the folded `max_buffer_bytes` / `on_buffer_exceeded` of
-/// its members. A monitor-only chain (`EndOfStreamCheck`) relays live and is
-/// scanned once at end-of-stream.
+/// back. A `Window` chain releases window by window as each scans clean, a
+/// `BufferFull` one at the end. A monitor-only chain (`EndOfStreamCheck`)
+/// relays live and is scanned once at end-of-stream.
 fn anthropic_stream_hold_policy(
     chain: Option<&aisix_guardrails::GuardrailChain>,
 ) -> Option<(usize, bool)> {
@@ -2334,6 +2294,76 @@ fn anthropic_metrics_from_response_json(body: &Value) -> AnthropicUsageMetrics {
     }
 }
 
+/// This endpoint's record of a buffered answer a passthrough route relays.
+/// `call` is `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
+    let mut metrics = anthropic_metrics_from_response_json(answer);
+    if let Some(call) = call {
+        fill_missing_anthropic_metrics(
+            &mut metrics,
+            call.model,
+            || crate::token_estimate::PromptInput::AnthropicWire(call.request.clone()),
+            || anthropic_estimation_output_text(answer),
+            || call.rate(messages_committed_tokens),
+            Some(call.attempt_started),
+        )
+        .await;
+    }
+    let usage = metrics.usage_stats();
+    crate::token_estimate::AnswerRecord {
+        charged_tokens: messages_committed_tokens(&usage),
+        usage,
+        usage_estimated: metrics.usage_estimated,
+        estimated_counts: metrics.estimated_counts,
+        provider_request_id: metrics.provider_request_id,
+        provider_model_version: metrics.provider_model_version,
+        finish_reason: metrics.finish_reason,
+        service_tier: metrics.service_tier,
+    }
+}
+
+/// The chat request an Anthropic Messages body becomes for a target that is
+/// not served on the Anthropic wire. `/v1/messages` sends it and
+/// `/v1/messages/count_tokens` counts it.
+pub(crate) fn inbound_chat(
+    body: &Value,
+    mapped_effort: aisix_core::MappedEffort,
+    markers: aisix_provider_anthropic::wire::CacheMarkers,
+    // Reasoning state a turn carries back in an envelope goes to this
+    // attempt only as far as its provider key can read it.
+    replay: aisix_provider_anthropic::EnvelopeReplay<'_>,
+    model_name: &str,
+) -> Result<aisix_gateway::ChatFormat, ProxyError> {
+    let mut chat = aisix_provider_anthropic::parse_inbound_request_replaying(body, markers, replay)
+        .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
+    // Force the bridge dispatch to use the operator's display name
+    // (`model_name`) so the bridge can re-resolve the upstream id
+    // through `ctx.model.upstream_model()` exactly like chat.rs does.
+    chat.model = model_name.to_string();
+
+    // Rewrite Anthropic-shaped extras into the OpenAI chat shape the
+    // non-Anthropic bridges expect: tools/tool_choice (#236),
+    // stop_sequences/metadata/thinking are translated; Anthropic-only
+    // fields (context_management, top_k, mcp_servers, …) are dropped —
+    // flattened onto an OpenAI-compatible upstream they 400 as unknown
+    // parameters (AISIX-Cloud#953).
+    chat.gateway_strict_schema =
+        aisix_provider_anthropic::wire::translate_extras_to_openai_shape_with(
+            &mut chat.extra,
+            mapped_effort,
+            markers,
+        );
+    // An effort mapping that removed the request's effort removes the
+    // budget it would otherwise have carried too.
+    if mapped_effort == aisix_core::MappedEffort::Removed {
+        chat.thinking_budget_tokens = None;
+    }
+    Ok(chat)
+}
+
 /// Anthropic-protocol input → non-Anthropic upstream output.
 ///
 /// Symmetric to `chat.rs::dispatch` but with Anthropic wire shapes on
@@ -2382,8 +2412,8 @@ async fn cross_provider_dispatch(
 ) -> Result<DispatchOutcome, ProxyError> {
     use aisix_gateway::Bridge;
     use aisix_provider_anthropic::{
-        chat_response_into_anthropic_json, wire::parse_inbound_request_with,
-        wire::translate_extras_to_openai_shape_with, wire::CacheMarkers, AnthropicSseEncoder,
+        chat_response_into_anthropic_json_with, messages_turn_envelope, wire::CacheMarkers,
+        AnthropicSseEncoder, EnvelopeReplay,
     };
     use std::sync::Arc;
 
@@ -2394,7 +2424,7 @@ async fn cross_provider_dispatch(
             ProxyError::InvalidRequest(format!("model `{model_name}` has no provider prefix"))
         })?
         .to_string();
-    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_bridge(&state.hub, provider_key)
+    let bridge: Arc<dyn Bridge> = crate::dispatch::resolve_chat_bridge(&state.hub, provider_key)
         .ok_or(ProxyError::ProviderUnavailable)?;
 
     let is_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
@@ -2445,26 +2475,18 @@ async fn cross_provider_dispatch(
     } else {
         CacheMarkers::Drop
     };
-    let mut chat = parse_inbound_request_with(body, markers)
-        .map_err(|e| ProxyError::InvalidRequest(format!("invalid Anthropic body: {e}")))?;
-    // Force the bridge dispatch to use the operator's display name
-    // (`model_name`) so the bridge can re-resolve the upstream id
-    // through `ctx.model.upstream_model()` exactly like chat.rs does.
-    chat.model = model_name.to_string();
-
-    // Rewrite Anthropic-shaped extras into the OpenAI chat shape the
-    // non-Anthropic bridges expect: tools/tool_choice (#236),
-    // stop_sequences/metadata/thinking are translated; Anthropic-only
-    // fields (context_management, top_k, mcp_servers, …) are dropped —
-    // flattened onto an OpenAI-compatible upstream they 400 as unknown
-    // parameters (AISIX-Cloud#953).
-    chat.gateway_strict_schema =
-        translate_extras_to_openai_shape_with(&mut chat.extra, mapped_effort, markers);
-    // An effort mapping that removed the request's effort removes the
-    // budget it would otherwise have carried too.
-    if mapped_effort == aisix_core::MappedEffort::Removed {
-        chat.thinking_budget_tokens = None;
-    }
+    let envelope_key = crate::job_ids::envelope_key(state, snapshot);
+    let state_provider_key = provider_key_id.to_owned();
+    let chat = inbound_chat(
+        body,
+        mapped_effort,
+        markers,
+        EnvelopeReplay {
+            key: envelope_key.as_ref(),
+            provider_key: &state_provider_key,
+        },
+        model_name,
+    )?;
     let provider_label = provider.to_ascii_lowercase();
     let provider_key_id = model.provider_key_id.as_deref().unwrap_or("unknown");
     let upstream_model = model.upstream_model().unwrap_or("unknown").to_string();
@@ -2534,7 +2556,8 @@ async fn cross_provider_dispatch(
         state.runtime_status.mark_healthy(model_id);
 
         let message_id = format!("msg_{}", Uuid::new_v4().simple());
-        let encoder = AnthropicSseEncoder::new(message_id, model_name, 0);
+        let encoder = AnthropicSseEncoder::new(message_id, model_name, 0)
+            .with_state_carrier(envelope_key.clone(), &state_provider_key);
         let state_for_telem = state.clone();
         let request_id_for_telem = request_id.to_string();
         let model_id_for_telem = model_id.to_string();
@@ -2656,14 +2679,15 @@ async fn cross_provider_dispatch(
                     downstream_latency_ms: comp.downstream_latency_ms,
                 };
                 let attempt_elapsed = attempt_started_for_telem.elapsed();
-                let terminal_status = anthropic_stream_status(
-                    comp.reached_end,
+                let terminal_status = crate::attempt::guarded_stream_status(
                     comp.guardrail_blocked,
+                    comp.reached_end,
                     comp.failure.as_ref(),
                 );
                 let snap_telem = state_for_telem.snapshot.load();
                 let pk_telem =
-                    crate::usage_attr::ResolvedPk::resolve(&snap_telem, &provider_key_id_for_telem);
+                    crate::usage_attr::ResolvedPk::resolve(&snap_telem, &provider_key_id_for_telem)
+                        .for_attempt(&model_id_for_telem);
                 // Fresh snapshot at stream end — see the passthrough path.
                 emit_anthropic_usage_event(
                     &state_for_telem,
@@ -2741,7 +2765,7 @@ async fn cross_provider_dispatch(
         return Ok(DispatchOutcome {
             response,
             provider_label,
-            upstream_protocol: aisix_gateway::upstream_protocol(provider_key),
+            upstream_protocol: bridge.wire_protocol(),
             provider_key_id: provider_key_id.to_string(),
             upstream_model,
             metrics: AnthropicUsageMetrics::default(),
@@ -2804,7 +2828,7 @@ async fn cross_provider_dispatch(
     fill_missing_anthropic_metrics(
         &mut metrics,
         &upstream_model,
-        || body.clone(),
+        || crate::token_estimate::PromptInput::Anthropic(body.clone()),
         || crate::chat::estimation_output_text(&resp),
         || {
             crate::token_estimate::RateCommit::new(
@@ -2879,7 +2903,9 @@ async fn cross_provider_dispatch(
     // Capture the prompt (the Anthropic request body) + assembled assistant
     // text for content-capturing exporters (gated); threaded to `fan_out` via
     // `DispatchOutcome`, never to the CP sink.
-    let mut json = chat_response_into_anthropic_json(&resp, model_name);
+    let envelope =
+        messages_turn_envelope(&resp.message, &state_provider_key, envelope_key.as_ref());
+    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref());
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
@@ -2906,7 +2932,7 @@ async fn cross_provider_dispatch(
     Ok(DispatchOutcome {
         response: Json(json).into_response(),
         provider_label,
-        upstream_protocol: aisix_gateway::upstream_protocol(provider_key),
+        upstream_protocol: bridge.wire_protocol(),
         provider_key_id: provider_key_id.to_string(),
         upstream_model,
         metrics,
@@ -2965,22 +2991,46 @@ fn build_anthropic_sse_stream(
     // rewrite bytes that already left. See `anthropic_stream_hold_policy`
     // for which chains hold.
     let hold_policy = anthropic_stream_hold_policy(output_guardrail.as_deref());
+    let stream_policy = output_guardrail
+        .as_deref()
+        .map(aisix_guardrails::Guardrail::stream_output_policy)
+        .unwrap_or_default();
+    // Window policies release window by window (`crate::chunk_window`); the
+    // others hold the whole response.
+    let mut window = output_guardrail.as_ref().and_then(|chain| {
+        let chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
+        crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
+    });
+    // Masks the content capture's held text; records nothing on the request.
+    let capture_chain = output_guardrail
+        .as_ref()
+        .filter(|_| content_cap.is_some())
+        .map(|chain| chain.without_audit());
     let stream = async_stream::stream! {
         let mut guard = CompleteAnthropicStreamOnDrop {
             slot: Some((on_complete, AnthropicStreamCompletion::default())),
             estimate: crate::token_estimate::StreamEstimate::new(estimator),
         };
-        let mut upstream = upstream;
+        let mut upstream = crate::answer_finish::complete_chunks(
+            upstream,
+            crate::answer_finish::AnswerFinish::single(&model_label),
+        );
         let mut first_chunk_seen = false;
         // Accumulate assistant text for the end-of-stream output guardrail
         // (#448). Without a hold-back policy, bytes are forwarded live and
         // a blocked response is signalled with a terminal `error` event.
+        // A window hold scans as it goes and keeps none of it.
         let mut content_text = String::new();
-        // Also collect streamed tool-call fragments so tool-call output is
-        // scanned too (parity with the non-streaming path). Fragments are
-        // kept raw — the guardrail scans their serialized text, no need to
-        // reassemble by index.
+        // Also collect streamed tool calls so tool-call output is scanned
+        // too (parity with the non-streaming path), each call's argument
+        // fragments joined so a value split across them is scanned whole.
         let mut tool_call_fragments: Vec<serde_json::Value> = Vec::new();
+        // Under a window, the tool-call text every window scans whole,
+        // bounded by the policy's cap: past it the text is no longer
+        // collected (fail-open) or the stream is refused.
+        let mut tool_text = crate::sse_window::ScanText::default();
+        let mut tool_text_cap = window.as_ref().and(stream_policy.hold_cap());
+        let mut tool_text_overflowed = false;
         // Chunks withheld from the encoder until the end-of-stream scan
         // clears them (hold-back policies only). Held PRE-encode so the
         // mask rewrite can run on the normalised chunks.
@@ -2995,7 +3045,51 @@ fn build_anthropic_sse_stream(
         // chunks went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        while let Some(item) = upstream.next().await {
+        // Set once the held text is in the content capture.
+        let mut held_captured = false;
+        // Content capture: the response as it goes out, bounded to the cap,
+        // only when an exporter wants full content.
+        macro_rules! capture_chunk {
+            ($chunk:expr) => {
+                if let Some(cap) = content_cap {
+                    crate::chunk_window::push_captured(
+                        &mut guard.comp().response_text,
+                        $chunk,
+                        cap as usize,
+                    );
+                }
+            };
+        }
+        // A block, a refusal past the cap or an upstream error left text
+        // held: the content capture ends with it as the mask rules rewrite
+        // it (a window member's rewrites first), never as generated. Taken
+        // before the refusal or error frame, since a client that closes on
+        // it drops the stream at that yield.
+        macro_rules! capture_held_once {
+            () => {
+                if let (Some(cap), Some(chain), false) = (
+                    content_cap,
+                    capture_chain.as_ref(),
+                    held_chunks.is_empty() || held_captured,
+                ) {
+                    if let Some(w) = window.as_mut() {
+                        w.held_rewrites(&mut held_chunks);
+                    }
+                    crate::chunk_window::capture_held(
+                        &mut guard.comp().response_text,
+                        &held_chunks,
+                        chain,
+                        cap as usize,
+                    );
+                    // Unread after the last call site.
+                    #[allow(unused_assignments)]
+                    {
+                        held_captured = true;
+                    }
+                }
+            };
+        }
+        'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
                     // First upstream chunk of ANY type stops the TTFT clock —
@@ -3042,19 +3136,19 @@ fn build_anthropic_sse_stream(
                         comp.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
                     }
                     if output_guardrail.is_some() && !released {
-                        if let Some(t) = chunk.delta.content.as_deref() {
-                            content_text.push_str(t);
-                        }
-                        if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                            tool_call_fragments.extend(tcs.iter().cloned());
-                        }
-                    }
-                    // Content capture: assemble the response (bounded to the
-                    // cap), only when an exporter wants full content.
-                    if let Some(cap) = content_cap {
-                        if let Some(t) = chunk.delta.content.as_deref() {
-                            if comp.response_text.len() < cap as usize {
-                                comp.response_text.push_str(t);
+                        if let Some(w) = window.as_mut() {
+                            w.push_text(&chunk);
+                            if let (Some(tcs), false) = (chunk.delta.tool_calls.as_ref(), tool_text_overflowed) {
+                                crate::chunk_window::push_tool_call_text(&mut tool_text, tcs);
+                                tool_text_overflowed =
+                                    tool_text_cap.is_some_and(|(cap, _)| tool_text.len() > cap);
+                            }
+                        } else {
+                            if let Some(t) = chunk.delta.content.as_deref() {
+                                content_text.push_str(t);
+                            }
+                            for tc in chunk.delta.tool_calls.iter().flatten() {
+                                merge_tool_call_delta(&mut tool_call_fragments, tc);
                             }
                         }
                     }
@@ -3063,52 +3157,152 @@ fn build_anthropic_sse_stream(
                     // needed is only known at end-of-stream), bounded.
                     {
                         use crate::token_estimate::push_capped;
+                        let comp = guard.comp();
                         if let Some(t) = chunk.delta.content.as_deref() {
                             push_capped(&mut comp.est_output_text, t);
                         }
                         if let Some(t) = chunk.delta.reasoning_content.as_deref() {
                             push_capped(&mut comp.est_output_text, t);
                         }
-                        if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
-                            for tc in tcs {
-                                if let Some(f) = tc.get("function") {
-                                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-                                        push_capped(&mut comp.est_output_text, n);
-                                    }
-                                    if let Some(a) =
-                                        f.get("arguments").and_then(|v| v.as_str())
-                                    {
-                                        push_capped(&mut comp.est_output_text, a);
-                                    }
-                                }
+                        for tc in chunk.delta.tool_calls.iter().flatten() {
+                            for text in crate::token_estimate::tool_call_texts(tc) {
+                                push_capped(&mut comp.est_output_text, text);
                             }
                         }
                     }
+                    // The tool-call text just outgrew the window's cap. This
+                    // chunk is not on the wire yet, so fail-closed can still
+                    // refuse it.
+                    if let (Some((_, fail_open)), true) = (tool_text_cap, tool_text_overflowed) {
+                        if !fail_open {
+                            overflowed = true;
+                            break;
+                        }
+                        if let Some(chain) = output_guardrail.as_ref() {
+                            crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                        }
+                        // Recorded once; the windows go on without it.
+                        tool_text_cap = None;
+                    }
                     if let (Some((max_hold, fail_open)), false) = (hold_policy, released) {
-                        // Hold-back: withhold the chunk until the end-of-
-                        // stream scan clears it.
+                        // Hold-back: withhold the chunk until its window (or
+                        // the end-of-stream scan) clears it.
                         // This protocol discards generated images, so they
                         // are neither held nor counted against the hold.
                         let mut chunk = chunk;
                         chunk.delta.extra.remove("images");
                         let raw = crate::held_content::chat_chunk_raw(&chunk);
-                        held_bytes.hold(crate::held_content::chat_delta(&chunk.delta), raw);
-                        held_chunk_bytes.add(raw);
-                        held_chunks.push(chunk);
-                        if !held_bytes.exceeds(max_hold) {
-                            continue;
+                        let mut over_cap = None;
+                        if let Some(w) = window.as_mut() {
+                            if w.passes(&held_chunks, &chunk) {
+                                // Reasoning (thinking) is never scanned: it
+                                // goes out as it arrives.
+                                capture_chunk!(&chunk);
+                                let mut events = encoder.next_events(&chunk);
+                                if encoder.is_finished() {
+                                    guard.estimate_into_closing(&mut encoder, &mut events).await;
+                                }
+                                for ev in events {
+                                    yield Ok::<_, std::io::Error>(downstream_bytes!(guard, ev));
+                                }
+                                if encoder.is_finished() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            held_chunk_bytes.add(raw);
+                            let synth = {
+                                let comp = guard.comp();
+                                let id = comp.provider_request_id.clone();
+                                let model = model_label.clone();
+                                move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                                    id: id.clone(),
+                                    model: model.clone(),
+                                    message: aisix_gateway::ChatMessage::assistant(text),
+                                    finish_reason: aisix_gateway::FinishReason::Stop,
+                                    usage: aisix_gateway::UsageStats::new(0, 0),
+                                    service_tier: None,
+                                }
+                            };
+                            // The chain's audit log records a bypass.
+                            let mut bypass = String::new();
+                            let mut counts = crate::redact::RedactionCounts::new();
+                            let mut hits = Vec::new();
+                            let step = w
+                                .hold(&mut held_chunks, chunk, |stopped| crate::chunk_window::window_tool_scan(stopped, tool_text.len(), || tool_text.text().into_owned(), || tool_text.window_scan()), tool_text.len(), |stopped| crate::chunk_window::streaming_calls(&tool_text, stopped), crate::chunk_window::ToolTextCut { cap: &mut tool_text_cap, stopped: &mut tool_text_overflowed }, synth, &mut counts, &mut hits, &mut bypass)
+                                .await;
+                            {
+                                let comp = guard.comp();
+                                comp.monitor_hits.extend(hits);
+                                crate::redact::merge_counts(&mut comp.redacted_entity_counts, counts);
+                            }
+                            match step {
+                                crate::chunk_window::WindowStep::Held => continue,
+                                crate::chunk_window::WindowStep::OverCap { max_buffer_bytes, fail_open } => {
+                                    over_cap = Some((max_buffer_bytes, fail_open));
+                                }
+                                crate::chunk_window::WindowStep::Blocked { reason, guardrail_name, unavailable } => {
+                                    tracing::warn!(
+                                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                        guardrail_hook = "output",
+                                        model = %model_label,
+                                        reason = %reason,
+                                        "guardrail blocked streaming /v1/messages response (window)",
+                                    );
+                                    guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                                    capture_held_once!();
+                                    yield Ok(bytes::Bytes::from(guardrail_block_frame(
+                                        guardrail_name.as_deref(),
+                                        unavailable.as_deref(),
+                                    )));
+                                    return;
+                                }
+                                crate::chunk_window::WindowStep::Released(chunks) => {
+                                    held_chunk_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                                    for chunk in chunks {
+                                        capture_chunk!(&chunk);
+                                        let mut events = encoder.next_events(&chunk);
+                                        if encoder.is_finished() {
+                                            guard.estimate_into_closing(&mut encoder, &mut events).await;
+                                        }
+                                        for ev in events {
+                                            yield Ok::<_, std::io::Error>(downstream_bytes!(guard, ev));
+                                        }
+                                        if encoder.is_finished() {
+                                            break 'relay;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            held_bytes.hold(crate::held_content::chat_delta(&chunk.delta), raw);
+                            held_chunk_bytes.add(raw);
+                            held_chunks.push(chunk);
+                            if held_bytes.exceeds(max_hold) {
+                                over_cap = Some((max_hold, fail_open));
+                            }
                         }
+                        let Some((_, fail_open)) = over_cap else {
+                            continue;
+                        };
                         if !fail_open {
                             overflowed = true;
                             break;
                         }
                         // `on_buffer_exceeded: fail_open`: release what is
-                        // held unscanned and unmasked, then stream the rest.
+                        // held unscanned, with the masks a window member
+                        // already decided for it, then stream the rest.
                         released = true;
+                        if let Some(w) = window.as_mut() {
+                            let counts = w.held_rewrites(&mut held_chunks);
+                            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                        }
                         if let Some(chain) = output_guardrail.as_ref() {
                             crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                         }
                         for chunk in held_chunks.drain(..) {
+                            capture_chunk!(&chunk);
                             let mut events = encoder.next_events(&chunk);
                             if encoder.is_finished() {
                                 guard.estimate_into_closing(&mut encoder, &mut events).await;
@@ -3126,6 +3320,7 @@ fn build_anthropic_sse_stream(
                         }
                         continue;
                     }
+                    capture_chunk!(&chunk);
                     let mut events = encoder.next_events(&chunk);
                     if encoder.is_finished() {
                         guard.estimate_into_closing(&mut encoder, &mut events).await;
@@ -3141,6 +3336,7 @@ fn build_anthropic_sse_stream(
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
                     // Hold-back: the held (unscanned) chunks are dropped —
                     // fail closed; only the error frame reaches the client.
+                    capture_held_once!();
                     let frame = format!(
                         "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{}\",\"message\":{}}}}}\n\n",
                         e.error_type(),
@@ -3164,6 +3360,7 @@ fn build_anthropic_sse_stream(
             if let Some(chain) = output_guardrail.as_ref() {
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
+            capture_held_once!();
             yield Ok(bytes::Bytes::from(guardrail_block_frame(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED))));
             return;
         }
@@ -3175,97 +3372,105 @@ fn build_anthropic_sse_stream(
         // assistant text and, on a block, emit a terminal Anthropic
         // `error` event instead of completing the stream cleanly.
         if let (Some(chain), false) = (output_guardrail.as_ref(), released) {
-            // Consulted with no text as well: a `custom` row decides for itself.
-            let mut message =
-                aisix_gateway::ChatMessage::assistant(std::mem::take(&mut content_text));
-            if !tool_call_fragments.is_empty() {
-                // guardrail_output_text() serializes extra["tool_calls"],
-                // so streamed tool-call arguments are scanned too.
-                message.extra.insert(
-                    "tool_calls".to_string(),
-                    serde_json::Value::Array(std::mem::take(&mut tool_call_fragments)),
-                );
-            }
-            let synth = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
-                id: String::new(),
-                model: model_label.clone(),
-                message,
-                finish_reason: aisix_gateway::FinishReason::Stop,
-                usage: aisix_gateway::UsageStats::new(0, 0),
-                service_tier: None,
+            let windowed = window.is_some();
+            let synth = |text: String| {
+                let mut message = aisix_gateway::ChatMessage::assistant(text);
+                if !tool_call_fragments.is_empty() && !windowed {
+                    // guardrail_output_text() serializes extra["tool_calls"],
+                    // so streamed tool-call arguments are scanned too.
+                    message.extra.insert(
+                        "tool_calls".to_string(),
+                        serde_json::Value::Array(tool_call_fragments.clone()),
+                    );
+                }
+                aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                    id: String::new(),
+                    model: model_label.clone(),
+                    message,
+                    finish_reason: aisix_gateway::FinishReason::Stop,
+                    usage: aisix_gateway::UsageStats::new(0, 0),
+                    service_tier: None,
+                }
             };
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_output_non_segment_observed(
+            let final_text = std::mem::take(&mut content_text);
+            // Under a window, what a member rewrote and is still held goes
+            // into the end-of-stream pass as rewritten, and each member
+            // scans what it has not; otherwise the whole response is
+            // scanned. Consulted with no text as well: a `custom` row
+            // decides for itself.
+            let rest = match window.as_mut() {
+                Some(w) => {
+                    let counts = w.held_rewrites(&mut held_chunks);
+                    crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
+                    w.scan_rest(&tool_text.text(), &synth).await
+                }
+                None => Some(
+                    aisix_guardrails::Guardrail::check_output_non_segment_observed(
+                        chain.as_ref(),
+                        &synth(final_text.clone()),
+                    )
+                    .await,
+                ),
+            };
+            // The segment pass still reads text a window holds even when no
+            // member had anything left to scan.
+            if rest.is_some() || crate::chunk_window::holds_text(&held_chunks) {
+                let (verdict, hits) =
+                    rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
+                guard.comp().monitor_hits.extend(hits);
+                // Segment pass: over the held chunks under a hold-back policy
+                // (a mask rewrites them), otherwise over the assembled
+                // message the live relay already sent — read-only.
+                let mut seg_counts = crate::redact::RedactionCounts::new();
+                let mut seg_hits = Vec::new();
+                let live = synth(final_text);
+                let verdict = crate::redact::moderate_body(
                     chain.as_ref(),
-                    &synth,
+                    crate::redact::Direction::Output,
+                    None,
+                    verdict,
+                    &mut seg_counts,
+                    &mut seg_hits,
+                    |g| {
+                        if hold_policy.is_some() {
+                            crate::redact::redact_chat_chunks(g, &mut held_chunks)
+                        } else {
+                            let _ = crate::redact::redact_chat_response(g, &mut live.clone());
+                            crate::redact::RedactionCounts::new()
+                        }
+                    },
                 )
                 .await;
-            guard.comp().monitor_hits.extend(hits);
-            // Segment pass: over the held chunks under a hold-back policy
-            // (a mask rewrites them), otherwise over the assembled
-            // message the live relay already sent — read-only.
-            let mut seg_counts = crate::redact::RedactionCounts::new();
-            let mut seg_hits = Vec::new();
-            let verdict = crate::redact::moderate_body(
-                chain.as_ref(),
-                crate::redact::Direction::Output,
-                None,
-                verdict,
-                &mut seg_counts,
-                &mut seg_hits,
-                |g| {
-                    if hold_policy.is_some() {
-                        crate::redact::redact_chat_chunks(g, &mut held_chunks)
-                    } else {
-                        let _ = crate::redact::redact_chat_response(g, &mut synth.clone());
-                        crate::redact::RedactionCounts::new()
-                    }
-                },
-            )
-            .await;
-            guard.comp().monitor_hits.extend(seg_hits);
-            if hold_policy.is_some() && !seg_counts.is_empty() {
-                // Bedrock masked the held chunks — rebuild the content-
-                // capture accumulator from the masked content channel
-                // (the sync redactor below can't reproduce a provider-
-                // side mask), keeping the original soft cap
-                // (#932 × AISIX-Cloud#947).
-                if let Some(cap) = content_cap {
-                    let mut rebuilt = String::new();
-                    for c in held_chunks.iter() {
-                        if rebuilt.len() >= cap as usize {
-                            break;
-                        }
-                        if let Some(t) = c.delta.content.as_deref() {
-                            rebuilt.push_str(t);
-                        }
-                    }
-                    guard.comp().response_text = rebuilt;
+                guard.comp().monitor_hits.extend(seg_hits);
+                // A remote mask rewrote the held chunks; the capture reads
+                // them as they go out.
+                if hold_policy.is_some() {
+                    crate::redact::merge_counts(
+                        &mut guard.comp().redacted_entity_counts,
+                        seg_counts,
+                    );
                 }
-                crate::redact::merge_counts(
-                    &mut guard.comp().redacted_entity_counts,
-                    seg_counts,
-                );
-            }
-            if let aisix_guardrails::GuardrailVerdict::Block {
-                reason,
-                guardrail_name,
-                unavailable,
-            } = verdict
-            {
-                tracing::warn!(
-                    guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                    guardrail_hook = "output",
-                    model = %model_label,
-                    reason = %reason,
-                    "guardrail blocked streaming /v1/messages response",
-                );
-                // Hold-back: the held chunks are dropped — the matched
-                // content never reached the wire.
-                guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
-                yield Ok(bytes::Bytes::from(frame));
-                return;
+                if let aisix_guardrails::GuardrailVerdict::Block {
+                    reason,
+                    guardrail_name,
+                    unavailable,
+                } = verdict
+                {
+                    tracing::warn!(
+                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                        guardrail_hook = "output",
+                        model = %model_label,
+                        reason = %reason,
+                        "guardrail blocked streaming /v1/messages response",
+                    );
+                    // Hold-back: the held chunks are dropped — the matched
+                    // content never reached the wire.
+                    guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                    capture_held_once!();
+                    let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
+                    yield Ok(bytes::Bytes::from(frame));
+                    return;
+                }
             }
         }
         // Hold-back release (#932): the scan cleared — mask the held
@@ -3275,21 +3480,13 @@ fn build_anthropic_sse_stream(
             if let Some(chain) = output_guardrail.as_ref() {
                 let counts =
                     crate::redact::redact_chat_chunks(chain.as_ref(), &mut held_chunks);
-                if !counts.is_empty() {
-                    // The wire chunks were masked — mask the content-capture
-                    // accumulator too, or the exported content would carry
-                    // PII the client never saw (#932 × AISIX-Cloud#947).
-                    crate::redact::redact_captured_output(
-                        chain.as_ref(),
-                        &mut guard.comp().response_text,
-                    );
-                    crate::redact::merge_counts(
-                        &mut guard.comp().redacted_entity_counts,
-                        counts,
-                    );
-                }
+                crate::redact::merge_counts(
+                    &mut guard.comp().redacted_entity_counts,
+                    counts,
+                );
             }
             for chunk in held_chunks.drain(..) {
+                capture_chunk!(&chunk);
                 let mut events = encoder.next_events(&chunk);
                 if encoder.is_finished() {
                     guard.estimate_into_closing(&mut encoder, &mut events).await;
@@ -3376,21 +3573,6 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
-    }
-}
-
-/// The usage-event status of a `/v1/messages` stream. A guardrail refusal
-/// stays a `200` whatever `reached_end` says (AISIX-Cloud#1428); otherwise see
-/// [`crate::attempt::stream_status`].
-fn anthropic_stream_status(
-    reached_end: bool,
-    guardrail_blocked: bool,
-    failure: Option<&crate::attempt::StreamFailure>,
-) -> u16 {
-    if guardrail_blocked {
-        200
-    } else {
-        crate::attempt::stream_status(reached_end, failure)
     }
 }
 
@@ -4019,6 +4201,15 @@ struct AnthropicStreamUsage {
     /// Assistant text accumulated from `content_block_delta` frames, for
     /// the end-of-stream output guardrail (#448).
     response_text: String,
+    /// The content block `response_text` last appended to. A delta of the
+    /// same block continues its text with no separator, so a value split
+    /// across deltas is scanned whole; a new block starts on a new line.
+    response_text_block: Option<u64>,
+    /// What the end-of-stream output guardrail reads, when a relay with no
+    /// window scans the whole response: `response_text` with a tool call's
+    /// input read by value (`ScanText::push_arguments`), which the content
+    /// capture keeps as sent.
+    scan_text: Option<crate::sse_window::ScanText>,
     /// Generated output (text + thinking + tool name/arguments)
     /// accumulated for the token-estimation fallback (AISIX-Cloud#1074).
     /// Separate from `response_text`, which belongs to the guardrail
@@ -4052,6 +4243,61 @@ impl crate::attempt::RecordsStreamRefusal for AnthropicStreamUsage {
     }
 }
 
+/// Fold one streamed chat tool-call delta into `calls`: a delta of a call
+/// already seen (same `index`) appends its argument fragment to that call,
+/// whose first delta may carry no `arguments` yet. A delta that cannot be
+/// folded is kept as it came.
+fn merge_tool_call_delta(calls: &mut Vec<Value>, tc: &Value) {
+    let index = tc.get("index").and_then(Value::as_u64);
+    let args = tc
+        .get("function")
+        .and_then(|f| f.get("arguments"))
+        .and_then(Value::as_str);
+    let function = index.zip(args).and_then(|(i, _)| {
+        let call = calls
+            .iter_mut()
+            .find(|c| c.get("index").and_then(Value::as_u64) == Some(i))?
+            .as_object_mut()?;
+        call.entry("function")
+            .or_insert_with(|| Value::Object(Default::default()))
+            .as_object_mut()
+    });
+    match (function, args) {
+        (Some(function), Some(args)) => match function
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            Value::String(joined) => joined.push_str(args),
+            _ => calls.push(tc.clone()),
+        },
+        _ => calls.push(tc.clone()),
+    }
+}
+
+/// The failure an Anthropic stream's in-band `error` event reports, if
+/// `event` is one.
+fn anthropic_stream_error(event: &Value) -> Option<aisix_gateway::BridgeError> {
+    if event.get("type").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let body = event.get("error").and_then(|e| {
+        serde_json::from_value::<aisix_provider_anthropic::wire::AnthropicStreamErrorBody>(
+            e.clone(),
+        )
+        .ok()
+    });
+    Some(match body {
+        Some(body) => aisix_provider_anthropic::wire::stream_error_into_bridge_error(&body),
+        // An error event whose body does not parse is still one.
+        None => aisix_gateway::BridgeError::UpstreamInBand {
+            status: None,
+            message: "upstream reported an in-band stream error".to_string(),
+            parsed: None,
+            wire: aisix_gateway::UpstreamWire::Anthropic,
+        },
+    })
+}
+
 /// Update the accumulator from one parsed SSE `data:` JSON object.
 /// Best-effort: unrecognised `type` values are ignored. The TTFT
 /// measurement is driven by `attempt_started` and `first_token_seen`,
@@ -4074,22 +4320,9 @@ fn update_anthropic_usage(
         // Anthropic reports a failure inside a committed stream as an
         // in-band `error` event, forwarded to the caller as-is.
         Some("error") => {
-            let err = match json.get("error").and_then(|e| {
-                serde_json::from_value::<aisix_provider_anthropic::wire::AnthropicStreamErrorBody>(
-                    e.clone(),
-                )
-                .ok()
-            }) {
-                Some(body) => aisix_provider_anthropic::wire::stream_error_into_bridge_error(&body),
-                // An error event whose body does not parse is still one.
-                None => aisix_gateway::BridgeError::UpstreamInBand {
-                    status: None,
-                    message: "upstream reported an in-band stream error".to_string(),
-                    parsed: None,
-                    wire: aisix_gateway::UpstreamWire::Anthropic,
-                },
-            };
-            crate::attempt::StreamFailure::record(&mut acc.failure, &err);
+            if let Some(err) = anthropic_stream_error(json) {
+                crate::attempt::StreamFailure::record(&mut acc.failure, &err);
+            }
         }
         Some("message_start") => {
             let msg = json.get("message");
@@ -4098,19 +4331,24 @@ fn update_anthropic_usage(
                     acc.service_tier = Some(tier);
                 }
                 if let Some(t) = usage.get("input_tokens").and_then(Value::as_u64) {
-                    acc.prompt_tokens = t as u32;
+                    acc.prompt_tokens = acc.prompt_tokens.max(t as u32);
                     acc.input_tokens_reported = true;
                 }
-                if let Some(t) = usage
+                // The split belongs to the count it came with.
+                let created = usage
                     .get("cache_creation_input_tokens")
                     .and_then(Value::as_u64)
-                {
-                    acc.cache_creation_tokens = t as u32;
-                }
-                acc.cache_creation_ttl =
+                    .unwrap_or(0) as u32;
+                let ttl =
                     aisix_gateway::CacheCreationTtl::from_anthropic(usage.get("cache_creation"));
+                if created > acc.cache_creation_tokens
+                    || (created == acc.cache_creation_tokens && !ttl.is_empty())
+                {
+                    acc.cache_creation_tokens = created;
+                    acc.cache_creation_ttl = ttl;
+                }
                 if let Some(t) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                    acc.cache_read_tokens = t as u32;
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(t as u32);
                 }
                 // message_start carries an initial output_tokens (often
                 // 1); take it as a floor — message_delta supersedes with
@@ -4133,24 +4371,54 @@ fn update_anthropic_usage(
             // streams its name in `content_block.{name,input}` on
             // content_block_start and its arguments as `delta.partial_json`
             // on input_json_delta — scan all of it.
-            if let Some(delta) = json.get("delta") {
-                if let Some(t) = delta.get("text").and_then(Value::as_str) {
-                    acc.response_text.push('\n');
-                    acc.response_text.push_str(t);
+            let index = json.get("index").and_then(Value::as_u64);
+            if let Some(scan) = acc.scan_text.as_mut() {
+                let block = index.map(|i| i.to_string());
+                if let Some(delta) = json.get("delta") {
+                    if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                        scan.push(block.as_deref(), t);
+                    }
+                    if let Some(t) = delta.get("partial_json").and_then(Value::as_str) {
+                        scan.push_arguments(block.as_deref(), t);
+                    }
                 }
-                if let Some(pj) = delta.get("partial_json").and_then(Value::as_str) {
-                    acc.response_text.push_str(pj);
+                if let Some(cb) = json.get("content_block") {
+                    if let Some(name) = cb.get("name").and_then(Value::as_str) {
+                        scan.push_name(name);
+                    }
+                    if let Some(input) = cb.get("input").filter(|i| !i.is_null()) {
+                        scan.push_arguments(None, &input.to_string());
+                    }
+                    if let Some(t) = cb.get("text").and_then(Value::as_str) {
+                        scan.push(block.as_deref(), t);
+                    }
+                }
+            }
+            if let Some(delta) = json.get("delta") {
+                for key in ["text", "partial_json"] {
+                    if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                        if !acc.response_text.is_empty()
+                            && (index.is_none() || acc.response_text_block != index)
+                        {
+                            acc.response_text.push('\n');
+                        }
+                        acc.response_text.push_str(t);
+                        acc.response_text_block = index;
+                    }
                 }
             }
             if let Some(cb) = json.get("content_block") {
+                acc.response_text_block = None;
                 if let Some(name) = cb.get("name").and_then(Value::as_str) {
                     acc.response_text.push('\n');
                     acc.response_text.push_str(name);
+                    acc.response_text_block = index;
                 }
                 if let Some(input) = cb.get("input") {
                     if !input.is_null() {
                         acc.response_text.push('\n');
                         acc.response_text.push_str(&input.to_string());
+                        acc.response_text_block = index;
                     }
                 }
             }
@@ -4158,23 +4426,7 @@ fn update_anthropic_usage(
             // concatenation (no separators — a separator per frame would
             // inflate the count), plus `thinking` deltas, which are
             // billed output but out of guardrail scope.
-            {
-                use crate::token_estimate::push_capped;
-                if let Some(delta) = json.get("delta") {
-                    for key in ["text", "thinking", "partial_json"] {
-                        if let Some(t) = delta.get(key).and_then(Value::as_str) {
-                            push_capped(&mut acc.est_output_text, t);
-                        }
-                    }
-                }
-                if let Some(name) = json
-                    .get("content_block")
-                    .and_then(|cb| cb.get("name"))
-                    .and_then(Value::as_str)
-                {
-                    push_capped(&mut acc.est_output_text, name);
-                }
-            }
+            push_anthropic_estimate_text(&mut acc.est_output_text, json);
         }
         Some("message_delta") => {
             if let Some(usage) = json.get("usage") {
@@ -4254,28 +4506,24 @@ pub(crate) fn anthropic_usage_stats(body: &Value) -> Option<aisix_gateway::Usage
     })
 }
 
-/// The usage one streamed Anthropic event reports, read by this endpoint's
-/// own accumulator ([`update_anthropic_usage`]). Only `message_start` and
-/// `message_delta` carry usage; every other event is `None`. A caller that
-/// folds several events takes the field-wise max, as the accumulator does.
-pub(crate) fn anthropic_stream_usage_stats(event: &Value) -> Option<aisix_gateway::UsageStats> {
-    let usage = match event.get("type").and_then(Value::as_str) {
-        Some("message_start") => event.get("message").and_then(|m| m.get("usage")),
-        Some("message_delta") => event.get("usage"),
-        _ => None,
-    };
-    usage.filter(|u| u.is_object())?;
-    let mut acc = AnthropicStreamUsage::default();
-    update_anthropic_usage(&mut acc, event, Instant::now(), &mut true);
-    Some(aisix_gateway::UsageStats {
-        cache_creation_ttl: acc.cache_creation_ttl,
-        ..aisix_gateway::UsageStats::with_cache(
-            acc.prompt_tokens,
-            acc.completion_tokens,
-            acc.cache_creation_tokens,
-            acc.cache_read_tokens,
-        )
-    })
+/// Append what one `content_block_*` event generated to the text a missing
+/// completion count is estimated from.
+fn push_anthropic_estimate_text(out: &mut String, event: &Value) {
+    use crate::token_estimate::push_capped;
+    if let Some(delta) = event.get("delta") {
+        for key in ["text", "thinking", "partial_json"] {
+            if let Some(t) = delta.get(key).and_then(Value::as_str) {
+                push_capped(out, t);
+            }
+        }
+    }
+    if let Some(name) = event
+        .get("content_block")
+        .and_then(|cb| cb.get("name"))
+        .and_then(Value::as_str)
+    {
+        push_capped(out, name);
+    }
 }
 
 /// Drain every complete SSE frame from `buf`, updating `acc` and
@@ -4291,6 +4539,7 @@ pub(crate) fn anthropic_stream_usage_stats(event: &Value) -> Option<aisix_gatewa
 /// unit — every conforming parser buffers to the blank-line terminator
 /// anyway — so holding a partial one back is not observable to a client,
 /// and `buf` retains only that partial tail.
+#[cfg(test)]
 fn drain_anthropic_sse_frames(
     buf: &mut Vec<u8>,
     acc: &mut AnthropicStreamUsage,
@@ -4299,17 +4548,119 @@ fn drain_anthropic_sse_frames(
     client_facing_model: &str,
     out: &mut Vec<u8>,
 ) -> bool {
+    drain_anthropic_sse_frames_sealed(
+        buf,
+        acc,
+        attempt_started,
+        first_token_seen,
+        client_facing_model,
+        out,
+        None,
+        &mut crate::answer_finish::AnswerFinish::single(client_facing_model),
+    )
+    .message_stop
+}
+
+/// The key and provider key a non-Claude Messages endpoint's reasoning
+/// signatures are sealed for ([`aisix_provider_anthropic::seal_reasoning_blocks`]).
+pub(crate) struct ReasoningSealer {
+    key: aisix_gateway::reasoning_envelope::EnvelopeKey,
+    provider_key: String,
+}
+
+impl ReasoningSealer {
+    /// `None` for a Claude target and without a key: then the endpoint's
+    /// own signatures reach the client as it sent them.
+    fn for_target(
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+        model: &aisix_core::Model,
+        platform: bool,
+        provider_key: &str,
+    ) -> Option<Self> {
+        if crate::dispatch::messages_reach_claude(snapshot, model, platform) {
+            return None;
+        }
+        Some(Self {
+            key: crate::job_ids::envelope_key(state, snapshot)?,
+            provider_key: provider_key.to_owned(),
+        })
+    }
+}
+
+/// What [`drain_anthropic_sse_frames_sealed`] met beside the frames it
+/// forwarded.
+struct DrainedFrames {
+    message_stop: bool,
+    /// An `error` event after the finished answer: it and whatever follows
+    /// it are not forwarded.
+    late_failure: bool,
+}
+
+/// [`drain_anthropic_sse_frames`] that also seals the reasoning signatures
+/// and redacted data of the frames it forwards when `sealer` is set.
+#[allow(clippy::too_many_arguments)]
+fn drain_anthropic_sse_frames_sealed(
+    buf: &mut Vec<u8>,
+    acc: &mut AnthropicStreamUsage,
+    attempt_started: Instant,
+    first_token_seen: &mut bool,
+    client_facing_model: &str,
+    out: &mut Vec<u8>,
+    sealer: Option<&ReasoningSealer>,
+    finish: &mut crate::answer_finish::AnswerFinish,
+) -> DrainedFrames {
     let mut message_stop = false;
-    while let Some(end) = aisix_gateway::sse::find_frame_end(buf) {
-        let frame: Vec<u8> = buf.drain(..end).collect();
+    // Frames are read in place and their bytes dropped from `buf` once, at
+    // the end: a chunk of many frames would otherwise shift its remainder
+    // down once per frame.
+    let mut taken = 0;
+    while let Some(end) = aisix_gateway::sse::find_frame_end(&buf[taken..]) {
+        let frame = buf[taken..taken + end].to_vec();
+        taken += end;
         // The frame's WHOLE payload, not just its first `data:` line: this
         // is what feeds `response_text`, the text the end-of-stream output
         // guardrail scans, and a payload split over several `data:` lines
         // parses only once they are joined (#1100).
         if let Some(payload) = crate::redact::frame_payload(&frame) {
-            if let Ok(json) = serde_json::from_str::<Value>(payload.trim()) {
+            if let Ok(mut json) = serde_json::from_str::<Value>(payload.trim()) {
                 message_stop |= json.get("type").and_then(Value::as_str) == Some("message_stop");
+                if anthropic_stream_error(&json).is_some_and(|e| finish.completes_despite(&e)) {
+                    buf.clear();
+                    return DrainedFrames {
+                        message_stop,
+                        late_failure: true,
+                    };
+                }
+                if let Some(reason) = json.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    finish.finished_with(0, reason);
+                }
                 update_anthropic_usage(acc, &json, attempt_started, first_token_seen);
+                let sealed = sealer
+                    .filter(|s| {
+                        aisix_provider_anthropic::seal_reasoning_event(
+                            &mut json,
+                            &s.key,
+                            &s.provider_key,
+                        )
+                    })
+                    .and_then(|_| {
+                        let data = serde_json::to_string(&json).ok()?;
+                        // A payload the upstream split over several `data:`
+                        // lines is rewritten as one frame of its own rather
+                        // than relayed unsealed.
+                        crate::model_echo::splice_sse_frame(&frame, |_| {
+                            Some(data.clone().into_bytes())
+                        })
+                        .or_else(|| {
+                            let event = json.get("type").and_then(Value::as_str)?;
+                            Some(format!("event: {event}\ndata: {data}\n\n").into_bytes())
+                        })
+                    });
+                if let Some(sealed) = sealed {
+                    out.extend_from_slice(&sealed);
+                    continue;
+                }
             }
         }
         match crate::model_echo::restamp_sse_frame(
@@ -4321,7 +4672,11 @@ fn drain_anthropic_sse_frames(
             None => out.extend_from_slice(&frame),
         }
     }
-    message_stop
+    buf.drain(..taken);
+    DrainedFrames {
+        message_stop,
+        late_failure: false,
+    }
 }
 
 /// Drop guard that fires `on_complete` exactly once with the
@@ -4372,33 +4727,130 @@ impl<F: FnOnce(AnthropicStreamUsage)> AnthropicStreamGuard<F> {
     fn complete(&mut self) {
         if let Some((f, mut usage)) = self.slot.take() {
             let delivered = self.delivered.load(Ordering::Relaxed);
-            usage.chunks_delivered = delivered;
-            if delivered == 0 {
-                // No bytes crossed the wire (client aborted before the
-                // first chunk). Don't bill the completion side; keep
-                // prompt_tokens per the "prompts always billed"
-                // industry contract (#419 parity).
-                usage.completion_tokens = 0;
-                usage.cache_creation_tokens = 0;
-                usage.cache_creation_ttl = aisix_gateway::CacheCreationTtl::NONE;
-                usage.cache_read_tokens = 0;
-            }
-            // Token-estimation fallback (AISIX-Cloud#1074), after the #419
-            // gate. A floor-only completion count (message_start placeholder,
-            // no message_delta) is treated as missing so an aborted stream
-            // estimates from the delivered text; max() keeps the floor when
-            // the estimate has nothing to add.
-            if let Some(filled) = self.estimate.fill(estimate_inputs(&usage, delivered)) {
-                if filled.estimated {
-                    usage.prompt_tokens = filled.prompt_tokens;
-                    usage.completion_tokens = filled.completion_tokens.max(usage.completion_tokens);
-                    usage.usage_estimated = true;
-                    usage.estimated_counts = filled.counts;
-                }
-            }
+            settle_anthropic_usage(&mut usage, &mut self.estimate, delivered);
             f(usage);
         }
     }
+}
+
+/// A finished stream's record: the #419 gate, then the estimate of what the
+/// upstream never reported.
+fn settle_anthropic_usage(
+    usage: &mut AnthropicStreamUsage,
+    estimate: &mut crate::token_estimate::StreamEstimate,
+    delivered: u32,
+) {
+    usage.chunks_delivered = delivered;
+    if delivered == 0 {
+        // No bytes crossed the wire (client aborted before the
+        // first chunk). Don't bill the completion side; keep
+        // prompt_tokens per the "prompts always billed"
+        // industry contract (#419 parity).
+        usage.completion_tokens = 0;
+        usage.cache_creation_tokens = 0;
+        usage.cache_creation_ttl = aisix_gateway::CacheCreationTtl::NONE;
+        usage.cache_read_tokens = 0;
+    }
+    // Token-estimation fallback (AISIX-Cloud#1074), after the #419
+    // gate. A floor-only completion count (message_start placeholder,
+    // no message_delta) is treated as missing so an aborted stream
+    // estimates from the delivered text; max() keeps the floor when
+    // the estimate has nothing to add.
+    if let Some(filled) = estimate.fill(estimate_inputs(usage, delivered)) {
+        if filled.estimated {
+            usage.prompt_tokens = filled.prompt_tokens;
+            usage.completion_tokens = filled.completion_tokens.max(usage.completion_tokens);
+            usage.usage_estimated = true;
+            usage.estimated_counts = filled.counts;
+        }
+    }
+}
+
+/// This endpoint's reading of a stream a passthrough route relays.
+pub(crate) struct MessagesStreamReader {
+    usage: AnthropicStreamUsage,
+    estimate: crate::token_estimate::StreamEstimate,
+}
+
+impl MessagesStreamReader {
+    pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
+        let prompt = crate::token_estimate::PromptInput::AnthropicWire(request);
+        Self {
+            usage: AnthropicStreamUsage::default(),
+            estimate: crate::token_estimate::StreamEstimate::new(Some(
+                crate::token_estimate::Estimator::new(model, prompt),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for MessagesStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        // The route stamps the first frame itself.
+        update_anthropic_usage(&mut self.usage, event, Instant::now(), &mut true);
+        // Only this endpoint's own scan and capture read it.
+        self.usage.response_text.clear();
+        is_anthropic_stream_event(event)
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.input_tokens_reported
+            || self.usage.output_tokens_from_delta
+            || self.usage.prompt_tokens > 0
+            || self.usage.completion_tokens > 0
+    }
+
+    async fn count_ahead(&mut self, delivered: bool) {
+        self.estimate
+            .count_ahead(estimate_inputs(&self.usage, u32::from(delivered)))
+            .await;
+    }
+
+    fn settle(
+        mut self: Box<Self>,
+        delivered: bool,
+        estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        if !estimate {
+            self.estimate.disable();
+        }
+        settle_anthropic_usage(&mut self.usage, &mut self.estimate, u32::from(delivered));
+        let u = self.usage;
+        let usage = aisix_gateway::UsageStats {
+            cache_creation_ttl: u.cache_creation_ttl,
+            cache_creation_tokens: u.cache_creation_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            ..aisix_gateway::UsageStats::new(u.prompt_tokens, u.completion_tokens)
+        };
+        crate::token_estimate::AnswerRecord {
+            charged_tokens: messages_committed_tokens(&usage),
+            usage,
+            usage_estimated: u.usage_estimated,
+            estimated_counts: u.estimated_counts,
+            provider_request_id: u.provider_request_id,
+            provider_model_version: u.provider_model_version,
+            finish_reason: u.finish_reason,
+            service_tier: u.service_tier,
+        }
+    }
+}
+
+/// Whether `event` is one of a Messages stream's own, an in-band `error`
+/// aside: that one names no answer.
+pub(crate) fn is_anthropic_stream_event(event: &Value) -> bool {
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some(
+            "message_start"
+                | "message_delta"
+                | "message_stop"
+                | "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "ping"
+        )
+    )
 }
 
 /// What the passthrough stream's estimate counts, after the #419 gate.
@@ -4446,6 +4898,80 @@ impl<T> Stream for AnthropicDeliveryCounter<T> {
     }
 }
 
+/// Append `text` to the stream's content capture, bounded by `cap`.
+fn capture_text(usage: &mut AnthropicStreamUsage, cap: Option<u32>, text: &str) {
+    if let Some(cap) = cap {
+        let room = (cap as usize).saturating_sub(usage.response_text.len());
+        let mut cut = room.min(text.len());
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        usage.response_text.push_str(&text[..cut]);
+    }
+}
+
+/// How a window hold reads an Anthropic-native frame: each content block's
+/// text is a channel; thinking is reasoning, never scanned; a tool call's
+/// name and arguments are scanned whole with every window.
+fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
+    use crate::sse_window::{FrameClass, ToolPiece};
+    let key = v
+        .get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .to_string();
+    let str_at = |v: Option<&Value>, k: &str| {
+        v.and_then(|v| v.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => {
+            let delta = v.get("delta");
+            match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
+                Some("text_delta") => {
+                    FrameClass::text(key, str_at(delta, "text"), &["delta", "text"])
+                }
+                Some("input_json_delta") => FrameClass::Tool(vec![ToolPiece::arguments(
+                    key,
+                    str_at(delta, "partial_json"),
+                )]),
+                Some("thinking_delta" | "signature_delta") => {
+                    FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
+                }
+                _ => FrameClass::Other,
+            }
+        }
+        Some("content_block_start") => {
+            let block = v.get("content_block");
+            match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
+                Some("text") => {
+                    FrameClass::text(key, str_at(block, "text"), &["content_block", "text"])
+                }
+                Some("thinking" | "redacted_thinking") => {
+                    FrameClass::Reasoning(crate::held_content::anthropic_event_parts(v).reasoning)
+                }
+                Some(_) if block.and_then(|b| b.get("name")).is_some() => {
+                    let input = block
+                        .and_then(|b| b.get("input"))
+                        .filter(|i| !i.is_null() && i.as_object().is_none_or(|o| !o.is_empty()))
+                        .map(Value::to_string)
+                        .unwrap_or_default();
+                    // The name, then the input, apart from each other and
+                    // from the `input_json_delta`s keyed on the block.
+                    FrameClass::Tool(vec![
+                        ToolPiece::name(format!("{key}/start"), str_at(block, "name")),
+                        ToolPiece::arguments(None, input),
+                    ])
+                }
+                _ => FrameClass::Other,
+            }
+        }
+        _ => FrameClass::Other,
+    }
+}
+
 /// Wrap an Anthropic upstream byte stream so token usage is parsed
 /// in-flight and `on_complete` fires once at end-of-stream (or
 /// client-disconnect) with the accumulated counts. Bytes are forwarded
@@ -4477,6 +5003,9 @@ fn build_anthropic_passthrough_stream<S, F>(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `AnthropicStreamGuard::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    // Set for a non-Claude endpoint: its thinking signatures and redacted
+    // data reach the client sealed for this provider key.
+    sealer: Option<ReasoningSealer>,
     on_complete: F,
 ) -> AnthropicDeliveryCounter<reqwest::Result<Bytes>>
 where
@@ -4491,6 +5020,37 @@ where
     // bytes already sent. See `anthropic_stream_hold_policy` for which
     // chains hold.
     let hold_policy = anthropic_stream_hold_policy(output_guardrail.as_deref());
+    // A window policy releases the held frames window by window
+    // (`crate::sse_window`); the others hold the whole response.
+    let mut window = output_guardrail.as_ref().and_then(|chain| {
+        let policy = aisix_guardrails::Guardrail::stream_output_policy(chain.as_ref());
+        let chain: Arc<dyn aisix_guardrails::Guardrail> = chain.clone();
+        crate::sse_window::FrameWindow::new(&chain, &policy, anthropic_frame_class)
+    });
+    // Masks the content capture's held text; records nothing on the request.
+    let capture_chain = output_guardrail
+        .as_ref()
+        .filter(|_| content_cap.is_some())
+        .map(|chain| chain.without_audit());
+    // Recomputes masks already applied, to find the frames that repeat a
+    // masked text; records nothing on the request.
+    let quiet_chain = output_guardrail
+        .as_ref()
+        .filter(|_| window.is_some())
+        .map(|chain| chain.without_audit());
+    let window_synth = {
+        let model_label = model_label.clone();
+        move |text: String| aisix_gateway::ChatResponse {
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: String::new(),
+            model: model_label.clone(),
+            message: aisix_gateway::ChatMessage::assistant(text),
+            finish_reason: aisix_gateway::FinishReason::Stop,
+            usage: aisix_gateway::UsageStats::new(0, 0),
+            service_tier: None,
+        }
+    };
     let inner = async_stream::stream! {
         let mut guard = AnthropicStreamGuard {
             slot: Some((on_complete, AnthropicStreamUsage::default())),
@@ -4503,6 +5063,10 @@ where
         // A drained frame was `message_stop`; once it is forwarded (live, or
         // released from the hold-back buffer) the count runs ahead of it.
         let mut message_stop_seen = false;
+        let mut finish = crate::answer_finish::AnswerFinish::single(&model_label);
+        // The upstream failed after its finished answer: the response ends
+        // here, on `message_stop`.
+        let mut late_failure = false;
         // Whole-response hold-back buffer (BufferFull policies only).
         let mut held: Vec<u8> = Vec::new();
         let mut held_len = crate::held_content::HeldBytes::default();
@@ -4518,18 +5082,38 @@ where
         // The cap was hit under fail-open: `held` went out unscanned and the
         // rest of the response streams live, with no output scan.
         let mut released = false;
+        // A whole-response hold sent nothing, so the content capture of a
+        // stream that stops on a refusal or an upstream error is the held
+        // text, masked by the chain's local rules, read off the held frames.
+        macro_rules! mask_held_capture {
+            () => {
+                if let (true, None, Some(c)) = (hold.is_some(), window.as_ref(), capture_chain.as_ref()) {
+                    let mut text = crate::redact::anthropic_sse_text(&held);
+                    crate::redact::redact_captured_output(c, &mut text);
+                    guard.usage().response_text.clear();
+                    capture_text(guard.usage(), content_cap, &text);
+                }
+            };
+        }
         // Live-forward with an output chain (monitor-only): a bounded copy of
         // the forwarded frames, so the end-of-stream check can judge the
         // slots the hold-back mask walk would rewrite (#1027). `None` once
         // it outgrows the cap; the check then falls back to the text.
         let mut live_copy: Option<Vec<u8>> =
             (hold_policy.is_none() && output_guardrail.is_some()).then(Vec::new);
-        while let Some(item) = upstream.next().await {
+        if output_guardrail.is_some() && window.is_none() {
+            guard.usage().scan_text = Some(crate::sse_window::ScanText::default());
+        }
+        while let Some(item) = if late_failure { None } else { upstream.next().await } {
             if let Ok(bytes) = &item {
                 // A native bridge rendered this error frame for the caller.
                 // Record its typed cause before the SSE parser sees the bytes.
-                if let Some(failure) = native_failure.as_ref().and_then(|slot| slot.get()) {
-                    guard.usage().failure.get_or_insert_with(|| failure.clone());
+                if let Some(err) = native_failure.as_ref().and_then(|slot| slot.get()) {
+                    if finish.completes_despite(err) {
+                        late_failure = true;
+                        break;
+                    }
+                    crate::attempt::StreamFailure::record(&mut guard.usage().failure, err);
                 }
                 // Accumulate, then drain every COMPLETE frame — restamped
                 // with the caller's model name — into `forward`. The client
@@ -4537,14 +5121,24 @@ where
                 // trailing remainder until its terminator arrives.
                 buf.extend_from_slice(bytes);
                 let mut forward: Vec<u8> = Vec::new();
-                message_stop_seen |= drain_anthropic_sse_frames(
+                // Under a window the content capture is what goes out, not
+                // what arrives.
+                let arrived_from = guard.usage().response_text.len();
+                let drained = drain_anthropic_sse_frames_sealed(
                     &mut buf,
                     guard.usage(),
                     attempt_started,
                     &mut first_token_seen,
                     &model_label,
                     &mut forward,
+                    sealer.as_ref(),
+                    &mut finish,
                 );
+                message_stop_seen |= drained.message_stop;
+                late_failure = drained.late_failure;
+                if window.is_some() && hold.is_some() {
+                    guard.usage().response_text.truncate(arrived_from);
+                }
                 // Bound the frame buffer (PR #436 audit MEDIUM-2). The
                 // happy path drains complete frames above, so `buf`
                 // only retains a partial trailing frame — normally a
@@ -4576,6 +5170,7 @@ where
                              it unscanned",
                         );
                         guard.usage().record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
+                        mask_held_capture!();
                         // `unscannable_body`, not `output_buffer_exceeded`:
                         // the frame is refused because it never reached the
                         // scan, not because of its size. The hold-back cap
@@ -4590,6 +5185,80 @@ where
                          restamp skipped for the oversized frame)"
                     );
                     forward.append(&mut buf);
+                }
+                if let (Some(w), true) = (window.as_mut(), hold.is_some()) {
+                    // Window: frames go out as each window scans clean.
+                    let mut hits = Vec::new();
+                    let mut bypass = String::new();
+                    let (mut out, end) = w
+                        .offer_all(&std::mem::take(&mut forward), &window_synth, &mut hits, &mut bypass)
+                        .await;
+                    guard.usage().monitor_hits.extend(hits);
+                    crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, w.take_counts());
+                    let sent_text = w.take_wire_text();
+                    capture_text(guard.usage(), content_cap, &sent_text);
+                    let mut refusal: Option<(Option<String>, Option<String>)> = None;
+                    match end {
+                        None => {}
+                        Some(crate::sse_window::FrameEnd::Blocked { reason, guardrail_name, unavailable }) => {
+                            tracing::warn!(
+                                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                                guardrail_hook = "output",
+                                model = %model_label,
+                                reason = %reason,
+                                "guardrail blocked streaming /v1/messages passthrough response (window)",
+                            );
+                            refusal = Some((guardrail_name, unavailable));
+                        }
+                        Some(crate::sse_window::FrameEnd::OverCap { max_buffer_bytes, fail_open: false, .. }) => {
+                            tracing::warn!(
+                                guardrail_name = output_guardrail.as_deref().and_then(|c| crate::guardrail_stream::output_buffer_owner(c)),
+                                guardrail_hook = "output",
+                                max_buffer_bytes,
+                                "streaming /v1/messages passthrough exceeded hold-back cap; failing closed",
+                            );
+                            if let Some(chain) = output_guardrail.as_ref() {
+                                aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
+                            }
+                            refusal = Some((None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned())));
+                        }
+                        Some(crate::sse_window::FrameEnd::OverCap { fail_open: true, rest, .. }) => {
+                            // `on_buffer_exceeded: fail_open`: release what is
+                            // held unscanned, with the masks a window member
+                            // already decided for it, then stream the rest.
+                            if let Some(chain) = output_guardrail.as_ref() {
+                                crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                            }
+                            let held_text = w.held_text();
+                            capture_text(guard.usage(), content_cap, &held_text);
+                            let rest_text = w.text_of(&rest);
+                            capture_text(guard.usage(), content_cap, &rest_text);
+                            out.extend(w.release_unscanned(&rest));
+                            hold = None;
+                            released = true;
+                        }
+                    }
+                    if !out.is_empty() {
+                        if guard.usage().downstream_latency_ms == 0 {
+                            guard.usage().downstream_latency_ms =
+                                crate::attempt::measured_ms(started.elapsed());
+                        }
+                        if message_stop_seen {
+                            guard.count_ahead(true).await;
+                        }
+                        yield Ok(Bytes::from(out));
+                    }
+                    if let Some((guardrail_name, unavailable)) = refusal {
+                        guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                        if let (Some(w), Some(chain)) = (window.as_mut(), capture_chain.as_ref()) {
+                            let mut held = w.held_text();
+                            crate::redact::redact_captured_output(chain, &mut held);
+                            capture_text(guard.usage(), content_cap, &held);
+                        }
+                        yield Ok(Bytes::from(guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref())));
+                        return;
+                    }
+                    continue;
                 }
                 if let Some((max_hold, fail_open)) = hold {
                     // Hold-back: withhold the bytes until the end-of-stream
@@ -4638,18 +5307,212 @@ where
             // hold-back mode an Err lands here too: it is forwarded and
             // the held (unscanned) content is dropped — fail closed.
             if let Err(e) = &item {
-                crate::attempt::StreamFailure::record(
-                    &mut guard.usage().failure,
-                    &crate::dispatch::reqwest_error_to_bridge(e, attempt_started),
-                );
+                let err = crate::dispatch::reqwest_error_to_bridge(e, attempt_started);
+                if finish.completes_despite(&err) {
+                    late_failure = true;
+                    break;
+                }
+                crate::attempt::StreamFailure::record(&mut guard.usage().failure, &err);
             }
+            if let (Some(w), Some(chain), true) = (window.as_mut(), capture_chain.as_ref(), hold.is_some()) {
+                let mut held = w.held_text();
+                crate::redact::redact_captured_output(chain, &mut held);
+                capture_text(guard.usage(), content_cap, &held);
+            }
+            mask_held_capture!();
             yield item;
             if hold.is_some() {
                 return;
             }
         }
         if let Some(e) = read_timeout.fired() {
-            crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+            if finish.completes_despite(&e) {
+                late_failure = true;
+            } else {
+                crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+            }
+        }
+        // An `error` event the upstream did not terminate is one all the same.
+        late_failure |= crate::redact::frame_payload(&buf)
+            .and_then(|payload| serde_json::from_str::<Value>(payload.trim()).ok())
+            .and_then(|event| anthropic_stream_error(&event))
+            .is_some_and(|err| finish.completes_despite(&err));
+        if late_failure {
+            // Whatever frame the upstream left unfinished gives way to the
+            // one the client still waits for.
+            buf.clear();
+            if !message_stop_seen {
+                buf.extend_from_slice(MESSAGE_STOP_FRAME);
+            }
+            guard.usage().reached_end = true;
+        }
+        if let (Some(mut w), true) = (window.take(), hold.is_some()) {
+            // A final frame the upstream never terminated is sealed and
+            // offered like the rest; one that does not parse is dropped.
+            let mut tail = std::mem::take(&mut buf);
+            if !tail.is_empty() {
+                if let Some(payload) = crate::redact::frame_payload(&tail) {
+                    if let Ok(json) = serde_json::from_str::<Value>(payload.trim()) {
+                        update_anthropic_usage(guard.usage(), &json, attempt_started, &mut first_token_seen);
+                    }
+                }
+                tail = crate::model_echo::restamp_sse_frame(
+                    &tail,
+                    &model_label,
+                    crate::model_echo::anthropic_message_model,
+                )
+                .unwrap_or(tail);
+                if let crate::redact::SseTailSeal::Dropped { dropped } =
+                    crate::redact::seal_buffered_sse(&mut tail).tail
+                {
+                    tracing::warn!(
+                        guardrail_hook = "output",
+                        dropped,
+                        "streaming /v1/messages passthrough ended on an SSE frame that \
+                         could not be scanned; dropping it rather than releasing it past \
+                         the output guardrail",
+                    );
+                }
+            }
+            let mut hits = Vec::new();
+            let mut bypass = String::new();
+            let (mut out, end) = w.offer_all(&tail, &window_synth, &mut hits, &mut bypass).await;
+            // What the tail released goes out ahead of anything still held.
+            let tail_text = w.take_wire_text();
+            capture_text(guard.usage(), content_cap, &tail_text);
+            guard.usage().monitor_hits.extend(hits);
+            guard.usage().reached_end = true;
+            let mut refusal: Option<(Option<String>, Option<String>)> = match end {
+                None => None,
+                Some(crate::sse_window::FrameEnd::Blocked { reason, guardrail_name, unavailable }) => {
+                    tracing::warn!(
+                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                        guardrail_hook = "output",
+                        model = %model_label,
+                        reason = %reason,
+                        "guardrail blocked streaming /v1/messages passthrough response (window)",
+                    );
+                    Some((guardrail_name, unavailable))
+                }
+                Some(crate::sse_window::FrameEnd::OverCap { fail_open: true, rest, .. }) => {
+                    if let Some(chain) = output_guardrail.as_ref() {
+                        crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
+                    }
+                    let held_text = w.held_text();
+                    capture_text(guard.usage(), content_cap, &held_text);
+                    let rest_text = w.text_of(&rest);
+                    capture_text(guard.usage(), content_cap, &rest_text);
+                    out.extend(w.release_unscanned(&rest));
+                    released = true;
+                    None
+                }
+                Some(crate::sse_window::FrameEnd::OverCap { .. }) => {
+                    if let Some(chain) = output_guardrail.as_ref() {
+                        aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
+                    }
+                    Some((None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned())))
+                }
+            };
+            // End of the stream: each member scans what it has not, then the
+            // segment pass masks the held frames as the hold-back release does.
+            // An upstream failure with no output is the provider's answer,
+            // and reaches the client as such.
+            let judged = w.saw_output() || guard.usage().failure.is_none();
+            if let (None, false, Some(chain), true) = (&refusal, released, output_guardrail.as_ref(), judged) {
+                let rest = w.scan_rest(&window_synth).await;
+                if rest.is_some() || w.holds_text() {
+                    let (verdict, hits) =
+                        rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
+                    guard.usage().monitor_hits.extend(hits);
+                    let (mut held, _held_share) = w.take_held_counted();
+                    let original = held.clone();
+                    let mut seg_counts = crate::redact::RedactionCounts::new();
+                    let mut seg_hits = Vec::new();
+                    let verdict = crate::redact::moderate_body(
+                        chain.as_ref(),
+                        crate::redact::Direction::Output,
+                        None,
+                        verdict,
+                        &mut seg_counts,
+                        &mut seg_hits,
+                        |g| match crate::redact::redact_anthropic_sse(g, &held) {
+                            Some((rewritten, counts)) => {
+                                held = rewritten;
+                                counts
+                            }
+                            None => crate::redact::RedactionCounts::new(),
+                        },
+                    )
+                    .await;
+                    guard.usage().monitor_hits.extend(seg_hits);
+                    crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, seg_counts);
+                    if let aisix_guardrails::GuardrailVerdict::Block { reason, guardrail_name, unavailable } = verdict {
+                        tracing::warn!(
+                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                            guardrail_hook = "output",
+                            model = %model_label,
+                            reason = %reason,
+                            "guardrail blocked streaming /v1/messages passthrough response",
+                        );
+                        refusal = Some((guardrail_name, unavailable));
+                        // What the capture reads of the held text below.
+                        let (_, text) = w.finish(&held, &|_| None);
+                        let mut text = text;
+                        if let Some(c) = capture_chain.as_ref() {
+                            crate::redact::redact_captured_output(c, &mut text);
+                            capture_text(guard.usage(), content_cap, &text);
+                        }
+                    } else {
+                        if let Some((rewritten, counts)) = crate::redact::redact_anthropic_sse(chain.as_ref(), &held) {
+                            held = rewritten;
+                            crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, counts);
+                        }
+                        let held = w.keep_frames(&original, held);
+                        let mask = |t: &str| {
+                            quiet_chain.as_ref().and_then(|c| {
+                                aisix_guardrails::Guardrail::redact_output_text(c, t).map(|r| r.text)
+                            })
+                        };
+                        let (bytes, text) = w.finish(&held, &mask);
+                        out.extend(bytes);
+                        capture_text(guard.usage(), content_cap, &text);
+                    }
+                } else {
+                    let held = w.take_held();
+                    let (bytes, _) = w.finish(&held, &|_| None);
+                    out.extend(bytes);
+                }
+            } else if refusal.is_none() && !released {
+                let held = w.take_held();
+                let (bytes, _) = w.finish(&held, &|_| None);
+                out.extend(bytes);
+            }
+            crate::redact::merge_counts(&mut guard.usage().redacted_entity_counts, w.take_counts());
+            let sent_text = w.take_wire_text();
+            capture_text(guard.usage(), content_cap, &sent_text);
+            if refusal.is_some() {
+                if let Some(chain) = capture_chain.as_ref() {
+                    let mut held = w.held_text();
+                    crate::redact::redact_captured_output(chain, &mut held);
+                    capture_text(guard.usage(), content_cap, &held);
+                }
+            }
+            if !out.is_empty() {
+                if guard.usage().downstream_latency_ms == 0 {
+                    guard.usage().downstream_latency_ms =
+                        crate::attempt::measured_ms(started.elapsed());
+                }
+                guard.count_ahead(true).await;
+                yield Ok(Bytes::from(out));
+            }
+            if let Some((guardrail_name, unavailable)) = refusal {
+                guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                yield Ok(Bytes::from(guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref())));
+                return;
+            }
+            guard.count_ahead(false).await;
+            guard.complete();
+            return;
         }
         // A non-conformant upstream can end without terminating its last
         // frame. Those bytes were never forwarded (they are still the
@@ -4766,6 +5629,7 @@ where
                 "streaming /v1/messages passthrough exceeded hold-back cap; failing closed",
             );
             guard.usage().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
+            mask_held_capture!();
             if let Some(chain) = output_guardrail.as_ref() {
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
@@ -4830,17 +5694,17 @@ where
             // Clone (not take) when content capture is on, so the assembled
             // response survives for the on_complete content capture below;
             // otherwise take it (nothing downstream reads it).
-            let mut text = if content_cap.is_some() {
-                guard.usage().response_text.clone()
-            } else {
-                std::mem::take(&mut guard.usage().response_text)
+            let scan = guard.usage().scan_text.take();
+            let mut text = match &scan {
+                Some(scan) => scan.text().into_owned(),
+                None if content_cap.is_some() => guard.usage().response_text.clone(),
+                None => std::mem::take(&mut guard.usage().response_text),
             };
             // Live-forward (no hold) has no held frames to walk, so the
             // segment passes read what went out: the forwarded frames (#1027),
-            // or the accumulated text once the copy outgrew its bound — the
-            // one slot there is. Read-only: those bytes are already gone.
+            // or the accumulated text and arguments once the copy outgrew its
+            // bound. Read-only: those bytes are already gone.
             let live_frames = if hold.is_some() { None } else { live_copy.take() };
-            let live_text = (hold.is_none() && live_frames.is_none()).then(|| text.clone());
             // #1100: an excised frame is not released, but a forbidden
             // literal inside it must still block the response — the block
             // pass reads raw text, so it can scan a payload nothing could
@@ -4878,6 +5742,7 @@ where
                 // monitor-mode members and the local kinds (#1027).
                 let mut seg_counts = crate::redact::RedactionCounts::new();
                 let mut seg_hits = Vec::new();
+                let mut seg_rewrote = false;
                 let local_extra = unscanned
                     .iter()
                     .map(|t| aisix_guardrails::ScanSegment {
@@ -4899,6 +5764,7 @@ where
                             return match crate::redact::redact_anthropic_sse(g, &held) {
                                 Some((rewritten, counts)) => {
                                     held = rewritten;
+                                    seg_rewrote = true;
                                     counts
                                 }
                                 None => crate::redact::RedactionCounts::new(),
@@ -4906,15 +5772,17 @@ where
                         }
                         if let Some(frames) = live_frames.as_deref() {
                             let _ = crate::redact::redact_anthropic_sse(g, frames);
-                        } else if let Some(t) = live_text.as_deref() {
-                            let _ = g.redact_output_text(t);
+                        } else if let Some(scan) = &scan {
+                            scan.offer(g);
                         }
                         crate::redact::RedactionCounts::new()
                     },
                 )
                 .await;
                 guard.usage().monitor_hits.extend(seg_hits);
-                if hold.is_some() && !seg_counts.is_empty() {
+                // Not read off the counts: a service may rewrite without
+                // naming anything.
+                if seg_rewrote {
                     // Bedrock masked the held bytes — rebuild the content-
                     // capture accumulator from the masked text channels
                     // (the sync redactor can't reproduce a provider-side
@@ -4948,6 +5816,7 @@ where
                     );
                     blocked = true;
                     guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                    mask_held_capture!();
                     let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
                     yield Ok(Bytes::from(frame));
                 }
@@ -5068,6 +5937,33 @@ fn emit_access_log(
 mod stream_failure_tests {
     use super::*;
 
+    #[test]
+    fn a_repeated_message_start_never_lowers_a_count() {
+        let mut usage = AnthropicStreamUsage::default();
+        for (input, created, read) in [(100, 20, 30), (1, 2, 3)] {
+            let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+                "input_tokens": input,
+                "cache_creation_input_tokens": created,
+                "cache_creation": {"ephemeral_1h_input_tokens": created},
+                "cache_read_input_tokens": read,
+            }}});
+            update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
+        }
+        // The same count without its split keeps the split already read.
+        let event = serde_json::json!({"type": "message_start", "message": {"usage": {
+            "cache_creation_input_tokens": 20,
+        }}});
+        update_anthropic_usage(&mut usage, &event, Instant::now(), &mut true);
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cache_creation_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 30);
+        let first = serde_json::json!({"ephemeral_1h_input_tokens": 20});
+        assert_eq!(
+            usage.cache_creation_ttl,
+            aisix_gateway::CacheCreationTtl::from_anthropic(Some(&first))
+        );
+    }
+
     /// Anthropic's in-band `error` event is the stream's failure, at the
     /// status its error type documents; one whose body does not parse is
     /// still one, just without a status of its own.
@@ -5123,6 +6019,7 @@ mod tests {
             "model".into(),
             None,
             None,
+            None,
             move |usage| {
                 let _ = tx.send(usage.failure);
             },
@@ -5140,6 +6037,39 @@ mod tests {
             failure.error_message,
             format!("transport error: {diagnostic}")
         );
+    }
+
+    #[tokio::test]
+    async fn a_platform_stream_failing_after_its_stop_reason_ends_on_message_stop() {
+        use super::*;
+
+        let finish = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n";
+        let frames = futures::stream::iter([
+            Ok(Bytes::from_static(finish.as_bytes())),
+            Err(aisix_gateway::BridgeError::Transport("reset".into())),
+        ]);
+        let (_, frames, failure) =
+            Upstream::Native(aisix_gateway::NativeMessages::Stream(Box::pin(frames))).into_sse();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = build_anthropic_passthrough_stream(
+            frames,
+            Default::default(),
+            failure,
+            Instant::now(),
+            Instant::now(),
+            None,
+            "model".into(),
+            None,
+            None,
+            None,
+            move |usage| {
+                let _ = tx.send((usage.failure, usage.reached_end));
+            },
+        );
+        let output: Vec<Bytes> = stream.map(Result::unwrap).collect().await;
+        let expected = [finish.as_bytes(), MESSAGE_STOP_FRAME].concat();
+        assert_eq!(output.concat(), expected);
+        assert!(matches!(rx.await.unwrap(), (None, true)));
     }
 
     use aisix_core::resource::ResourceEntry;
@@ -6748,6 +7678,38 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         ));
     }
 
+    /// Draining a chunk of many frames is linear in its bytes: shifting the
+    /// remainder of `buf` down once per frame would move ~n²/2 bytes here,
+    /// terabytes, where reading in place takes about a second unoptimised.
+    /// Every complete frame is forwarded and the unfinished one stays.
+    #[test]
+    fn draining_one_large_chunk_is_linear() {
+        use super::{drain_anthropic_sse_frames, AnthropicStreamUsage};
+
+        let frame: &[u8] = b": keep-alive ping from the upstream\n\n";
+        let count = 1_000_000;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = frame.repeat(count);
+            buf.extend_from_slice(b"data: {\"type\"");
+            let mut out = Vec::new();
+            drain_anthropic_sse_frames(
+                &mut buf,
+                &mut AnthropicStreamUsage::default(),
+                std::time::Instant::now(),
+                &mut false,
+                "gw-alias",
+                &mut out,
+            );
+            let _ = tx.send((buf, out));
+        });
+        let (buf, out) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("draining a large chunk did not finish in linear time");
+        assert_eq!(buf, b"data: {\"type\"");
+        assert_eq!(out, frame.repeat(count));
+    }
+
     #[test]
     fn sse_frame_parser_reads_a_cr_framed_stream() {
         use super::{drain_anthropic_sse_frames, AnthropicStreamUsage};
@@ -7004,7 +7966,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
             out
         }
 
-        // Expected prompt for one user message "Hello" (cl100k fallback):
+        // Expected prompt for one user message "Hello" (o200k fallback):
         // 3 per-message + "user" (1) + "Hello" (1) + 3 reply priming = 8.
         // Floor-only (message_start placeholder, no message_delta) with
         // delivered text: the floor counts as missing, the estimate wins.
@@ -7083,7 +8045,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
         fill_missing_anthropic_metrics(
             &mut m,
             "relay-claude",
-            || body.clone(),
+            || crate::token_estimate::PromptInput::Anthropic(body.clone()),
             || anthropic_estimation_output_text(&resp),
             || None,
             None,
@@ -7102,7 +8064,7 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
         fill_missing_anthropic_metrics(
             &mut m,
             "relay-claude",
-            || body.clone(),
+            || crate::token_estimate::PromptInput::Anthropic(body.clone()),
             || panic!("output extractor must not run when usage is complete"),
             || None,
             None,
@@ -7393,14 +8355,9 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     /// refuses must be recorded as a guardrail block.
     ///
     /// The refusal happens after the response head is out, so the caller
-    /// gets a 200 followed by a terminal `error` frame — and the usage row,
-    /// which is emitted from the stream's Drop guard, therefore also
-    /// carries 200 with the upstream's tokens. Everything about it read as
-    /// a clean delivery: the request was refused, the held content dropped,
-    /// and neither the row's status nor its flag said so. `guardrail_blocked`
-    /// is the only field that can — the status must stay 200 because that
-    /// is what the caller was actually sent, which is the same shape
-    /// `/v1/chat/completions` records.
+    /// gets a 200 followed by a terminal `error` frame; the usage row records
+    /// the refusal as a `422` marked `guardrail_blocked`, with the upstream's
+    /// tokens, as a refused non-streamed response is recorded.
     ///
     /// Both streaming relays are driven, because each accumulates into its
     /// own struct and so needed the flag wired separately: the Anthropic
@@ -7497,10 +8454,9 @@ data: [DONE]\n\n";
             // customer was charged for would be the wrong repair.
             assert_eq!(event.prompt_tokens, 11, "{relay}");
             assert_eq!(event.completion_tokens, 9, "{relay}");
-            // A refusal is not an abandonment. Both relays report the 200 the
-            // caller's response head already committed, which is what
-            // `/v1/chat/completions` records for the same event.
-            assert_eq!(event.status_code, 200, "{relay}");
+            // A refusal is recorded as the 422 a refused non-streamed
+            // response gets, not the 200 head the caller already received.
+            assert_eq!(event.status_code, 422, "{relay}");
         }
     }
 
@@ -7510,9 +8466,8 @@ data: [DONE]\n\n";
     ///
     /// This arm returns mid-stream, before the upstream-EOF marker, so
     /// `reached_end` stays false and the row used to report `499`: "the
-    /// caller went away". Nobody went away — the gateway refused. chat.rs
-    /// gets 200 here by `break`ing out to its EOF marker; this reaches the
-    /// same answer off the flag, which leaves `reached_end` meaning what its
+    /// caller went away". Nobody went away — the gateway refused, and the
+    /// row says so off the flag, which leaves `reached_end` meaning what its
     /// doc says.
     #[tokio::test]
     async fn streaming_holdback_overflow_is_a_block_not_an_abandonment() {
@@ -7903,15 +8858,15 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     }
 
     /// Every fail-closed arm reports the same way: the gateway ended this, so
-    /// it is a 200 carrying `guardrail_blocked`, not the 499 a client
+    /// it is a 422 carrying `guardrail_blocked`, not the 499 a client
     /// abandonment would produce (AISIX-Cloud#1428). Asserted per arm because
     /// each sets the flag itself — drop `guardrail_blocked = true` from any one
     /// of them and only its own test can notice.
     fn assert_refused_not_abandoned(event: &aisix_obs::UsageEvent) {
         assert!(event.guardrail_blocked, "a refusal is a guardrail block");
         assert_eq!(
-            event.status_code, 200,
-            "a fail-closed refusal is not a client abandonment"
+            event.status_code, 422,
+            "a fail-closed refusal is a guardrail block, not a client abandonment"
         );
     }
 
@@ -8120,5 +9075,171 @@ data: [DONE]\n\n";
             Some("gpt-4o"),
             "an abandoned stream must still name the target it was dispatched to",
         );
+    }
+
+    /// A native Anthropic stream under a `pii` row in `window` mode: what the
+    /// caller reads and the usage event it leaves.
+    async fn native_window_case(
+        parts: &[&str],
+        tool: &[String],
+        row: serde_json::Value,
+    ) -> (StatusCode, String, aisix_obs::UsageEvent) {
+        use aisix_obs::UsageSink;
+        use serde_json::json;
+        let ev =
+            |v: serde_json::Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let upstream = MockServer::builder().start().await;
+        let mut sse = ev(
+            json!({"type": "message_start", "message": {"id": "msg_w", "type": "message", "role": "assistant", "content": [], "model": "claude-3-5-haiku-20241022", "stop_reason": null, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+        );
+        sse.push_str(&ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})));
+        sse.push_str(&ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "pondering"}})));
+        sse.push_str(&ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIGxyz"}})));
+        sse.push_str(&ev(json!({"type": "content_block_stop", "index": 0})));
+        sse.push_str(&ev(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}})));
+        for t in parts {
+            sse.push_str(&ev(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": t}})));
+        }
+        sse.push_str(&ev(json!({"type": "content_block_stop", "index": 1})));
+        if !tool.is_empty() {
+            sse.push_str(&ev(json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}})));
+            for p in tool {
+                sse.push_str(&ev(json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": p}})));
+            }
+            sse.push_str(&ev(json!({"type": "content_block_stop", "index": 2})));
+        }
+        sse.push_str(&ev(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}})));
+        sse.push_str(&ev(json!({"type": "message_stop"})));
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&upstream)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let snap = new_snap_anthropic(&upstream.uri());
+        snap.models.insert(anthropic_model("my-claude"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let mut row = row;
+        row["name"] = "window-row".into();
+        row["enabled"] = true.into();
+        row["kind"] = "pii".into();
+        row["hook_point"] = "output".into();
+        row["stream_processing_mode"] = "window".into();
+        row["window_size"] = 24.into();
+        row["window_overlap_size"] = 4.into();
+        let row: aisix_core::models::Guardrail = serde_json::from_value(row).unwrap();
+        crate::seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-window", row, 1));
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("anthropic", Arc::new(AnthropicBridge::new()));
+        let state = crate::ProxyState::new(SnapshotHandle::new(snap), hub, &cfg())
+            .without_cache()
+            .with_usage_sink(UsageSink::new(tx));
+        let resp = crate::build_router(state)
+            .oneshot(make_req(serde_json::json!({
+                "model": "my-claude",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 100,
+                "stream": true,
+            })))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(2000), rx.recv())
+            .await
+            .expect("usage event was never emitted")
+            .expect("usage event sender dropped");
+        (status, body, event)
+    }
+
+    const NATIVE_WINDOW_TEXT: [&str; 8] = [
+        "The quick brown fox ",
+        "jumps over. Mail ",
+        "ann",
+        "a@exam",
+        "ple.com today. ",
+        "More filler text to ",
+        "fill the windows. ",
+        "The end. ",
+    ];
+
+    #[tokio::test]
+    async fn native_window_masks_a_split_value_and_keeps_the_signature() {
+        let (status, body, event) = native_window_case(
+            &NATIVE_WINDOW_TEXT,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("example.com"), "{body}");
+        assert!(body.contains("[EMAIL_REDACTED]"), "{body}");
+        assert!(body.contains("\"signature\":\"SIGxyz\""), "{body}");
+        assert!(body.contains("message_stop"), "{body}");
+        assert!(!event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn native_window_block_ends_on_the_error_event() {
+        const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let mut parts = NATIVE_WINDOW_TEXT.to_vec();
+        parts.insert(6, JWT);
+        parts.insert(7, " after. ");
+        let (status, body, event) = native_window_case(
+            &parts,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}, {"type": "jwt", "action": "block"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(JWT), "{body}");
+        assert!(body.contains("The quick brown fox "), "{body}");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(!body.contains("message_stop"), "{body}");
+        assert!(event.guardrail_blocked);
+    }
+
+    #[tokio::test]
+    async fn native_window_tool_cap_fail_open_is_a_recorded_bypass() {
+        let tool: Vec<String> = (0..12)
+            .map(|i| format!("{{\"n{i}\":\"{}\"}}", "a".repeat(30)))
+            .collect();
+        let (status, body, event) = native_window_case(
+            &NATIVE_WINDOW_TEXT,
+            &tool,
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 200, "on_buffer_exceeded": "fail_open"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("message_stop"), "{body}");
+        assert_eq!(
+            event.guardrail_bypassed_reason,
+            crate::error::TAG_OUTPUT_BUFFER_EXCEEDED
+        );
+    }
+
+    #[tokio::test]
+    async fn native_window_fail_closed_cap_refuses_the_held_token() {
+        let long = "t".repeat(600);
+        let mut parts = NATIVE_WINDOW_TEXT.to_vec();
+        parts.push(&long);
+        let (status, body, event) = native_window_case(
+            &parts,
+            &[],
+            serde_json::json!({"detectors": [{"type": "email", "action": "mask"}], "max_buffer_bytes": 300, "on_buffer_exceeded": "fail_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains(&long), "the held token went out");
+        assert!(
+            body.contains(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
+            "{body}"
+        );
+        assert!(event.guardrail_blocked);
     }
 }

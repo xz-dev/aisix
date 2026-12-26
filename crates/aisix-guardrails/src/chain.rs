@@ -21,7 +21,8 @@ use aisix_core::models::{
 
 use crate::audit::GuardrailAuditLog;
 use crate::{
-    Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentsOutcome, StreamOutputPolicy,
+    Guardrail, GuardrailVerdict, Redaction, ScanSegment, SegmentMark, SegmentsOutcome,
+    StreamOutputPolicy, StreamWindowMember, WindowVouch,
 };
 
 /// One chain member: the runtime guardrail plus the operator-facing name
@@ -78,6 +79,23 @@ pub struct GuardrailChain {
     /// a process-global metrics receiver — this one is read back by the
     /// handler that emits the request's usage event.
     audit: Option<Arc<GuardrailAuditLog>>,
+}
+
+/// Which members a check fold asks, and how.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    All,
+    /// All, at a call site with no channel to write a mask back: what a mask
+    /// is asked for is recorded as `mask_unsupported`.
+    Unmaskable,
+    /// Those that do not moderate by the segment pass.
+    BesideSegments,
+}
+
+impl Asked {
+    fn asks(self, m: &ChainMember) -> bool {
+        self != Self::BesideSegments || !m.guardrail.moderates_segments()
+    }
 }
 
 /// The message window each member reads, resolved once per fold.
@@ -358,25 +376,28 @@ impl GuardrailChain {
         self.audit.clone()
     }
 
-    /// The observed input fold. `unmaskable` marks a call site with no
-    /// channel to write a mask back: each member is asked through its
-    /// `*_unmaskable_observed` hook, and an enforcing mask rule that
-    /// matches records `mask_unsupported` instead of passing silently.
+    /// The observed input fold, asking the members `asked` says.
     async fn fold_input_observed(
         &self,
         req: &ChatFormat,
-        unmaskable: bool,
+        asked: Asked,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
         let narrowed = latest_turn_view_if_needed(&self.members, req);
-        for m in self.members.iter().filter(|m| m.applies(true)) {
+        for m in self
+            .members
+            .iter()
+            .filter(|m| m.applies(true) && asked.asks(m))
+        {
             let started = Instant::now();
             let input = member_input(m, req, &narrowed);
-            let (verdict, member_hits) = if unmaskable {
-                m.guardrail.check_input_unmaskable_observed(input).await
+            let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
+                let outcome = m.guardrail.check_input_unmaskable(input).await;
+                (outcome.verdict, outcome.monitor_hits, outcome.unplaced)
             } else {
-                m.guardrail.check_input_observed(input).await
+                let (verdict, hits) = m.guardrail.check_input_observed(input).await;
+                (verdict, hits, None)
             };
             record_execution(
                 self.recorders(),
@@ -389,7 +410,10 @@ impl GuardrailChain {
                 None,
             );
             hits.extend(member_hits);
-            if unmaskable && !verdict.is_block() && m.guardrail.redacts_input() {
+            if let Some(unplaced) = &unplaced {
+                record_unplaced(self.recorders(), m, "input", started, unplaced);
+            }
+            if asked == Asked::Unmaskable && !verdict.is_block() && m.guardrail.redacts_input() {
                 let text = input
                     .messages
                     .iter()
@@ -425,21 +449,27 @@ impl GuardrailChain {
         (verdict, hits)
     }
 
-    /// The observed output fold; `unmaskable` as in
+    /// The observed output fold; `asked` as in
     /// [`Self::fold_input_observed`].
     async fn fold_output_observed(
         &self,
         resp: &ChatResponse,
-        unmaskable: bool,
+        asked: Asked,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
-        for m in self.members.iter().filter(|m| m.applies(false)) {
+        for m in self
+            .members
+            .iter()
+            .filter(|m| m.applies(false) && asked.asks(m))
+        {
             let started = Instant::now();
-            let (verdict, member_hits) = if unmaskable {
-                m.guardrail.check_output_unmaskable_observed(resp).await
+            let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
+                let outcome = m.guardrail.check_output_unmaskable(resp).await;
+                (outcome.verdict, outcome.monitor_hits, outcome.unplaced)
             } else {
-                m.guardrail.check_output_observed(resp).await
+                let (verdict, hits) = m.guardrail.check_output_observed(resp).await;
+                (verdict, hits, None)
             };
             record_execution(
                 self.recorders(),
@@ -452,7 +482,10 @@ impl GuardrailChain {
                 None,
             );
             hits.extend(member_hits);
-            if unmaskable && !verdict.is_block() && m.guardrail.redacts_output() {
+            if let Some(unplaced) = &unplaced {
+                record_unplaced(self.recorders(), m, "output", started, unplaced);
+            }
+            if asked == Asked::Unmaskable && !verdict.is_block() && m.guardrail.redacts_output() {
                 let text = resp.guardrail_output_text();
                 self.record_mask_unsupported(m, "output", || m.guardrail.redact_output_text(&text));
             }
@@ -480,6 +513,24 @@ impl GuardrailChain {
             None => GuardrailVerdict::Allow,
         };
         (verdict, hits)
+    }
+
+    /// [`Guardrail::check_input_observed`] over the members that do not
+    /// moderate by the segment pass, for a call site that runs that pass
+    /// beside it ([`Guardrail::moderate_joined_segments`]).
+    pub async fn check_input_beside_segments(
+        &self,
+        req: &ChatFormat,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.fold_input_observed(req, Asked::BesideSegments).await
+    }
+
+    /// [`Self::check_input_beside_segments`] for the response side.
+    pub async fn check_output_beside_segments(
+        &self,
+        resp: &ChatResponse,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.fold_output_observed(resp, Asked::BesideSegments).await
     }
 
     /// Record what an enforcing mask member matched at a call site that
@@ -594,9 +645,10 @@ fn classify_execution<'v>(
 /// `blocked_unavailable`.
 const ACTION_BLOCKED_BUFFER_EXCEEDED: &str = "blocked_buffer_exceeded";
 
-/// `action` of the enforced hit an enforcing mask rule records at a call
-/// site that has no channel to write the mask back: the content was
-/// forwarded unmodified.
+/// `action` of the enforced hit an enforcing guardrail records for a mask
+/// that cannot be applied, at a call site that has no channel to write it
+/// back or on a text that cannot be rewritten: the content was forwarded
+/// unmodified there.
 const ACTION_MASK_UNSUPPORTED: &str = "mask_unsupported";
 
 /// The two receivers a fold reports each member execution to: the
@@ -695,6 +747,67 @@ fn record_execution(
     }
 }
 
+/// What the sync mask rules of `guardrail` match in the segments that are
+/// forwarded as they are ([`SegmentRole::Unwritable`]), each distinct one
+/// once, since a stream restates its tool calls; `None` when nothing.
+pub(crate) fn unwritable_mask_counts(
+    guardrail: &dyn Guardrail,
+    segments: &[ScanSegment],
+    input: bool,
+) -> Option<std::collections::BTreeMap<String, u32>> {
+    let redacts = if input {
+        guardrail.redacts_input()
+    } else {
+        guardrail.redacts_output()
+    };
+    if !redacts {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for seg in segments {
+        if seg.role != crate::SegmentRole::Unwritable || !seen.insert(seg.text.as_str()) {
+            continue;
+        }
+        let r = if input {
+            guardrail.redact_input_text(&seg.text)
+        } else {
+            guardrail.redact_output_text(&seg.text)
+        };
+        if let Some(r) = r {
+            Redaction::merge_counts(&mut counts, &r.counts);
+        }
+    }
+    (!counts.is_empty()).then_some(counts)
+}
+
+/// Record the part of a member's mask that was not applied: an enforced hit
+/// of its own, beside the `masked` one of the part that was.
+fn record_unplaced(
+    to: Recorders<'_>,
+    member: &ChainMember,
+    phase: &'static str,
+    started: Instant,
+    counts: &std::collections::BTreeMap<String, u32>,
+) {
+    tracing::warn!(
+        guardrail_name = %member.name,
+        guardrail_hook = phase,
+        ?counts,
+        "guardrail asked for a mask that cannot be placed; releasing that text as it was",
+    );
+    if let Some(audit) = to.audit {
+        audit.record(
+            &member.name,
+            phase,
+            ACTION_MASK_UNSUPPORTED,
+            None,
+            started.elapsed(),
+            counts,
+        );
+    }
+}
+
 /// Attribute a member's `Block` verdict to its configured name: fill
 /// `guardrail_name` and prefix the ops-log `reason`. A verdict that is
 /// already attributed (a nested chain) passes through untouched so the
@@ -737,9 +850,9 @@ impl Guardrail for GuardrailChain {
     /// The strictest streamed-output policy across the chain's
     /// **output-hook** members. Only guardrails that actually inspect the
     /// output influence hold-back; an input-only member must not force the
-    /// response to buffer (#466). If any output member wants hold-back, the
-    /// whole stream holds back and the full chain's `check_output` runs on
-    /// the held content.
+    /// response to buffer (#466). A `BufferFull` member holds the whole
+    /// stream back for the full chain's `check_output`; a chain of `Window`
+    /// members releases it window by window ([`Self::stream_window_members`]).
     fn stream_output_policy(&self) -> StreamOutputPolicy {
         self.members
             .iter()
@@ -749,6 +862,74 @@ impl Guardrail for GuardrailChain {
                 StreamOutputPolicy::EndOfStreamCheck,
                 StreamOutputPolicy::stricter,
             )
+    }
+
+    /// Each output member on its own window; a member that holds nothing
+    /// (monitor mode) observes on its own window, or on the window the
+    /// members fold to when it has none. Each is
+    /// handed out as a chain of that member alone, so its checks record and
+    /// attribute as this chain's do.
+    fn stream_window_members(&self) -> Vec<StreamWindowMember> {
+        let StreamOutputPolicy::Window {
+            size_chars,
+            overlap_chars,
+            ..
+        } = self.stream_output_policy()
+        else {
+            return Vec::new();
+        };
+        self.members
+            .iter()
+            .filter(|m| m.applies(false))
+            .map(|m| {
+                let (size_chars, overlap_chars, vouch) = match m.guardrail.stream_output_policy() {
+                    StreamOutputPolicy::Window {
+                        size_chars,
+                        overlap_chars,
+                        hold_tail,
+                        ..
+                    } => (
+                        size_chars,
+                        overlap_chars,
+                        if hold_tail {
+                            WindowVouch::ReleasePoint
+                        } else if m.guardrail.rewrites_stream_window() {
+                            WindowVouch::Rewrites
+                        } else {
+                            WindowVouch::Scanned
+                        },
+                    ),
+                    _ => {
+                        let (size_chars, overlap_chars) = m
+                            .guardrail
+                            .stream_observe_window()
+                            .unwrap_or((size_chars, overlap_chars));
+                        (size_chars, overlap_chars, WindowVouch::Observes)
+                    }
+                };
+                StreamWindowMember {
+                    guardrail: Arc::new(GuardrailChain {
+                        members: vec![m.clone()],
+                        headroom: None,
+                        applied: Vec::new(),
+                        sink: self.sink.clone(),
+                        audit: self.audit.clone(),
+                    }),
+                    size_chars,
+                    overlap_chars,
+                    vouch,
+                }
+            })
+            .collect()
+    }
+
+    /// The earliest release point among the output members.
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.members
+            .iter()
+            .filter(|m| m.guardrail.runs_on_output())
+            .map(|m| m.guardrail.stream_release_point(text, upto))
+            .fold(upto, usize::min)
     }
 
     fn runs_on_output(&self) -> bool {
@@ -935,78 +1116,30 @@ impl Guardrail for GuardrailChain {
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, false).await
+        self.fold_input_observed(req, Asked::All).await
     }
 
     async fn check_output_observed(
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, false).await
+        self.fold_output_observed(resp, Asked::All).await
     }
 
-    async fn check_input_unmaskable_observed(
-        &self,
-        req: &ChatFormat,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, true).await
-    }
-
-    async fn check_output_unmaskable_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, true).await
-    }
-
-    async fn check_output_non_local_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        let mut bypass: Option<String> = None;
-        let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
-        for m in self.members.iter().filter(|m| m.applies(false)) {
-            let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_output_non_local_observed(resp).await;
-            // A local member answers through `check_local_segments`; this
-            // call is an instant Allow, not an execution.
-            if !m.guardrail.checks_local_segments() {
-                record_execution(
-                    self.recorders(),
-                    m,
-                    "output",
-                    started,
-                    &verdict,
-                    false,
-                    &member_hits,
-                    None,
-                );
-            }
-            hits.extend(member_hits);
-            match verdict {
-                GuardrailVerdict::Allow => continue,
-                GuardrailVerdict::Block {
-                    reason,
-                    guardrail_name,
-                    unavailable,
-                } => {
-                    return (
-                        attribute_block(&m.name, reason, guardrail_name, unavailable),
-                        hits,
-                    )
-                }
-                GuardrailVerdict::Bypass { reason } => {
-                    if bypass.is_none() {
-                        bypass = Some(reason);
-                    }
-                }
-            }
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        let (verdict, monitor_hits) = self.fold_input_observed(req, Asked::Unmaskable).await;
+        SegmentsOutcome {
+            monitor_hits,
+            ..SegmentsOutcome::from_verdict(verdict)
         }
-        let verdict = match bypass {
-            Some(reason) => GuardrailVerdict::Bypass { reason },
-            None => GuardrailVerdict::Allow,
-        };
-        (verdict, hits)
+    }
+
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        let (verdict, monitor_hits) = self.fold_output_observed(resp, Asked::Unmaskable).await;
+        SegmentsOutcome {
+            monitor_hits,
+            ..SegmentsOutcome::from_verdict(verdict)
+        }
     }
 
     async fn check_input_non_segment_observed(
@@ -1156,6 +1289,11 @@ impl Guardrail for GuardrailChain {
                 };
             let started = Instant::now();
             let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            if !verdict.is_block() {
+                if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
+                    record_unplaced(self.recorders(), m, phase, started, &counts);
+                }
+            }
             record_execution(
                 self.recorders(),
                 m,
@@ -1198,7 +1336,15 @@ impl Guardrail for GuardrailChain {
     /// member moderates the previous member's masked output, mirroring
     /// `fold_redactions`; the first Bypass reason sticks. Counts merge.
     async fn moderate_input_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            None,
+            SegmentPass::Plain,
+        )
+        .await
     }
 
     async fn moderate_input_segments_for_model(
@@ -1206,28 +1352,81 @@ impl Guardrail for GuardrailChain {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, true, None, model).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            true,
+            model,
+            SegmentPass::Plain,
+        )
+        .await
     }
 
-    async fn moderate_input_segments_in_turn(
+    async fn moderate_marked_segments(
         &self,
         texts: &[String],
-        in_latest_turn: &[bool],
+        marks: &[SegmentMark],
+        input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
         fold_segments(
             &self.members,
             self.recorders(),
             texts,
-            true,
-            Some(in_latest_turn),
+            input,
             model,
+            SegmentPass::Marked(marks),
+        )
+        .await
+    }
+
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            input,
+            model,
+            SegmentPass::Joined(marks),
         )
         .await
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
-        fold_segments(&self.members, self.recorders(), texts, false, None, None).await
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            SegmentPass::Plain,
+        )
+        .await
+    }
+
+    async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
+        fold_segments(
+            &self.members,
+            self.recorders(),
+            texts,
+            false,
+            None,
+            SegmentPass::Window(stream_id),
+        )
+        .await
+    }
+
+    fn rewrites_stream_window(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.applies(false) && m.guardrail.rewrites_stream_window())
     }
 
     /// The check fold minus segment-moderating members — the pass those
@@ -1350,25 +1549,44 @@ impl Guardrail for GuardrailChain {
     }
 }
 
+/// Which of the segment hooks [`fold_segments`] asks its members through.
+#[derive(Clone, Copy)]
+enum SegmentPass<'a> {
+    /// [`Guardrail::moderate_input_segments_for_model`] /
+    /// [`Guardrail::moderate_output_segments`].
+    Plain,
+    /// [`Guardrail::moderate_marked_segments`].
+    Marked(&'a [SegmentMark]),
+    /// [`Guardrail::moderate_joined_segments`].
+    Joined(&'a [SegmentMark]),
+    /// [`Guardrail::moderate_output_window`].
+    Window(&'a str),
+}
+
 /// Fold the texts through each segment-moderating member. Mirrors the
 /// check folds (first Block short-circuits with attribution, first Bypass
 /// reason sticks) plus mask composition: each member moderates the
 /// previous member's masked output. Counts merge across members.
 ///
-/// `in_latest_turn` (input side only) flags which of `texts` sit inside the
-/// latest-turn window; a member configured `input_messages: latest_turn` is
-/// offered only those slots and its masked reply is spliced back onto the
-/// positions it was given, so the slots it never saw keep the caller's text
-/// verbatim. `None` — the output side, and any input chain with no such
-/// member — offers every slot to everyone, allocation-free.
+/// The marks of `pass` say what can be done with each of `texts`
+/// ([`Guardrail::moderate_marked_segments`]), and on the input side which of
+/// them sit inside the latest-turn window; a member configured
+/// `input_messages: latest_turn` is offered only those slots and its masked
+/// reply is spliced back onto the positions it was given, so the slots it
+/// never saw keep the caller's text verbatim. Without marks every slot is
+/// writable and offered to everyone.
 async fn fold_segments(
     members: &[ChainMember],
     to: Recorders<'_>,
     texts: &[String],
     input: bool,
-    in_latest_turn: Option<&[bool]>,
     model: Option<&str>,
+    pass: SegmentPass<'_>,
 ) -> SegmentsOutcome {
+    let marks = match pass {
+        SegmentPass::Marked(marks) | SegmentPass::Joined(marks) => Some(marks),
+        SegmentPass::Plain | SegmentPass::Window(_) => None,
+    };
     let phase = if input { "input" } else { "output" };
     let mut masked: Option<Vec<String>> = None;
     let mut counts = std::collections::BTreeMap::new();
@@ -1380,14 +1598,14 @@ async fn fold_segments(
         }
         let full: &[String] = masked.as_deref().unwrap_or(texts);
         // Slots this member may read, as indices into `full`. `None` = all
-        // of them. A flag missing for a slot counts as in-window: the
+        // of them. A mark missing for a slot counts as in-window: the
         // walker and the collector enumerate the same body, so a short
-        // flag vector is a bug, and erring toward scanning MORE keeps a
+        // mark vector is a bug, and erring toward scanning MORE keeps a
         // block rule firing rather than silently going quiet.
-        let window: Option<Vec<usize>> = match (m.input_messages, in_latest_turn) {
-            (GuardrailInputMessages::LatestTurn, Some(flags)) => {
+        let window: Option<Vec<usize>> = match (m.input_messages, marks) {
+            (GuardrailInputMessages::LatestTurn, Some(marks)) if input => {
                 let idx: Vec<usize> = (0..full.len())
-                    .filter(|i| flags.get(*i).copied().unwrap_or(true))
+                    .filter(|i| marks.get(*i).is_none_or(|m| m.in_latest_turn))
                     .collect();
                 (idx.len() != full.len()).then_some(idx)
             }
@@ -1398,13 +1616,34 @@ async fn fold_segments(
             .map(|idx| idx.iter().map(|&i| full[i].clone()).collect());
         let src: &[String] = narrowed.as_deref().unwrap_or(full);
         let started = Instant::now();
-        let mut outcome = if input {
+        let mut outcome = if let Some(marks) = marks {
+            let narrowed: Option<Vec<SegmentMark>> = window
+                .as_ref()
+                .map(|idx| idx.iter().filter_map(|&i| marks.get(i).copied()).collect());
+            let marks = narrowed.as_deref().unwrap_or(marks);
+            if let SegmentPass::Joined(_) = pass {
+                m.guardrail
+                    .moderate_joined_segments(src, marks, input, model)
+                    .await
+            } else {
+                m.guardrail
+                    .moderate_marked_segments(src, marks, input, model)
+                    .await
+            }
+        } else if let SegmentPass::Window(id) = pass {
+            settle_window(m.guardrail.moderate_output_window(src, id).await, src)
+        } else if input {
             m.guardrail
                 .moderate_input_segments_for_model(src, model)
                 .await
         } else {
             m.guardrail.moderate_output_segments(src).await
         };
+        if outcome.masked.as_deref() == Some(src) {
+            // Nothing was masked, whatever the member says.
+            outcome.masked = None;
+            outcome.counts.clear();
+        }
         // Report the mask the fold will ACCEPT, not the one the member
         // returned: a drifted-length mask is refused below and the
         // originals are kept, so recording it as applied would put
@@ -1423,6 +1662,9 @@ async fn fold_segments(
             &outcome.monitor_hits,
             Some(&outcome.counts),
         );
+        if let Some(unplaced) = &outcome.unplaced {
+            record_unplaced(to, m, phase, started, unplaced);
+        }
         monitor_hits.append(&mut outcome.monitor_hits);
         match outcome.verdict {
             GuardrailVerdict::Allow => {}
@@ -1435,6 +1677,8 @@ async fn fold_segments(
                     verdict: attribute_block(&m.name, reason, guardrail_name, unavailable),
                     masked: None,
                     counts: std::collections::BTreeMap::new(),
+                    slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits,
                 }
             }
@@ -1482,8 +1726,32 @@ async fn fold_segments(
         },
         masked,
         counts,
+        slot_counts: Vec::new(),
+        unplaced: None,
         monitor_hits,
     }
+}
+
+/// `outcome` of one window of a streamed response, `texts`, as the relay can
+/// apply it ([`SegmentsOutcome::release_unaligned`]). A mask with a slot count
+/// other than the texts' says nothing about them: the check did not work, and
+/// the window is refused. No kind hands one on: `custom` turns it into a failure
+/// of its own, under its fail policy, and the others answer text by text.
+pub(crate) fn settle_window(outcome: SegmentsOutcome, texts: &[String]) -> SegmentsOutcome {
+    let drifted = outcome
+        .masked
+        .as_ref()
+        .is_some_and(|m| m.len() != texts.len());
+    if drifted && !outcome.verdict.is_block() {
+        tracing::warn!("streamed-output mask has another number of texts than were sent; blocking");
+        return SegmentsOutcome {
+            monitor_hits: outcome.monitor_hits,
+            ..SegmentsOutcome::from_verdict(GuardrailVerdict::block(
+                "mask cannot be written back (slot count)",
+            ))
+        };
+    }
+    outcome.release_unaligned(texts)
 }
 
 /// Fold `text` through each member's redactor, merging counts. `None`
@@ -1540,6 +1808,77 @@ mod tests {
     use crate::{KeywordBlocklist, KeywordRule};
     use aisix_gateway::{ChatMessage, FinishReason, Role, UsageStats};
 
+    /// A window's text with a rewrite that does not align goes out as it was
+    /// beside one that does; another number of texts is no answer at all.
+    #[test]
+    fn a_window_mask_is_settled_text_by_text() {
+        let texts = ["ask jane", "ask bob"].map(str::to_owned);
+        let count = |name: &str| std::collections::BTreeMap::from([(name.to_owned(), 1)]);
+        let outcome = |masked: &[&str]| SegmentsOutcome {
+            masked: Some(masked.iter().map(|m| (*m).to_owned()).collect()),
+            counts: [("A".to_owned(), 1), ("B".to_owned(), 1)].into(),
+            slot_counts: vec![count("A"), count("B")],
+            ..SegmentsOutcome::allow()
+        };
+        let out = settle_window(outcome(&["ask [X]", "[checked] ask bob"]), &texts);
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert_eq!(out.masked.unwrap(), ["ask [X]", "ask bob"]);
+        assert_eq!((out.counts, out.unplaced), (count("A"), Some(count("B"))));
+        let out = settle_window(outcome(&["ask [X]"]), &texts);
+        assert!(out.verdict.is_block() && out.masked.is_none());
+    }
+
+    /// Each output member of a window chain keeps its own window; one that
+    /// holds nothing observes on the folded window and vouches for nothing.
+    #[test]
+    fn window_members_keep_their_own_windows() {
+        struct Policy(StreamOutputPolicy);
+        #[async_trait]
+        impl Guardrail for Policy {
+            fn name(&self) -> &'static str {
+                "policy"
+            }
+            fn stream_output_policy(&self) -> StreamOutputPolicy {
+                self.0.clone()
+            }
+        }
+        let window = |size_chars, overlap_chars, hold_tail| {
+            Arc::new(Policy(StreamOutputPolicy::Window {
+                size_chars,
+                overlap_chars,
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+                hold_tail,
+            })) as Arc<dyn Guardrail>
+        };
+        let chain = GuardrailChain::new(vec![
+            window(256, 64, true),
+            window(2_000, 128, false),
+            Arc::new(Policy(StreamOutputPolicy::EndOfStreamCheck)),
+        ]);
+        let members: Vec<_> = chain
+            .stream_window_members()
+            .into_iter()
+            .map(|m| (m.size_chars, m.overlap_chars, m.vouch))
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                (256, 64, WindowVouch::ReleasePoint),
+                (2_000, 128, WindowVouch::Scanned),
+                (256, 128, WindowVouch::Observes),
+            ]
+        );
+        let full = GuardrailChain::new(vec![
+            window(256, 64, true),
+            Arc::new(Policy(StreamOutputPolicy::BufferFull {
+                max_buffer_bytes: 4_096,
+                on_exceeded_fail_open: false,
+            })),
+        ]);
+        assert!(full.stream_window_members().is_empty());
+    }
+
     /// #1029: on an equal cap the entry names the member that runs first,
     /// and a windowed member never set the cap, so it is never named.
     #[test]
@@ -1577,6 +1916,7 @@ mod tests {
                         overlap_chars: 2,
                         max_buffer_bytes: 8_192,
                         on_exceeded_fail_open: false,
+                        hold_tail: false,
                     },
                 ),
                 member("tied-first", full()),
@@ -2308,6 +2648,8 @@ mod tests {
                     .mask
                     .then(|| texts.iter().map(|t| t.to_uppercase()).collect()),
                 counts,
+                slot_counts: Vec::new(),
+                unplaced: None,
                 monitor_hits: Vec::new(),
             }
         }
@@ -2334,6 +2676,17 @@ mod tests {
         scope: GuardrailInputMessages,
     ) -> (String, Arc<dyn Guardrail>, GuardrailInputMessages) {
         (name.to_owned(), g, scope)
+    }
+
+    fn windowed(in_latest_turn: &[bool]) -> Vec<SegmentMark> {
+        in_latest_turn
+            .iter()
+            .map(|&in_latest_turn| SegmentMark {
+                signed: false,
+                role: crate::SegmentRole::Rewritable,
+                in_latest_turn,
+            })
+            .collect()
     }
 
     fn applied(n: usize) -> Vec<AppliedGuardrail> {
@@ -2550,7 +2903,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -2581,6 +2934,8 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(texts.iter().map(|t| format!("{t}{}", self.0)).collect()),
                     counts: std::collections::BTreeMap::new(),
+                    slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -2603,7 +2958,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -2628,7 +2983,7 @@ mod tests {
         );
         let texts = vec!["history".to_owned(), "current".to_owned()];
         let out = chain
-            .moderate_input_segments_in_turn(&texts, &[false, true], None)
+            .moderate_marked_segments(&texts, &windowed(&[false, true]), true, None)
             .await;
         assert_eq!(
             out.masked.expect("mask applied"),
@@ -2702,8 +3057,8 @@ mod tests {
     /// and a Block short-circuits with attribution.
     #[tokio::test]
     async fn segment_fold_composes_masks_and_attributes_blocks() {
-        // Two maskers: uppercase then uppercase again (idempotent — the
-        // composition is observable via counts merging to 2 members).
+        // Two maskers: uppercase then uppercase again, which finds the texts
+        // already so and masks nothing, whatever it reports.
         let chain = GuardrailChain::new_with_applied_all(
             vec![
                 (
@@ -2730,7 +3085,7 @@ mod tests {
             out.masked,
             Some(vec!["HELLO".to_owned(), "WORLD".to_owned()]),
         );
-        assert_eq!(out.counts.get("STUB"), Some(&4), "2 members × 2 slots");
+        assert_eq!(out.counts.get("STUB"), Some(&2), "one member × 2 slots");
 
         // Block short-circuits and is attributed to the firing member.
         let blocking = GuardrailChain::new_with_applied_all(
@@ -2771,6 +3126,8 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(vec!["only-one".to_owned()]),
                     counts,
+                    slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -3153,8 +3510,6 @@ mod tests {
         chain.check_output_non_segment(&o).await;
         assert_eq!(seen("output"), ["out", "both"]);
         chain.check_output_non_segment_observed(&o).await;
-        assert_eq!(seen("output"), ["out", "both"]);
-        chain.check_output_non_local_observed(&o).await;
         assert_eq!(seen("output"), ["out", "both"]);
         chain.moderate_output_segments(&texts).await;
         assert!(seen("output").is_empty());

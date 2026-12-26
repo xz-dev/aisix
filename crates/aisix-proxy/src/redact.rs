@@ -119,11 +119,11 @@ fn redact_str(
 //   3. apply: a second probe guardrail replaces slot i with masked[i].
 //
 // Call sites pair this with `check_*_non_segment` so a segment-moderating
-// member is consulted exactly once per hook. Families without a wire
-// walker (embeddings, rerank, images, audio, passthrough, MCP) keep the
-// plain `check_*` path, where an ANONYMIZE disposition still maps to
-// Block — there is no write-back channel, and releasing the un-masked
-// content would defeat the operator's policy.
+// member is consulted exactly once per hook. The endpoints whose texts are
+// no conversation (embeddings, rerank, images, audio) run the same passes
+// through [`screen_body`]. A call site with nothing to write a mask back to
+// (passthrough, jobs, realtime, videos) asks `check_*_unmaskable_observed`,
+// which releases the content and records the mask.
 
 /// Marker count key [`SegmentApplier`] attaches to each rewritten slot.
 /// Several walkers discard a rewrite whose counts are empty (their
@@ -210,7 +210,7 @@ impl Guardrail for SegmentCollector {
 
 /// The segments `walk` offers, collected without rewriting anything — for
 /// a call site with no held body to hand [`moderate_body`], which builds
-/// the slots itself and runs the local pass on them directly.
+/// the slots itself ([`moderate_body_local_given`]).
 pub fn collect_segments(walk: impl FnOnce(&dyn Guardrail)) -> Vec<aisix_guardrails::ScanSegment> {
     let collector = SegmentCollector::default();
     walk(&collector);
@@ -219,7 +219,7 @@ pub fn collect_segments(walk: impl FnOnce(&dyn Guardrail)) -> Vec<aisix_guardrai
 
 /// Offer a slot the walker judges but never rewrites. Empty text is
 /// skipped, like an empty rewritable slot.
-fn offer_unrewritable(
+pub(crate) fn offer_unrewritable(
     chain: &dyn Guardrail,
     dir: Direction,
     text: &str,
@@ -232,11 +232,18 @@ fn offer_unrewritable(
 
 /// A tool name is structural — masking it would break the call it
 /// identifies — so it is judged and forwarded: a block rule refuses, a
-/// mask hit passes.
+/// mask hit passes and is reported.
 pub(crate) fn offer_tool_name(chain: &dyn Guardrail, dir: Direction, name: Option<&Value>) {
     if let Some(name) = name.and_then(Value::as_str) {
-        offer_unrewritable(chain, dir, name, aisix_guardrails::SegmentRole::ScanOnly);
+        offer_unrewritable(chain, dir, name, aisix_guardrails::SegmentRole::Unwritable);
     }
+}
+
+/// A parameter name or number of structured arguments the walker reads
+/// apart from the document that carries it: judged as a
+/// [`aisix_guardrails::SegmentRole::Unwritable`], never rewritten.
+pub(crate) fn offer_label(chain: &dyn Guardrail, dir: Direction, text: &str) {
+    offer_unrewritable(chain, dir, text, aisix_guardrails::SegmentRole::Unwritable);
 }
 
 /// Pass-3 probe: replaces the i-th offered slot with `masked[i]`.
@@ -313,9 +320,12 @@ impl Guardrail for SegmentApplier {
 ///   its own — the same slots the sync mask pass rewrites, so a block, a
 ///   monitor `would_mask` and an enforced mask cannot disagree;
 /// - the remote segment pass (Bedrock, Presidio, Lakera, Aliyun AI,
-///   custom) moderates the rewritable slots in one provider call and its
-///   masked replacements are written back through `walk`; the provider's
-///   entity counts merge into `counts_out` (names only — #932 no-leak).
+///   custom) moderates the same slots and its masked replacements are
+///   written back through `walk`; the provider's entity counts merge into
+///   `counts_out` (names only — #932 no-leak). The rewritable slots come
+///   first, then what is judged but never rewritten: signed thinking text,
+///   and the parameter names, numbers and tool names of tool calls
+///   ([`Guardrail::moderate_marked_segments`] settles a mask on those).
 ///
 /// Nothing runs when the check already blocked (the request is dead —
 /// don't burn a provider call), and each pass is skipped when the chain
@@ -421,11 +431,11 @@ pub async fn moderate_body_local_extra(
     .await
 }
 
-/// [`moderate_body`] with the local pass judging `segments`, when given,
-/// INSTEAD of what `walk` offers — for a live-forwarded stream, where the
-/// walk can only offer the flattened text the remote pass has always
-/// read, while the call site can rebuild the slots the buffered branch's
-/// mask walker would rewrite.
+/// [`moderate_body`] judging `segments`, when given, INSTEAD of what
+/// `walk` offers — for a live-forwarded stream, where the walk can only
+/// offer the flattened text, while the call site can rebuild the slots the
+/// buffered branch's mask walker would rewrite. Nothing is written back
+/// then: the body is already sent.
 #[allow(clippy::too_many_arguments)]
 pub async fn moderate_body_local_given(
     chain: &dyn Guardrail,
@@ -451,12 +461,65 @@ pub async fn moderate_body_local_given(
     .await
 }
 
-/// Where the local pass takes its segments from.
+/// Where the passes take their segments from.
 enum LocalSegments {
-    /// The collect walk, plus these.
+    /// The collect walk, plus these for the local pass.
     Walk(Vec<aisix_guardrails::ScanSegment>),
-    /// These alone.
+    /// These alone, for both passes.
     Given(Vec<aisix_guardrails::ScanSegment>),
+    /// The collect walk, for the remote pass alone and joined
+    /// ([`Guardrail::moderate_joined_segments`]): see [`screen_body`].
+    Joined,
+}
+
+/// The texts of a body whose endpoint is no conversation, as the members
+/// that do not rewrite through the remote pass read them.
+pub(crate) enum ScreenedText<'a> {
+    Request(&'a ChatFormat),
+    Response(&'a ChatResponse),
+}
+
+/// Run a chain over one body of an endpoint that is no conversation
+/// (embeddings, rerank, images, audio): every member's verdict, then, unless
+/// one blocks, every member's mask written into the body. `walk` rewrites the
+/// body's text fields with the guardrail it is given and returns the counts;
+/// it must offer the texts `text` carries.
+pub(crate) async fn screen_body(
+    chain: &aisix_guardrails::GuardrailChain,
+    text: ScreenedText<'_>,
+    redactions: &mut RedactionCounts,
+    monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
+    mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
+) -> aisix_guardrails::GuardrailVerdict {
+    let (dir, model, (verdict, hits)) = match text {
+        ScreenedText::Request(req) => (
+            Direction::Input,
+            Some(req.model.as_str()),
+            chain.check_input_beside_segments(req).await,
+        ),
+        ScreenedText::Response(resp) => (
+            Direction::Output,
+            None,
+            chain.check_output_beside_segments(resp).await,
+        ),
+    };
+    monitor_hits.extend(hits);
+    let verdict = moderate_body_inner(
+        chain,
+        dir,
+        model,
+        verdict,
+        redactions,
+        monitor_hits,
+        Vec::new(),
+        LocalSegments::Joined,
+        &mut walk,
+    )
+    .await;
+    if !verdict.is_block() {
+        merge_counts(redactions, walk(chain));
+    }
+    verdict
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,16 +534,14 @@ async fn moderate_body_inner(
     local: LocalSegments,
     mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
 ) -> aisix_guardrails::GuardrailVerdict {
-    use aisix_guardrails::{ScanSegment, SegmentRole};
+    use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
-    let has_local = chain.checks_local_segments();
+    let joined = matches!(local, LocalSegments::Joined);
+    let has_local = !joined && chain.checks_local_segments();
     let remote = chain.moderates_segments();
     if non_segment_verdict.is_block() || !(has_local || remote) {
         return non_segment_verdict;
     }
-    let collector = SegmentCollector::default();
-    walk(&collector);
-    let collected = collector.take();
     let mut verdict = non_segment_verdict;
     // Both passes run even with zero collected slots. "Nothing to scan" is
     // not "nothing to decide": a segment-moderating member may hold a
@@ -490,14 +551,21 @@ async fn moderate_body_inner(
     // Every member that needs a remote call short-circuits empty input
     // itself (bedrock/lakera/presidio/aliyun all refuse empty content), so
     // consulting the chain here costs no provider round-trip.
+    let (collected, local_extra) = match local {
+        LocalSegments::Given(segments) => (segments, None),
+        LocalSegments::Walk(extra) => (collect_segments(|g| drop(walk(g))), Some(extra)),
+        LocalSegments::Joined => (collect_segments(|g| drop(walk(g))), Some(Vec::new())),
+    };
+    // Given segments describe a body already sent, which no mask reaches.
+    let writes_back = local_extra.is_some();
     if has_local {
-        let segments = match local {
-            LocalSegments::Given(segments) => segments,
-            LocalSegments::Walk(extra) => {
+        let segments = match local_extra {
+            None => collected.clone(),
+            Some(extra) => {
                 let mut segments = collected.clone();
                 segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
                     text: text.clone(),
-                    role: SegmentRole::ScanOnly,
+                    role: SegmentRole::Unwritable,
                     in_latest_turn: *in_latest_turn,
                 }));
                 segments.extend(extra);
@@ -514,25 +582,61 @@ async fn moderate_body_inner(
     if !remote {
         return verdict;
     }
-    let (mut texts, mut in_latest_turn): (Vec<String>, Vec<bool>) = collected
-        .into_iter()
-        .filter(|s| matches!(s.role, SegmentRole::Rewritable | SegmentRole::Echo))
-        .map(|s| (s.text, s.in_latest_turn))
-        .unzip();
-    // Everything past here is judged but unwritable; the apply walk only
-    // ever offers the first `writable` slots back.
+    let mark = |role, in_latest_turn| SegmentMark {
+        signed: false,
+        role,
+        in_latest_turn,
+    };
+    let mut texts: Vec<String> = Vec::with_capacity(collected.len());
+    let mut marks: Vec<SegmentMark> = Vec::with_capacity(collected.len());
+    let mut unwritable = Vec::new();
+    let mut offered = std::collections::HashSet::new();
+    for s in collected {
+        // Nothing is written back, so a text the stream restates (its deltas,
+        // then each event repeating them whole) is read once.
+        if !writes_back {
+            let seen = !offered.insert(s.text.clone());
+            if seen && s.role == SegmentRole::Echo {
+                continue;
+            }
+        }
+        match s.role {
+            SegmentRole::Rewritable | SegmentRole::Echo => {
+                texts.push(s.text);
+                marks.push(mark(s.role, s.in_latest_turn));
+            }
+            SegmentRole::Unwritable | SegmentRole::ScanOnly => unwritable.push(s),
+        }
+    }
+    // Everything past here is judged but unwritable, and follows the
+    // writable slots so none of them moves; the apply walk only ever offers
+    // the first `writable` slots back.
     let writable = texts.len();
     for (text, in_turn) in scan_only {
         texts.push(text);
-        in_latest_turn.push(in_turn);
+        marks.push(SegmentMark {
+            signed: true,
+            ..mark(SegmentRole::Rewritable, in_turn)
+        });
     }
-    let mut outcome = match dir {
-        Direction::Input | Direction::InputHistory => {
-            chain
-                .moderate_input_segments_in_turn(&texts, &in_latest_turn, model)
-                .await
+    // Arguments repeat their parameter names call after call, and a kind may
+    // pay a provider call per text: each distinct one is read once.
+    let mut seen = std::collections::HashSet::new();
+    for s in unwritable {
+        let m = mark(s.role, s.in_latest_turn);
+        if seen.insert((s.text.clone(), s.in_latest_turn)) {
+            texts.push(s.text);
+            marks.push(m);
         }
-        Direction::Output | Direction::OutputEcho => chain.moderate_output_segments(&texts).await,
+    }
+    let mut outcome = if joined {
+        chain
+            .moderate_joined_segments(&texts, &marks, dir.is_input(), model)
+            .await
+    } else {
+        chain
+            .moderate_marked_segments(&texts, &marks, dir.is_input(), model)
+            .await
     };
     monitor_hits_out.append(&mut outcome.monitor_hits);
     if !outcome.verdict.is_block() {
@@ -545,11 +649,13 @@ async fn moderate_body_inner(
             // that carries a thinking block, reporting a drift that did not
             // happen and training operators to ignore a real one.
             masked.truncate(writable);
-            let applier = SegmentApplier::new(masked);
-            // Marker counts are plumbing (see SEGMENT_APPLY_MARKER) —
-            // discard them; the provider counts below are the real ones.
-            let _ = walk(&applier);
-            applier.warn_if_misaligned();
+            if writes_back {
+                let applier = SegmentApplier::new(masked);
+                // Marker counts are plumbing (see SEGMENT_APPLY_MARKER) —
+                // discard them; the provider counts below are the real ones.
+                let _ = walk(&applier);
+                applier.warn_if_misaligned();
+            }
             merge_counts(counts_out, outcome.counts);
         }
     }
@@ -570,6 +676,37 @@ fn apply_to_string(
     if let Some(r) = redact_str(chain, dir, field) {
         *field = r.text;
         merge_counts(counts, r.counts);
+    }
+}
+
+/// Replace the token log probabilities an object carries beside a text an
+/// output rewrite changed, so a masked value does not come back through
+/// them: `empty` is the wire's empty value (`null` where the field is
+/// nullable, `[]` where it is an array). An absent or `null` field is left
+/// as it is.
+pub(crate) fn drop_logprobs_beside(obj: &mut Value, empty: Value) {
+    if let Some(slot) = obj.get_mut("logprobs").filter(|v| !v.is_null()) {
+        *slot = empty;
+    }
+}
+
+/// [`apply_to_value_string`] on `obj[key]`, then [`drop_logprobs_beside`]
+/// when it changed the text.
+fn apply_to_text_beside_logprobs(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    obj: &mut Value,
+    key: &str,
+    empty: Value,
+    counts: &mut RedactionCounts,
+) {
+    let Some(text) = obj.get_mut(key) else {
+        return;
+    };
+    let before = text.as_str().map(str::to_owned);
+    apply_to_value_string(chain, dir, text, counts);
+    if before.as_deref() != text.as_str() {
+        drop_logprobs_beside(obj, empty);
     }
 }
 
@@ -595,7 +732,7 @@ fn apply_to_value_string(
 /// tree stays structurally valid — a phone number stored as a JSON number
 /// is out of scope by design (rewriting it to a mask token would corrupt
 /// the document). Each object key and each number is offered as a
-/// [`aisix_guardrails::SegmentRole::Label`]: judged, never rewritten.
+/// [`aisix_guardrails::SegmentRole::Unwritable`]: judged, never rewritten.
 pub fn redact_value_strings(
     chain: &dyn Guardrail,
     dir: Direction,
@@ -611,7 +748,7 @@ pub fn redact_value_strings(
         }
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
-                offer_unrewritable(chain, dir, key, aisix_guardrails::SegmentRole::Label);
+                offer_unrewritable(chain, dir, key, aisix_guardrails::SegmentRole::Unwritable);
                 redact_value_strings(chain, dir, val, counts);
             }
         }
@@ -620,7 +757,7 @@ pub fn redact_value_strings(
                 chain,
                 dir,
                 &n.to_string(),
-                aisix_guardrails::SegmentRole::Label,
+                aisix_guardrails::SegmentRole::Unwritable,
             );
         }
         _ => {}
@@ -641,7 +778,7 @@ pub fn redact_captured_output(chain: &dyn Guardrail, text: &mut String) {
 }
 
 /// Rewrite a JSON-*encoded* string (OpenAI `function.arguments`): parse,
-/// walk the string values, re-serialise — so a mask token can't corrupt
+/// walk the string values, splice the masked ones back — so a mask token can't corrupt
 /// the embedded document (e.g. a phone number as a JSON number value
 /// stays untouched rather than becoming invalid JSON). Falls back to a
 /// raw text rewrite when the payload doesn't parse (a provider emitted
@@ -660,10 +797,9 @@ pub fn redact_json_encoded(
             let mut local = RedactionCounts::new();
             redact_value_strings(chain, dir, &mut v, &mut local);
             if !local.is_empty() {
-                if let Ok(s) = serde_json::to_string(&v) {
-                    *encoded = s;
-                    merge_counts(counts, local);
-                }
+                let masked = crate::json_splice::apply_edits(encoded.as_bytes(), &v);
+                *encoded = String::from_utf8(masked).unwrap_or_else(|_| v.to_string());
+                merge_counts(counts, local);
             }
         }
         Err(_) => apply_to_string(chain, dir, encoded, counts),
@@ -720,6 +856,12 @@ pub fn redact_chat_format(chain: &dyn Guardrail, req: &mut ChatFormat) -> Redact
         if let Some(tool_calls) = msg.extra.get_mut("tool_calls") {
             redact_tool_call_arguments(chain, dir, tool_calls, &mut counts);
         }
+        // The legacy spelling of one call, `{name, arguments}` on the message
+        // itself.
+        if let Some(call) = msg.extra.get_mut("function_call") {
+            offer_tool_name(chain, dir, call.get("name"));
+            redact_call_arguments(chain, dir, call, &mut counts);
+        }
         // Same reason for replayed reasoning: `reasoning_content` is the
         // canonical slot the provider overrides normalise every vendor
         // spelling onto, and it rides `extra` to the upstream untouched.
@@ -750,9 +892,10 @@ fn chat_latest_turn_start(messages: &[aisix_gateway::ChatMessage]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Mask `function.arguments` (JSON-encoded string) on each element of an
-/// OpenAI-shaped `tool_calls` array. Names/ids are structural, not
-/// content, and stay untouched; the name is still judged (scan-only).
+/// Mask `function.arguments` (JSON-encoded string) and a custom tool's
+/// `custom.input` (free text) on each element of an OpenAI-shaped
+/// `tool_calls` array. Names/ids are structural, not content, and stay
+/// untouched; the name is still judged (scan-only).
 fn redact_tool_call_arguments(
     chain: &dyn Guardrail,
     dir: Direction,
@@ -764,19 +907,65 @@ fn redact_tool_call_arguments(
     };
     for tc in items {
         offer_tool_name(chain, dir, tc.get("function").and_then(|f| f.get("name")));
-        if let Some(Value::String(s)) = tc.get_mut("function").and_then(|f| f.get_mut("arguments"))
-        {
-            let mut owned = std::mem::take(s);
-            redact_json_encoded(chain, dir, &mut owned, counts);
-            *s = owned;
+        if let Some(function) = tc.get_mut("function") {
+            redact_call_arguments(chain, dir, function, counts);
         }
+        offer_tool_name(chain, dir, tc.get("custom").and_then(|c| c.get("name")));
+        if let Some(input) = tc.get_mut("custom").and_then(|c| c.get_mut("input")) {
+            apply_to_value_string(chain, dir, input, counts);
+        }
+    }
+}
+
+/// Mask the JSON-encoded `arguments` string of one `{name, arguments}` call.
+fn redact_call_arguments(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    call: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    // Only the bridge sets the mark, on a reply; on a request it would be the
+    // caller's own.
+    let wrapped = !dir.is_input() && call.get(WRAPPED_INPUT).is_some();
+    if let Some(Value::String(s)) = call.get_mut("arguments") {
+        let mut owned = std::mem::take(s);
+        redact_call_encoded(chain, dir, wrapped, &mut owned, counts);
+        *s = owned;
+    }
+}
+
+/// Set on a chat call's `function` whose arguments are a Responses `custom`
+/// tool's freeform input inside the bridge's own wrapper object: the caller
+/// receives the input alone, so the wrapper's parameter name is not read.
+pub(crate) const WRAPPED_INPUT: &str = "aisix_wrapped_input";
+
+fn redact_call_encoded(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    wrapped: bool,
+    encoded: &mut String,
+    counts: &mut RedactionCounts,
+) {
+    use crate::responses_bridge::{wrap_custom_tool_input, wrapped_custom_tool_input};
+    let input = wrapped
+        .then(|| wrapped_custom_tool_input(encoded))
+        .flatten();
+    let Some(mut input) = input else {
+        return redact_json_encoded(chain, dir, encoded, counts);
+    };
+    let mut local = RedactionCounts::new();
+    apply_to_string(chain, dir, &mut input, &mut local);
+    if !local.is_empty() {
+        *encoded = wrap_custom_tool_input(&input);
+        merge_counts(counts, local);
     }
 }
 
 /// Mask an Anthropic-native `/v1/messages` request body in place:
 /// `system` (string or text blocks) and `messages[].content` (string or
-/// blocks — `text` blocks and nested `tool_result` content). `tool_use`
-/// input objects in history are walked as JSON strings.
+/// blocks — `text` and `document` blocks and nested `tool_result` content).
+/// `tool_use` input objects in history are walked as JSON strings, and
+/// `mcp_tool_use` / `mcp_tool_result` blocks as `tool_use` / `tool_result`.
 pub fn redact_anthropic_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
@@ -822,16 +1011,20 @@ fn anthropic_latest_turn_start(messages: &[Value]) -> usize {
 }
 
 /// Anthropic `content` is either a bare string or an array of typed
-/// blocks. Rewrites `text` blocks, `tool_result` nested content, and
-/// `tool_use` input objects; leaves image/document blocks alone.
+/// blocks. Rewrites `text` blocks, `tool_result` nested content,
+/// `tool_use` and `mcp_tool_use` input objects, and, on the request, a
+/// `document`'s `title`, `context` and inline text, `mcp_tool_result`
+/// content and the text of an unsigned `thinking` block, which no upstream
+/// verifies. A `server_tool_use` input is walked on the response only.
+/// Image blocks and the bytes or address of a document are left alone.
 ///
-/// **Deliberate exception to "no write-back channel means block".** A
-/// `thinking` / `redacted_thinking` block is signed by the provider, so it
+/// **A mask never reaches signed reasoning.** A
+/// signed `thinking` block (a non-empty `signature`) or a
+/// `redacted_thinking` block is signed by the provider, so it
 /// can be neither rewritten (the signature would no longer verify and the
 /// upstream rejects the replayed turn) nor, per the ruling on #1104,
 /// blocked. A mask-action hit inside one is FORWARDED UNCHANGED, for every
-/// guardrail kind — including the kinds that otherwise turn an unmaskable
-/// result into a blocking verdict.
+/// guardrail kind, and reported as `mask_unsupported`.
 ///
 /// Why refusing it buys nothing: the same bytes already left the gateway.
 /// Generated reasoning is out of the OUTPUT scope by design, so this block
@@ -864,14 +1057,72 @@ fn redact_anthropic_content(
                             redact_anthropic_content(chain, dir, inner, counts);
                         }
                     }
-                    Some("tool_use") => {
+                    // A hosted tool's result is out of the output scope.
+                    Some("mcp_tool_result") if dir.is_input() => {
+                        if let Some(inner) = block.get_mut("content") {
+                            redact_anthropic_content(chain, dir, inner, counts);
+                        }
+                    }
+                    Some("document") if dir.is_input() => {
+                        redact_anthropic_document(chain, dir, block, counts);
+                    }
+                    Some("search_result") if dir.is_input() => {
+                        if let Some(title) = block.get_mut("title") {
+                            apply_to_value_string(chain, dir, title, counts);
+                        }
+                        if let Some(inner) = block.get_mut("content") {
+                            redact_anthropic_content(chain, dir, inner, counts);
+                        }
+                    }
+                    Some(ty @ ("tool_use" | "mcp_tool_use" | "server_tool_use"))
+                        if ty != "server_tool_use" || !dir.is_input() =>
+                    {
                         offer_tool_name(chain, dir, block.get("name"));
                         if let Some(input) = block.get_mut("input") {
                             redact_value_strings(chain, dir, input, counts);
                         }
                     }
+                    // Generated reasoning is out of the output scope.
+                    Some("thinking") if dir.is_input() && !is_signed_thinking(block) => {
+                        if let Some(text) = block.get_mut("thinking") {
+                            apply_to_value_string(chain, dir, text, counts);
+                        }
+                    }
                     _ => {}
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A request's `document` block: `title`, `context`, and the text its source
+/// holds inline — `source.data` of a `text` source, `source.content` of a
+/// `content` one. The same slots, in the same order, as the parsed view the
+/// other kinds read (`parse_inbound_request_for_scan`).
+fn redact_anthropic_document(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    block: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    for key in ["title", "context"] {
+        if let Some(text) = block.get_mut(key) {
+            apply_to_value_string(chain, dir, text, counts);
+        }
+    }
+    let Some(source) = block.get_mut("source") else {
+        return;
+    };
+    match source.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(data) = source.get_mut("data") {
+                apply_to_value_string(chain, dir, data, counts);
+            }
+        }
+        Some("content") => {
+            if let Some(content) = source.get_mut("content") {
+                redact_anthropic_content(chain, dir, content, counts);
             }
         }
         _ => {}
@@ -892,14 +1143,39 @@ pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<(String, bool)> {
         .enumerate()
         .flat_map(|(i, m)| {
             let in_turn = i >= window_from && !m.role.is_instruction();
-            m.content_blocks
+            let parts = m
+                .content_blocks
                 .iter()
                 .flatten()
                 .flat_map(aisix_gateway::chat::reasoning_part_slots)
                 .filter(|slot| slot.signed && !slot.text.is_empty())
-                .map(move |slot| (slot.text.to_owned(), in_turn))
+                .map(|slot| slot.text.to_owned());
+            // Replayed thinking blocks (`thinking_blocks`) are reasoning
+            // state, which no mask walk touches; their signed text is
+            // judged here. Signatures, redacted data and raw blocks are
+            // never offered.
+            let state = m
+                .reasoning_blocks
+                .iter()
+                .filter_map(|item| match &item.block {
+                    aisix_gateway::reasoning_state::ReasoningBlock::Thinking {
+                        text,
+                        signature: Some(signature),
+                    } if !signature.is_empty() && !text.is_empty() => Some(text.clone()),
+                    _ => None,
+                });
+            parts.chain(state).map(move |text| (text, in_turn))
         })
         .collect()
+}
+
+/// Whether an Anthropic `thinking` block carries a provider signature, so
+/// the upstream verifies its text and it must be forwarded byte-identical.
+fn is_signed_thinking(block: &Value) -> bool {
+    block
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
 }
 
 /// The plaintext of every signed reasoning block in an Anthropic request,
@@ -926,6 +1202,7 @@ pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
                 .filter_map(|m| m.get("content").and_then(Value::as_array))
                 .flatten()
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|b| is_signed_thinking(b))
                 .filter_map(|b| b.get("thinking").and_then(Value::as_str))
                 .filter(|t| !t.is_empty())
                 .map(|t| (t.to_owned(), false))
@@ -935,13 +1212,13 @@ pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
 }
 
 /// Mask an Anthropic-native `/v1/messages` RESPONSE body in place (the
-/// non-streaming passthrough JSON): top-level `content` blocks (`text` +
-/// `tool_use` input). Server-tool blocks (`server_tool_use`,
-/// `mcp_tool_use`, and the `*_tool_result` blocks) are not walked, so the
-/// kinds judged by this walk (`keyword`, `pii`, and the segment-moderating
-/// kinds) neither scan nor mask them; the block-only kinds that read the
-/// serialized content in `messages.rs` still see them. The stream differs,
-/// see [`redact_anthropic_sse`].
+/// non-streaming passthrough JSON): top-level `content` blocks — `text`, and
+/// the name and input of `tool_use`, `server_tool_use` and `mcp_tool_use`,
+/// as on the stream ([`redact_anthropic_sse`]). A hosted tool's result (the
+/// `*_tool_result` blocks) is not walked, so the kinds judged by this walk
+/// (`keyword`, `pii`, and the segment-moderating kinds) neither scan nor
+/// mask it; the block-only kinds that read the serialized content in
+/// `messages.rs` still see it.
 pub fn redact_anthropic_response(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_output() {
@@ -1051,8 +1328,23 @@ fn redact_responses_item(
                         }
                         _ => None,
                     };
-                    if let Some(field) = field.and_then(|field| part.get_mut(field)) {
-                        apply_to_value_string(chain, dir, field, counts);
+                    match field {
+                        // A response part whose text this rewrites loses the
+                        // log probabilities of that text.
+                        Some(field) if !dir.is_input() => apply_to_text_beside_logprobs(
+                            chain,
+                            dir,
+                            part,
+                            field,
+                            Value::Array(Vec::new()),
+                            counts,
+                        ),
+                        Some(field) => {
+                            if let Some(slot) = part.get_mut(field) {
+                                apply_to_value_string(chain, dir, slot, counts);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1210,7 +1502,8 @@ pub fn redact_responses_response(chain: &dyn Guardrail, body: &mut Value) -> Red
 }
 
 /// Mask a legacy `/v1/completions` request body in place: `prompt` as a
-/// bare string or an array of strings (token-id arrays carry no text).
+/// bare string or an array of strings (token-id arrays carry no text), then
+/// `suffix`.
 pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
@@ -1229,19 +1522,29 @@ pub fn redact_completions_request(chain: &dyn Guardrail, body: &mut Value) -> Re
         }
         _ => {}
     }
+    if let Some(suffix) = body.get_mut("suffix") {
+        apply_to_value_string(chain, Direction::Input, suffix, &mut counts);
+    }
     counts
 }
 
-/// Mask a `/v1/rerank` request body in place: `query` plus `documents[]`
-/// (plain strings or `{"text": ...}` objects) — the same surface
+/// Mask a `/v1/rerank` request body in place: the same strings
 /// `check_input` scans via `rerank_input_to_chat` (#696).
 pub fn redact_rerank_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    if let Some(q) = body.get_mut("query") {
-        apply_to_value_string(chain, Direction::Input, q, &mut counts);
+    for key in ["query", "instruction"] {
+        if let Some(text) = body.get_mut(key) {
+            let text = match text {
+                Value::Object(fields) if key == "query" => fields.get_mut("text"),
+                text => Some(text),
+            };
+            if let Some(text) = text {
+                apply_to_value_string(chain, Direction::Input, text, &mut counts);
+            }
+        }
     }
     if let Some(Value::Array(docs)) = body.get_mut("documents") {
         for doc in docs {
@@ -1276,22 +1579,25 @@ pub fn redact_images_request(chain: &dyn Guardrail, body: &mut Value) -> Redacti
 }
 
 /// Mask a `/v1/audio/speech` request body in place: the `input` field (the
-/// text to synthesize) — the same surface `check_input` scans via
+/// text to synthesize) and `instructions` (how to say it) — the same surface `check_input` scans via
 /// `speech_input_to_chat` (#696).
 pub fn redact_speech_request(chain: &dyn Guardrail, body: &mut Value) -> RedactionCounts {
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    if let Some(input) = body.get_mut("input") {
-        apply_to_value_string(chain, Direction::Input, input, &mut counts);
+    for key in ["input", "instructions"] {
+        if let Some(text) = body.get_mut(key) {
+            apply_to_value_string(chain, Direction::Input, text, &mut counts);
+        }
     }
     counts
 }
 
 /// Mask an audio transcription/translation RESPONSE in place (#696). The
 /// wire body is either JSON (`json` / `verbose_json` response_format:
-/// top-level `text` + per-segment `segments[].text`) or raw text
+/// top-level `text` + per-segment `segments[].text`, and the word list and
+/// tokens, which follow them: [`crate::transcript_words`]) or raw text
 /// (`text` / `srt` / `vtt` formats). Returns the rewritten bytes + counts,
 /// or `None` when nothing matched (caller keeps the original body). A
 /// non-UTF-8 body is left untouched.
@@ -1304,9 +1610,15 @@ pub fn redact_transcription_response(
     }
     let mut counts = RedactionCounts::new();
     if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
-        if let Some(text) = json.get_mut("text") {
-            apply_to_value_string(chain, Direction::Output, text, &mut counts);
-        }
+        let before = crate::transcript_words::Texts::of(&json);
+        apply_to_text_beside_logprobs(
+            chain,
+            Direction::Output,
+            &mut json,
+            "text",
+            Value::Array(Vec::new()),
+            &mut counts,
+        );
         if let Some(Value::Array(segments)) = json.get_mut("segments") {
             for seg in segments {
                 if let Some(text) = seg.get_mut("text") {
@@ -1317,9 +1629,18 @@ pub fn redact_transcription_response(
         if counts.is_empty() {
             return None;
         }
-        return serde_json::to_vec(&json).ok().map(|b| (b, counts));
+        crate::transcript_words::follow(&mut json, &before);
+        return Some((crate::json_splice::apply_edits(body, &json), counts));
     }
-    let text = std::str::from_utf8(body).ok()?;
+    let Ok(text) = std::str::from_utf8(body) else {
+        offer_unrewritable(
+            chain,
+            Direction::Output,
+            &String::from_utf8_lossy(body),
+            aisix_guardrails::SegmentRole::Unwritable,
+        );
+        return None;
+    };
     let r = chain.redact_output_text(text)?;
     Some((r.text.into_bytes(), r.counts))
 }
@@ -1332,9 +1653,14 @@ pub fn redact_completions_response(chain: &dyn Guardrail, body: &mut Value) -> R
     }
     if let Some(Value::Array(choices)) = body.get_mut("choices") {
         for choice in choices {
-            if let Some(text) = choice.get_mut("text") {
-                apply_to_value_string(chain, Direction::Output, text, &mut counts);
-            }
+            apply_to_text_beside_logprobs(
+                chain,
+                Direction::Output,
+                choice,
+                "text",
+                Value::Null,
+                &mut counts,
+            );
         }
     }
     counts
@@ -1351,7 +1677,19 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
     if !chain.redacts_output() {
         return counts;
     }
-    for message in resp.messages_mut() {
+    // A choice whose text this rewrites loses the log probabilities of
+    // that text.
+    let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
+        resp.more_choices
+            .iter_mut()
+            .map(|c| (&mut c.message, &mut c.logprobs)),
+    );
+    for (message, logprobs) in choices {
+        let before = (
+            message.content.clone(),
+            message.content_blocks.clone(),
+            message.extra.get("refusal").cloned(),
+        );
         if let Some(content) = message.content.as_mut() {
             apply_to_string(chain, Direction::Output, content, &mut counts);
         } else if let Some(parts) = message.content_blocks.as_mut() {
@@ -1377,11 +1715,29 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
                 *s = owned;
             }
         }
+        let after = (
+            &message.content,
+            &message.content_blocks,
+            message.extra.get("refusal"),
+        );
+        if (&before.0, &before.1, before.2.as_ref()) != after
+            && logprobs.as_ref().is_some_and(|v| !v.is_null())
+        {
+            *logprobs = Some(Value::Null);
+        }
     }
     counts
 }
 
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
+
+/// A chunk whose text an output rewrite changed loses the log probabilities
+/// of that text: `null` on the chunk.
+pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
+    if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
+        chunk.logprobs = Some(Value::Null);
+    }
+}
 
 /// Mask a fully-buffered stream of normalised [`ChatChunk`]s in place —
 /// the hold-back release path (BufferFull), where the whole response is
@@ -1422,6 +1778,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 } else {
                     String::new()
                 });
+                drop_chunk_logprobs(&mut chunks[i]);
             }
             merge_counts(&mut counts, r.counts);
         }
@@ -1457,6 +1814,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                     .delta
                     .extra
                     .insert("refusal".into(), Value::String(text));
+                drop_chunk_logprobs(&mut chunks[i]);
             }
             merge_counts(&mut counts, r.counts);
         }
@@ -1471,6 +1829,8 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
     // site is (chunk, position in its `tool_calls` — `None` likewise).
     type Channels = BTreeMap<(u32, Option<u64>), Vec<(usize, Option<usize>)>>;
     let mut channels = Channels::new();
+    // A custom tool's `custom.input` is free text, joined per call the same way.
+    let mut custom_channels: BTreeMap<(u32, u64), Vec<(usize, usize)>> = BTreeMap::new();
     for (ci, chunk) in chunks.iter().enumerate() {
         if let Some(tcs) = chunk.delta.tool_calls.as_ref() {
             for (ti, tc) in tcs.iter().enumerate() {
@@ -1479,7 +1839,23 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                     Direction::Output,
                     tc.get("function").and_then(|f| f.get("name")),
                 );
+                offer_tool_name(
+                    chain,
+                    Direction::Output,
+                    tc.get("custom").and_then(|c| c.get("name")),
+                );
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if tc
+                    .get("custom")
+                    .and_then(|c| c.get("input"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    custom_channels
+                        .entry((chunk.choice_index, idx))
+                        .or_default()
+                        .push((ci, ti));
+                }
                 if tc
                     .get("function")
                     .and_then(|f| f.get("arguments"))
@@ -1526,6 +1902,9 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
         function.get_mut("arguments")
     }
     for sites in channels.values() {
+        let wrapped = sites.iter().any(|&(ci, ti)| {
+            function_of(&chunks[ci], ti).is_some_and(|f| f.get(WRAPPED_INPUT).is_some())
+        });
         let joined: String = sites
             .iter()
             .filter_map(|&(ci, ti)| {
@@ -1536,7 +1915,13 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
             .collect();
         let mut rewritten = joined.clone();
         let mut local = RedactionCounts::new();
-        redact_json_encoded(chain, Direction::Output, &mut rewritten, &mut local);
+        redact_call_encoded(
+            chain,
+            Direction::Output,
+            wrapped,
+            &mut rewritten,
+            &mut local,
+        );
         if local.is_empty() {
             continue;
         }
@@ -1546,6 +1931,47 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 *args = Value::String(if first {
                     first = false;
                     rewritten.clone()
+                } else {
+                    String::new()
+                });
+            }
+        }
+        merge_counts(&mut counts, local);
+    }
+    fn custom_input_slot(chunk: &mut ChatChunk, ti: usize) -> Option<&mut Value> {
+        chunk
+            .delta
+            .tool_calls
+            .as_mut()?
+            .get_mut(ti)?
+            .get_mut("custom")?
+            .get_mut("input")
+    }
+    for sites in custom_channels.values() {
+        let mut joined: String = sites
+            .iter()
+            .filter_map(|&(ci, ti)| {
+                chunks[ci]
+                    .delta
+                    .tool_calls
+                    .as_ref()?
+                    .get(ti)?
+                    .get("custom")?
+                    .get("input")?
+                    .as_str()
+            })
+            .collect();
+        let mut local = RedactionCounts::new();
+        apply_to_string(chain, Direction::Output, &mut joined, &mut local);
+        if local.is_empty() {
+            continue;
+        }
+        let mut first = true;
+        for &(ci, ti) in sites {
+            if let Some(input) = custom_input_slot(&mut chunks[ci], ti) {
+                *input = Value::String(if first {
+                    first = false;
+                    std::mem::take(&mut joined)
                 } else {
                     String::new()
                 });
@@ -1573,48 +1999,18 @@ struct SseFrame {
 }
 
 impl SseFrame {
-    /// Re-render the frame: the first `data:` line carries the whole
-    /// re-serialised payload and the frame's other `data:` lines go with
-    /// it; every other line passes through untouched. Collapsing them is
-    /// not a loss — the payload is the lines joined with `\n`, and a
-    /// compact JSON document holds none, so one line says the same thing.
+    /// Re-render the frame: the values the redactor changed are written into
+    /// its payload, every other byte passes through untouched.
     fn render(&self) -> Vec<u8> {
-        if !self.dirty {
-            return self.raw.clone();
-        }
-        let Some(data) = self.data.as_ref() else {
-            return self.raw.clone();
-        };
-        let raw = &self.raw;
-        let mut out = Vec::with_capacity(raw.len());
-        // `raw[cursor..]` has not been copied yet.
-        let mut cursor = 0usize;
-        let mut data_written = false;
-        // Where the previous line's content ended — its terminator follows.
-        let mut prev_end = 0usize;
-        for line in aisix_gateway::sse::lines(raw) {
-            let is_data = aisix_gateway::sse::parse_field(&raw[line.start..line.end])
-                .is_some_and(|(name, _)| name == b"data");
-            if is_data && !data_written {
-                // Keep the line's own terminator: the rest of the frame
-                // passes through verbatim, so a CRLF (or CR) frame stays one.
-                out.extend_from_slice(&raw[cursor..line.start]);
-                out.extend_from_slice(b"data: ");
-                out.extend_from_slice(serde_json::to_string(data).unwrap_or_default().as_bytes());
-                cursor = line.end;
-                data_written = true;
-            } else if is_data {
-                // Drop the line together with the terminator BEFORE it, so
-                // its own terminator ends whatever preceded it — and a
-                // dropped last line leaves no stray line ending ahead of the
-                // separator the caller re-adds.
-                out.extend_from_slice(&raw[cursor..prev_end]);
-                cursor = line.end;
-            }
-            prev_end = line.end;
-        }
-        out.extend_from_slice(&raw[cursor..]);
-        out
+        self.data
+            .as_ref()
+            .filter(|_| self.dirty)
+            .and_then(|data| {
+                crate::model_echo::splice_sse_frame(&self.raw, |payload| {
+                    Some(crate::json_splice::apply_edits(payload, data))
+                })
+            })
+            .unwrap_or_else(|| self.raw.clone())
     }
 }
 
@@ -1960,14 +2356,20 @@ fn excise_unscannable_frames(buf: &mut Vec<u8>) -> (Vec<String>, usize) {
     (excised, excised_bytes)
 }
 
+fn is_tool_use(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("tool_use" | "mcp_tool_use" | "server_tool_use")
+    )
+}
+
 /// Mask a fully-buffered Anthropic-native SSE response (the `/v1/messages`
 /// passthrough hold-back). Text deltas are reassembled per content-block
 /// `index` (a masked span can cross frame boundaries), masked once, and
 /// the full masked text re-emitted on the channel's first frame;
 /// `input_json_delta` channels are masked as complete JSON documents — for
-/// every block that streams one, so a `server_tool_use` / `mcp_tool_use`
-/// input is masked here although the non-streaming walk
-/// ([`redact_anthropic_response`]) does not reach it. Tool-result blocks
+/// every block that streams one, `server_tool_use` and `mcp_tool_use`
+/// included, as [`redact_anthropic_response`] does. Tool-result blocks
 /// arriving in `content_block_start` are not scanned or masked. `None` =
 /// nothing matched, forward the original bytes byte-identical.
 pub fn redact_anthropic_sse(
@@ -1989,6 +2391,7 @@ pub fn redact_anthropic_sse(
         BlockStartText,
     }
     let mut text_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
+    let mut whole_inputs: Vec<usize> = Vec::new();
     let mut json_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
 
     for (fi, frame) in frames.iter().enumerate() {
@@ -2033,9 +2436,10 @@ pub fn redact_anthropic_sse(
                 }
             }
             Some("content_block_start") => {
-                if let Some(block) = data.get("content_block") {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        offer_tool_name(chain, Direction::Output, block.get("name"));
+                if let Some(block) = data.get("content_block").filter(|b| is_tool_use(b)) {
+                    offer_tool_name(chain, Direction::Output, block.get("name"));
+                    if block.get("input").is_some_and(|i| !i.is_null()) {
+                        whole_inputs.push(fi);
                     }
                 }
                 // A `text` block may open with non-empty initial text; it
@@ -2074,6 +2478,23 @@ pub fn redact_anthropic_sse(
             Site::BlockStartText => data
                 .get_mut("content_block")
                 .and_then(|b| b.get_mut("text")),
+        }
+    }
+
+    // Arguments a block opens with whole, instead of streaming them.
+    for fi in whole_inputs {
+        let input = frames[fi]
+            .data
+            .as_mut()
+            .and_then(|d| d.get_mut("content_block"))
+            .and_then(|b| b.get_mut("input"));
+        if let Some(input) = input {
+            let mut local = RedactionCounts::new();
+            redact_value_strings(chain, Direction::Output, input, &mut local);
+            if !local.is_empty() {
+                frames[fi].dirty = true;
+                merge_counts(&mut counts, local);
+            }
         }
     }
 
@@ -2224,6 +2645,29 @@ pub fn redact_responses_sse(
     chain: &dyn Guardrail,
     raw: &[u8],
 ) -> Option<(Vec<u8>, RedactionCounts)> {
+    redact_responses_sse_with(chain, raw, None)
+}
+
+/// [`redact_responses_sse`] over the frames a window relay still holds at the
+/// end of a stream, whose deltas before them went out (and were counted) as
+/// their windows cleared. A frame that repeats only texts of `held_whole`
+/// (each channel's whole text, as the relay received it) is left for the
+/// relay to rewrite to what the client received; any other frame repeating
+/// a whole text is masked as an echo and never counted.
+pub(crate) fn redact_responses_sse_after_deltas(
+    chain: &dyn Guardrail,
+    raw: &[u8],
+    held_whole: &std::collections::BTreeSet<String>,
+) -> Option<(Vec<u8>, RedactionCounts)> {
+    redact_responses_sse_with(chain, raw, Some(held_whole))
+}
+
+fn redact_responses_sse_with(
+    chain: &dyn Guardrail,
+    raw: &[u8],
+    echoes_of: Option<&std::collections::BTreeSet<String>>,
+) -> Option<(Vec<u8>, RedactionCounts)> {
+    let after_deltas = echoes_of.is_some();
     if !chain.redacts_output() {
         return None;
     }
@@ -2311,14 +2755,17 @@ pub fn redact_responses_sse(
         let mut first = true;
         for &fi in sites {
             let frame = &mut frames[fi];
-            if let Some(slot) = frame.data.as_mut().and_then(|d| d.get_mut("delta")) {
-                *slot = Value::String(if first {
-                    first = false;
-                    new_text.clone()
-                } else {
-                    String::new()
-                });
-                frame.dirty = true;
+            if let Some(data) = frame.data.as_mut() {
+                if let Some(slot) = data.get_mut("delta") {
+                    *slot = Value::String(if first {
+                        first = false;
+                        new_text.clone()
+                    } else {
+                        String::new()
+                    });
+                    drop_logprobs_beside(data, Value::Array(Vec::new()));
+                    frame.dirty = true;
+                }
             }
         }
     };
@@ -2366,7 +2813,7 @@ pub fn redact_responses_sse(
     // wire occurrence). Only count them when the delta channel was absent
     // (e.g. a `.done`-only encoder). A collector is told the same thing,
     // so a monitor preview counts what this pass counts.
-    let aggregate = if text_channels.is_empty() && args_channels.is_empty() {
+    let aggregate = if !after_deltas && text_channels.is_empty() && args_channels.is_empty() {
         Direction::Output
     } else {
         Direction::OutputEcho
@@ -2375,75 +2822,31 @@ pub fn redact_responses_sse(
         let Some(data) = frame.data.as_mut() else {
             continue;
         };
-        let ty = data
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mut local = RedactionCounts::new();
-        match ty.as_str() {
-            "response.output_text.done" => {
-                if let Some(text) = data.get_mut("text") {
-                    apply_to_value_string(chain, aggregate, text, &mut local);
-                }
+        // A frame that only repeats message texts the relay already holds
+        // whole is left as it is: the relay rewrites each to what the client
+        // received, and scanning it again would rescan the whole response
+        // once per such frame and count each value again. A frame carrying a
+        // tool call is masked here, since that rewrite cannot reach a text
+        // inside its encoded arguments.
+        if let Some(known) = echoes_of {
+            let collector = SegmentCollector::default();
+            redact_responses_aggregate(
+                &collector,
+                aggregate,
+                &mut data.clone(),
+                &mut RedactionCounts::new(),
+            );
+            if repeats_only_message_text(data)
+                && collector.take().iter().all(|s| known.contains(&s.text))
+            {
+                continue;
             }
-            "response.refusal.done" => {
-                if let Some(refusal) = data.get_mut("refusal") {
-                    apply_to_value_string(chain, aggregate, refusal, &mut local);
-                }
-            }
-            // The part union also carries `reasoning_text` (a reasoning
-            // item's content), which is generated reasoning and out of the
-            // output scope — the same part types `redact_responses_item`
-            // walks on a message, and no others.
-            "response.content_part.added" | "response.content_part.done" => {
-                let part = data.get_mut("part");
-                let field = part
-                    .as_deref()
-                    .and_then(|part| part.get("type"))
-                    .and_then(Value::as_str)
-                    .and_then(|kind| match kind {
-                        "output_text" | "text" | "input_text" => Some("text"),
-                        "refusal" => Some("refusal"),
-                        _ => None,
-                    });
-                if let Some(slot) =
-                    field.and_then(|field| part.and_then(|part| part.get_mut(field)))
-                {
-                    apply_to_value_string(chain, aggregate, slot, &mut local);
-                }
-            }
-            "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
-                if let Some(Value::String(args)) = data.get_mut("arguments") {
-                    let mut owned = std::mem::take(args);
-                    redact_json_encoded(chain, aggregate, &mut owned, &mut local);
-                    *args = owned;
-                }
-            }
-            "response.custom_tool_call_input.done" => {
-                if let Some(input) = data.get_mut("input") {
-                    apply_to_value_string(chain, aggregate, input, &mut local);
-                }
-            }
-            "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = data.get_mut("item") {
-                    redact_responses_item(chain, aggregate, item, &mut local);
-                }
-            }
-            "response.completed" | "response.incomplete" | "response.failed" => {
-                if let Some(Value::Array(items)) =
-                    data.get_mut("response").and_then(|r| r.get_mut("output"))
-                {
-                    for item in items {
-                        redact_responses_item(chain, aggregate, item, &mut local);
-                    }
-                }
-            }
-            _ => {}
         }
+        let mut local = RedactionCounts::new();
+        redact_responses_aggregate(chain, aggregate, data, &mut local);
         if !local.is_empty() {
             frame.dirty = true;
-            if counts.is_empty() {
+            if counts.is_empty() && !after_deltas {
                 merge_counts(&mut counts, local);
             }
         }
@@ -2460,6 +2863,118 @@ pub fn redact_responses_sse(
     }
     out.extend_from_slice(trailing);
     Some((out, counts))
+}
+
+/// Whether a Responses aggregate event carries text only where a message
+/// does (its text and refusal parts), never inside a tool call's input or
+/// encoded arguments.
+fn repeats_only_message_text(data: &Value) -> bool {
+    let is_message = |item: &Value| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("message" | "reasoning")
+        )
+    };
+    match data.get("type").and_then(Value::as_str).unwrap_or("") {
+        "response.output_text.done"
+        | "response.refusal.done"
+        | "response.content_part.added"
+        | "response.content_part.done" => true,
+        "response.output_item.added" | "response.output_item.done" => {
+            data.get("item").is_some_and(is_message)
+        }
+        "response.completed" | "response.incomplete" | "response.failed" => data
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().all(is_message)),
+        _ => false,
+    }
+}
+
+/// Mask the complete texts a Responses aggregate event (`*.done`, a part,
+/// an item, the terminal response) carries.
+pub(crate) fn redact_responses_aggregate(
+    chain: &dyn Guardrail,
+    aggregate: Direction,
+    data: &mut Value,
+    local: &mut RedactionCounts,
+) {
+    let ty = data
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match ty.as_str() {
+        "response.output_text.done" => {
+            apply_to_text_beside_logprobs(
+                chain,
+                aggregate,
+                data,
+                "text",
+                Value::Array(Vec::new()),
+                local,
+            );
+        }
+        "response.refusal.done" => {
+            if let Some(refusal) = data.get_mut("refusal") {
+                apply_to_value_string(chain, aggregate, refusal, local);
+            }
+        }
+        // The part union also carries `reasoning_text` (a reasoning
+        // item's content), which is generated reasoning and out of the
+        // output scope — the same part types `redact_responses_item`
+        // walks on a message, and no others.
+        "response.content_part.added" | "response.content_part.done" => {
+            let part = data.get_mut("part");
+            let field = part
+                .as_deref()
+                .and_then(|part| part.get("type"))
+                .and_then(Value::as_str)
+                .and_then(|kind| match kind {
+                    "output_text" | "text" | "input_text" => Some("text"),
+                    "refusal" => Some("refusal"),
+                    _ => None,
+                });
+            if let (Some(field), Some(part)) = (field, part) {
+                apply_to_text_beside_logprobs(
+                    chain,
+                    aggregate,
+                    part,
+                    field,
+                    Value::Array(Vec::new()),
+                    local,
+                );
+            }
+        }
+        "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
+            if let Some(Value::String(args)) = data.get_mut("arguments") {
+                let mut owned = std::mem::take(args);
+                redact_json_encoded(chain, aggregate, &mut owned, local);
+                *args = owned;
+            }
+        }
+        "response.custom_tool_call_input.done" => {
+            if let Some(input) = data.get_mut("input") {
+                apply_to_value_string(chain, aggregate, input, local);
+            }
+        }
+        "response.output_item.added" | "response.output_item.done" => {
+            if let Some(item) = data.get_mut("item") {
+                redact_responses_item(chain, aggregate, item, local);
+            }
+        }
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            if let Some(Value::Array(items)) =
+                data.get_mut("response").and_then(|r| r.get_mut("output"))
+            {
+                for item in items {
+                    redact_responses_item(chain, aggregate, item, local);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -2485,6 +3000,162 @@ mod tests {
 
     fn both() -> Arc<dyn Guardrail> {
         mask_chain(aisix_core::models::GuardrailHookPoint::Both)
+    }
+
+    /// Everything `walk` is offered, in order.
+    fn offered(walk: impl FnOnce(&dyn Guardrail)) -> Vec<String> {
+        collect_segments(walk).into_iter().map(|s| s.text).collect()
+    }
+
+    fn document_request() -> Value {
+        let doc = |n: u32, source: Value| {
+            json!({"type": "document", "title": format!("title{n}@corp.example"),
+                   "context": format!("context{n}@corp.example"), "source": source})
+        };
+        let search_result = |n: u32| {
+            json!({"type": "search_result", "source": "https://kb.example/1",
+                   "title": format!("title{n}@corp.example"),
+                   "content": [{"type": "text", "text": format!("data{n}@corp.example")}]})
+        };
+        json!({
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": [
+                    doc(1, json!({"type": "text", "media_type": "text/plain", "data": "data1@corp.example"})),
+                    doc(2, json!({"type": "content", "content": "data2@corp.example"})),
+                    doc(3, json!({"type": "content", "content": [
+                        {"type": "text", "text": "data3@corp.example"}
+                    ]})),
+                    doc(4, json!({"type": "base64", "media_type": "application/pdf", "data": "QUJD"})),
+                    search_result(7),
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "mcp_tool_use", "id": "m1", "server_name": "crm", "name": "crm_lookup",
+                     "input": {"q": "data4@corp.example"}},
+                    {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": false,
+                     "content": [{"type": "text", "text": "data5@corp.example"}]},
+                    {"type": "server_tool_use", "id": "s1", "name": "web_search",
+                     "input": {"query": "left@corp.example"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        doc(6, json!({"type": "text", "media_type": "text/plain", "data": "data6@corp.example"})),
+                        search_result(8),
+                    ]},
+                ]},
+            ]
+        })
+    }
+
+    /// Both readers of a `/v1/messages` request see the same document and
+    /// MCP-block text, and a mask rewrites all of it.
+    #[test]
+    fn documents_search_results_and_replayed_mcp_blocks_are_read_by_both_views_and_masked() {
+        let mut body = document_request();
+        let walked = offered(|g| {
+            redact_anthropic_request(g, &mut body);
+        });
+        let parsed = serde_json::to_string(
+            &aisix_provider_anthropic::parse_inbound_request_for_scan(&body).unwrap(),
+        )
+        .unwrap();
+        let mut wanted: Vec<String> = (1..=8).map(|n| format!("data{n}@corp.example")).collect();
+        for n in [1, 2, 3, 4, 6] {
+            wanted.push(format!("title{n}@corp.example"));
+            wanted.push(format!("context{n}@corp.example"));
+        }
+        wanted.extend([7, 8].map(|n| format!("title{n}@corp.example")));
+        wanted.push("crm_lookup".into());
+        for text in &wanted {
+            assert!(walked.contains(text), "walker: {text}");
+            assert!(parsed.contains(text.as_str()), "parsed view: {text}");
+        }
+        assert!(!walked.iter().any(|t| t.contains("QUJD")));
+        assert!(!parsed.contains("left@corp.example") && !parsed.contains("QUJD"));
+
+        redact_anthropic_request(both().as_ref(), &mut body);
+        let sent = body.to_string();
+        assert_eq!(sent.matches("@corp.example").count(), 1, "{sent}");
+        assert!(sent.contains("left@corp.example"));
+        // What a conversion drops stays dropped.
+        let dispatched = serde_json::to_string(
+            &aisix_provider_anthropic::parse_inbound_request(&document_request()).unwrap(),
+        )
+        .unwrap();
+        for n in [1, 5, 7, 8] {
+            assert!(!dispatched.contains(&format!("data{n}@")), "{dispatched}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_function_call_is_masked_like_a_tool_call() {
+        let mut req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "send_mail", "arguments": "{\"to\":\"a@corp.example\"}"}},
+            ],
+        }))
+        .unwrap();
+        let walked = offered(|g| {
+            redact_chat_format(g, &mut req);
+        });
+        assert_eq!(walked, ["send_mail", "to", "a@corp.example"]);
+        let counts = redact_chat_format(both().as_ref(), &mut req);
+        assert_eq!(counts.get("email"), Some(&1));
+        assert!(!req.messages[0].extra["function_call"]
+            .to_string()
+            .contains("a@corp.example"));
+    }
+
+    #[test]
+    fn completions_suffix_and_speech_instructions_are_masked() {
+        let mut body =
+            json!({"model": "m", "prompt": "a@corp.example", "suffix": "b@corp.example"});
+        redact_completions_request(both().as_ref(), &mut body);
+        assert!(!body.to_string().contains("@corp.example"), "{body}");
+        let mut body =
+            json!({"model": "m", "input": "a@corp.example", "instructions": "b@corp.example"});
+        redact_speech_request(both().as_ref(), &mut body);
+        assert!(!body.to_string().contains("@corp.example"), "{body}");
+        // A value of another type is left to the upstream.
+        let mut body = json!({"model": "m", "input": "hi", "instructions": ["b@corp.example"]});
+        redact_speech_request(both().as_ref(), &mut body);
+        assert_eq!(body["instructions"], json!(["b@corp.example"]));
+    }
+
+    #[test]
+    fn a_response_masks_hosted_tool_inputs_and_leaves_their_results() {
+        let mut body = json!({"content": [
+            {"type": "server_tool_use", "id": "s1", "name": "web_search",
+             "input": {"query": "a@corp.example"}},
+            {"type": "mcp_tool_use", "id": "m1", "server_name": "crm", "name": "lookup",
+             "input": {"q": "b@corp.example"}},
+            {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": false,
+             "content": [{"type": "text", "text": "kept@corp.example"}]},
+        ]});
+        let walked = offered(|g| {
+            redact_anthropic_response(g, &mut body);
+        });
+        assert_eq!(
+            walked,
+            [
+                "web_search",
+                "query",
+                "a@corp.example",
+                "lookup",
+                "q",
+                "b@corp.example"
+            ]
+        );
+        let counts = redact_anthropic_response(both().as_ref(), &mut body);
+        assert_eq!(counts.get("email"), Some(&2));
+        let sent = body.to_string();
+        assert!(
+            !sent.contains("a@corp") && !sent.contains("b@corp"),
+            "{sent}"
+        );
+        assert!(sent.contains("kept@corp.example"));
     }
 
     // ── latest-turn window, wire level (AISIX-Cloud#1558) ────────────────
@@ -2939,6 +3610,8 @@ mod tests {
                     },
                     masked: None,
                     counts: Default::default(),
+                    slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -3009,6 +3682,8 @@ mod tests {
                     verdict: GuardrailVerdict::Allow,
                     masked: Some(texts.iter().map(|_| "MASKED".to_owned()).collect()),
                     counts: std::collections::BTreeMap::from([("X".to_owned(), 1)]),
+                    slot_counts: Vec::new(),
+                    unplaced: None,
                     monitor_hits: Vec::new(),
                 }
             }
@@ -3416,6 +4091,32 @@ mod tests {
     }
 
     #[test]
+    fn held_responses_frames_mask_tool_arguments_that_repeat_a_held_text() {
+        let chain = both();
+        let raw = concat!(
+            "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"\\\"mail a@x.com ok\\\"\"}\n\n",
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"text\":\"mail a@x.com ok\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"mail a@x.com ok\"}]},{\"type\":\"function_call\",\"name\":\"q\",\"arguments\":\"{\\\"q\\\":\\\"mail a@x.com ok\\\"}\"}]}}\n\n",
+        );
+        // The tool name joins the held texts too: every string the completed
+        // event carries is then known, and only its item type keeps it in.
+        let known =
+            std::collections::BTreeSet::from(["mail a@x.com ok".to_owned(), "q".to_owned()]);
+        let (out, _) =
+            redact_responses_sse_after_deltas(chain.as_ref(), raw.as_bytes(), &known).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (args, rest) = out.split_once("response.output_text.done").unwrap();
+        let (text, completed) = rest.split_once("response.completed").unwrap();
+        assert!(!args.contains("a@x.com"), "the arguments are masked: {out}");
+        assert!(
+            !completed.contains("a@x.com"),
+            "the completed tool call is masked: {out}"
+        );
+        // The repeated message text is left for the relay to rewrite.
+        assert!(text.contains("mail a@x.com ok"), "{out}");
+    }
+
+    #[test]
     fn responses_sse_masks_delta_channel_and_aggregate_events() {
         let chain = both();
         let raw = concat!(
@@ -3500,7 +4201,7 @@ mod tests {
     }
 
     /// #1027: a tool call's arguments are offered value by value, each key
-    /// and number as a label, and the tool name as a scan-only slot.
+    /// number and the tool name as unwritable.
     #[test]
     fn chat_tool_call_arguments_are_offered_as_values_keys_and_a_name() {
         use aisix_guardrails::SegmentRole;
@@ -3523,18 +4224,43 @@ mod tests {
         let got: Vec<(&str, SegmentRole)> =
             segments.iter().map(|s| (s.text.as_str(), s.role)).collect();
         for want in [
-            ("unlock", SegmentRole::ScanOnly),
-            ("pin", SegmentRole::Label),
+            ("unlock", SegmentRole::Unwritable),
+            ("pin", SegmentRole::Unwritable),
             ("1234", SegmentRole::Rewritable),
-            ("door", SegmentRole::Label),
-            ("side", SegmentRole::Label),
+            ("door", SegmentRole::Unwritable),
+            ("side", SegmentRole::Unwritable),
             ("front", SegmentRole::Rewritable),
-            ("floor", SegmentRole::Label),
-            ("2", SegmentRole::Label),
+            ("floor", SegmentRole::Unwritable),
+            ("2", SegmentRole::Unwritable),
         ] {
             assert!(got.contains(&want), "missing {want:?} in {got:?}");
         }
         assert_eq!(got.len(), 8, "{got:?}");
+    }
+
+    /// The bridge's own mark on a call, sent by a caller, hides nothing.
+    #[test]
+    fn a_caller_cannot_hide_a_parameter_name() {
+        let function = json!({
+            "name": "unlock",
+            "arguments": crate::responses_bridge::wrap_custom_tool_input("x"),
+            WRAPPED_INPUT: true,
+        });
+        let mut req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "function_call": function},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": function},
+                ]},
+            ],
+        }))
+        .unwrap();
+        let names = collect_segments(|g| {
+            let _ = redact_chat_format(g, &mut req);
+        });
+        let names = names.iter().filter(|s| s.text == "content").count();
+        assert_eq!(names, 2);
     }
 
     /// The bridged encoder now emits reasoning-summary frames alongside the
@@ -4199,12 +4925,13 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_cr_frame_spanning_several_data_lines_keeps_one_line_and_its_framing() {
+    fn a_masked_cr_frame_spanning_several_data_lines_keeps_its_framing() {
         let chain = both();
         let raw = concat!(
             "event: content_block_delta\rdata: {\"type\":\"content_block_delta\",\"index\":0,\r",
             "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"mail a@x.com\"}}\r\r",
         );
+        let raw_payload = sse_frame_payloads(raw.as_bytes()).remove(0);
         let (out, _) = redact_anthropic_sse(chain.as_ref(), raw.as_bytes())
             .expect("the whole payload must reach the redactor");
         let out = String::from_utf8(out).unwrap();
@@ -4213,8 +4940,68 @@ mod tests {
             out.starts_with("event: content_block_delta\rdata: {"),
             "out: {out:?}"
         );
-        assert_eq!(out.matches("data:").count(), 1, "out: {out:?}");
+        assert_eq!(
+            sse_frame_payloads(out.as_bytes()),
+            [raw_payload.replace("a@x.com", "[EMAIL_REDACTED]")]
+        );
         assert!(out.ends_with("}\r\r"), "out: {out:?}");
+    }
+
+    /// A mask changes the masked value only: a number wider than 64 bits, the
+    /// spelling of the others, the key order and the spacing stay as sent.
+    #[test]
+    fn a_mask_leaves_the_rest_of_the_document_as_sent() {
+        const DOC: &str =
+            r#"{"to": "a@x.com", "id":12345678901234567890123, "at":1.50e3, "a":["é", null]}"#;
+        let chain = both();
+        let masked = DOC.replace("a@x.com", "[EMAIL_REDACTED]");
+        let encode = |s: &str| serde_json::to_string(s).unwrap();
+
+        let mut encoded = DOC.to_owned();
+        redact_json_encoded(
+            chain.as_ref(),
+            Direction::Output,
+            &mut encoded,
+            &mut RedactionCounts::new(),
+        );
+        assert_eq!(encoded, masked);
+
+        let frame = |doc: &str| {
+            format!(
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"mcp_tool_use\",\"id\":\"t\",\"name\":\"n\",\"input\":{doc}}}}}\n\n"
+            )
+        };
+        let (out, _) = redact_anthropic_sse(chain.as_ref(), frame(DOC).as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), frame(&masked));
+
+        let frame = |doc: &str| {
+            format!(
+                "data: {{\"type\":\"response.function_call_arguments.done\", \"n\":{WIDE},\"arguments\":{}}}\n\n",
+                encode(doc)
+            )
+        };
+        let (out, _) = redact_responses_sse(chain.as_ref(), frame(DOC).as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), frame(&masked));
+
+        let body = |text: &str| format!(r#"{{"text": "{text}", "n":{WIDE}, "duration": 2.0}}"#);
+        let (out, _) =
+            redact_transcription_response(chain.as_ref(), body("a@x.com").as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), body("[EMAIL_REDACTED]"));
+    }
+    const WIDE: &str = "12345678901234567890123";
+
+    /// The masking reads one value of a repeated key, so the document is
+    /// written out from what it read: the other value never goes out.
+    #[test]
+    fn a_repeated_key_is_dropped_when_its_document_is_masked() {
+        let mut encoded = r#"{"a":"b@x.com","a":"ok","to":"a@x.com"}"#.to_owned();
+        redact_json_encoded(
+            both().as_ref(),
+            Direction::Output,
+            &mut encoded,
+            &mut RedactionCounts::new(),
+        );
+        assert_eq!(encoded, r#"{"a":"ok","to":"[EMAIL_REDACTED]"}"#);
     }
 
     #[test]
@@ -4303,6 +5090,34 @@ mod tests {
         assert_eq!(counts.get("email"), Some(&3));
     }
 
+    /// Fields beside a `text`, and documents without one, are the caller's
+    /// data, not its input.
+    #[test]
+    fn rerank_request_masks_only_the_text_of_an_object_and_the_instruction() {
+        let chain = both();
+        let mut body = json!({
+            "query": {"text": "who is a@x.com", "note": "b@y.org"},
+            "instruction": "prefer c@z.io",
+            "documents": [
+                {"text": "d@w.net", "title": "e@x.com", "id": 13800138000_u64},
+                {"title": "f@x.com"},
+            ]
+        });
+        let counts = redact_rerank_request(chain.as_ref(), &mut body);
+        assert_eq!(
+            body,
+            json!({
+                "query": {"text": "who is [EMAIL_REDACTED]", "note": "b@y.org"},
+                "instruction": "prefer [EMAIL_REDACTED]",
+                "documents": [
+                    {"text": "[EMAIL_REDACTED]", "title": "e@x.com", "id": 13800138000_u64},
+                    {"title": "f@x.com"},
+                ]
+            })
+        );
+        assert_eq!(counts.get("email"), Some(&3));
+    }
+
     /// #696: images request masking covers `prompt`.
     #[test]
     fn images_request_masks_prompt() {
@@ -4366,6 +5181,7 @@ mod tests {
         verdict: GuardrailVerdict,
         mask: bool,
         panic_if_called: bool,
+        seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     }
 
     impl StubSegments {
@@ -4374,6 +5190,7 @@ mod tests {
                 verdict: GuardrailVerdict::Allow,
                 mask: true,
                 panic_if_called: false,
+                seen: Default::default(),
             }
         }
     }
@@ -4399,6 +5216,7 @@ mod tests {
             if self.panic_if_called {
                 panic!("segment moderator must not be called on this path");
             }
+            self.seen.lock().unwrap().push(texts.to_vec());
             let mut counts = RedactionCounts::new();
             counts.insert("EMAIL".to_owned(), 1);
             SegmentsOutcome {
@@ -4407,10 +5225,17 @@ mod tests {
                     texts
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| format!("<M{i}:{}>", t.to_uppercase()))
+                        .map(|(i, t)| match t.as_str() {
+                            // The fixtures' tool and parameter names, which a
+                            // mask cannot rewrite.
+                            "send" | "to" => t.clone(),
+                            _ => format!("<M{i}:{}>", t.to_uppercase()),
+                        })
                         .collect()
                 }),
                 counts,
+                slot_counts: Vec::new(),
+                unplaced: None,
                 monitor_hits: Vec::new(),
             }
         }
@@ -4418,6 +5243,43 @@ mod tests {
 
     fn seg_chain(stub: StubSegments) -> GuardrailChain {
         GuardrailChain::new(vec![Arc::new(stub)])
+    }
+
+    /// A live check writes nothing back, so a text the stream restates is
+    /// judged once; the same text in two slots of its own is not a restated
+    /// one.
+    #[tokio::test]
+    async fn a_live_check_judges_a_restated_text_once() {
+        use aisix_guardrails::SegmentRole::{Echo, Rewritable};
+        let segment = |text: &str, role| aisix_guardrails::ScanSegment {
+            text: text.to_owned(),
+            role,
+            in_latest_turn: true,
+        };
+        let stub = StubSegments::masker();
+        let seen = stub.seen.clone();
+        let chain = seg_chain(stub);
+        moderate_body_local_given(
+            &chain,
+            Direction::Output,
+            None,
+            GuardrailVerdict::Allow,
+            &mut RedactionCounts::new(),
+            &mut Vec::new(),
+            Some(vec![
+                segment("one", Rewritable),
+                segment("one", Rewritable),
+                segment("one", Echo),
+                segment("only at the end", Echo),
+                segment("only at the end", Echo),
+            ]),
+            |_| RedactionCounts::new(),
+        )
+        .await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec!["one", "one", "only at the end"]]
+        );
     }
 
     /// The collect→call→apply round trip over the chat walker: every slot
@@ -4485,6 +5347,7 @@ mod tests {
             verdict: GuardrailVerdict::block("pii blocked"),
             mask: true,
             panic_if_called: false,
+            seen: Default::default(),
         });
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
@@ -4516,6 +5379,7 @@ mod tests {
             verdict: GuardrailVerdict::Allow,
             mask: false,
             panic_if_called: true,
+            seen: Default::default(),
         });
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",

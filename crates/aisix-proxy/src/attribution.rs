@@ -89,6 +89,7 @@ pub(crate) struct Resolved {
     /// it at read time, so the pair is byte-identical to the one the
     /// success path emits.
     pub provider_key_id: String,
+    pub upstream_protocol: Option<&'static str>,
     /// Which cache layer answered this request, once one has — `Some`
     /// exactly when the response came out of the cache.
     ///
@@ -446,6 +447,8 @@ impl LineTokens {
 struct Cell {
     resource_tags: Option<Arc<crate::usage_attr::ResourceTagSnapshot>>,
     resolved: Resolved,
+    /// Overrides recorded by dispatch, keyed by both the target model and key.
+    egress_protocols: Vec<(String, String, &'static str)>,
     headroom_usage: Option<aisix_gateway::UsageStats>,
     headroom_prompt: Option<crate::token_estimate::PromptInput>,
     headroom_compression_started: bool,
@@ -642,6 +645,8 @@ struct BodyCounters {
     /// The request body was read only to be thrown away, by a refusal that
     /// decided before the body was read.
     request_discarded: AtomicBool,
+    /// See [`drain_unread_request_body`].
+    drain_unread_request: AtomicBool,
     response_bytes: AtomicU64,
     /// A streamed output capture is armed, so body frames are worth the
     /// cell's lock ([`RequestAttribution::observe_response_output`]).
@@ -802,6 +807,7 @@ pub(crate) struct RequestAttribution {
     usage_request: std::sync::OnceLock<Arc<aisix_obs::UsageRequest>>,
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
@@ -845,6 +851,7 @@ impl RequestAttribution {
             usage_request: std::sync::OnceLock::new(),
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
+            downstream_tls: self.downstream_tls,
             response_tap: Arc::default(),
             sse: None,
         }
@@ -888,6 +895,14 @@ impl RequestAttribution {
             );
         }
         self.sse = sse;
+        self
+    }
+
+    pub(crate) fn with_downstream_tls(
+        mut self,
+        downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+    ) -> Self {
+        self.downstream_tls = downstream_tls;
         self
     }
 
@@ -964,6 +979,10 @@ impl RequestAttribution {
         self.bodies.request_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub(crate) fn drains_unread_request_body(&self) -> bool {
+        self.bodies.drain_unread_request.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn note_request_complete(&self) {
         self.bodies.request_complete.store(true, Ordering::Relaxed);
     }
@@ -993,6 +1012,10 @@ impl RequestAttribution {
         let mut cell = self.lock();
         let mut record = line.to_record();
         record.semantic = cell.semantic.clone();
+        if let Some(tls) = self.downstream_tls {
+            record.tls_protocol = Some(tls.protocol);
+            record.tls_group = tls.group;
+        }
         cell.complete_from_terminal_event(&mut record);
         let ready = ReadyLine {
             record,
@@ -1120,7 +1143,7 @@ fn write_line(line: ReadyLine, sizes: (Option<u64>, Option<u64>), span: Option<t
     }
 }
 
-tokio::task_local! {
+aisix_hooks::request_local! {
     static CURRENT: Arc<RequestAttribution>;
 }
 
@@ -1139,6 +1162,10 @@ pub(crate) fn resource_tags() -> Option<Arc<crate::usage_attr::ResourceTagSnapsh
 
 pub(crate) fn user_agent() -> Option<Arc<crate::client_ip::InboundUserAgent>> {
     CURRENT.try_with(|a| a.user_agent.clone()).ok().flatten()
+}
+
+pub(crate) fn downstream_tls() -> Option<aisix_obs::DownstreamTlsInfo> {
+    CURRENT.try_with(|a| a.downstream_tls).ok().flatten()
 }
 
 pub(crate) fn client_type() -> String {
@@ -1251,7 +1278,41 @@ pub(crate) fn note_target(model: &Model, provider_key_id: &str) {
         r.provider = model.provider.clone().unwrap_or_default();
         r.upstream_model = model.upstream_model().unwrap_or_default().to_string();
         r.provider_key_id = provider_key_id.to_string();
+        r.upstream_protocol = None;
     });
+}
+
+/// Record the wire chosen by an attempt that overrides the key's adapter default.
+pub(crate) fn note_egress_protocol(model_id: &str, key_id: &str, protocol: &'static str) {
+    let _ = CURRENT.try_with(|attribution| {
+        let mut cell = attribution.lock();
+        if cell.resolved.provider_key_id == key_id {
+            cell.resolved.upstream_protocol = Some(protocol);
+        }
+        let protocols = &mut cell.egress_protocols;
+        if !protocols
+            .iter()
+            .any(|(model, key, wire)| model == model_id && key == key_id && *wire == protocol)
+        {
+            protocols.push((model_id.to_owned(), key_id.to_owned(), protocol));
+        }
+    });
+}
+
+pub(crate) fn egress_protocol(model_id: &str, key_id: &str) -> Option<&'static str> {
+    CURRENT
+        .try_with(|attribution| {
+            attribution
+                .lock()
+                .egress_protocols
+                .iter()
+                .rev()
+                .find_map(|(model, key, protocol)| {
+                    (model == model_id && key == key_id).then_some(*protocol)
+                })
+        })
+        .ok()
+        .flatten()
 }
 
 /// Overwrite the target half with what a CACHE HIT may honestly claim.
@@ -1660,7 +1721,16 @@ pub(crate) fn stream_owns_access_log() -> bool {
 /// held until the response body is done with, so it can carry both body
 /// sizes; outside one it is written at once.
 pub(crate) fn emit_access_log(line: aisix_obs::AccessLog<'_>) {
-    park(line, None);
+    park(line, None, None);
+}
+
+/// [`emit_access_log`] for detached tasks (such as `/v1/realtime` after upgrade)
+/// that run outside [`CURRENT`] and carry their own captured [`DownstreamTlsInfo`].
+pub(crate) fn emit_access_log_with_tls(
+    line: aisix_obs::AccessLog<'_>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+) {
+    park(line, None, downstream_tls);
 }
 
 /// [`emit_access_log`] for a line built at the response head of a route
@@ -1668,15 +1738,19 @@ pub(crate) fn emit_access_log(line: aisix_obs::AccessLog<'_>) {
 /// `duration` is measured from `started` to the end of that relay, as it is
 /// on every surface whose line is completed at the request's end.
 pub(crate) fn emit_access_log_spanning_body(line: aisix_obs::AccessLog<'_>, started: Instant) {
-    park(line, Some(started));
+    park(line, Some(started), None);
 }
 
-fn park(line: aisix_obs::AccessLog<'_>, duration_from: Option<Instant>) {
+fn park(
+    line: aisix_obs::AccessLog<'_>,
+    duration_from: Option<Instant>,
+    fallback_tls: Option<aisix_obs::DownstreamTlsInfo>,
+) {
     if CURRENT
         .try_with(|a| a.park_access_log(&line, duration_from))
         .is_err()
     {
-        line.emit();
+        line.emit_with_tls(fallback_tls);
     }
 }
 
@@ -1696,6 +1770,13 @@ pub(crate) fn note_semantic_decision(decision: aisix_obs::SemanticAccessLog) {
 /// decided before it was read, so the line reports no request size.
 pub(crate) fn note_request_body_discarded() {
     let _ = CURRENT.try_with(|a| a.bodies.request_discarded.store(true, Ordering::Relaxed));
+}
+
+/// Have a request body that a refusal leaves unread drained behind the
+/// answer (`crate::RequestBodyCounter`), so the connection does not close
+/// under a client that is still sending.
+pub(crate) fn drain_unread_request_body() {
+    let _ = CURRENT.try_with(|a| a.bodies.drain_unread_request.store(true, Ordering::Relaxed));
 }
 
 /// Note the labels of the request's `downstream` end-to-end latency
@@ -1812,7 +1893,7 @@ pub(crate) fn relayed_error_body() -> Option<bytes::Bytes> {
 
 /// The `provider_request_id` of the request's terminal usage event, for a
 /// line written after it on a success that has no response object of its own
-/// to read one from (`/v1/messages/count_tokens`).
+/// to read one from (a token count).
 pub(crate) fn terminal_provider_request_id() -> String {
     CURRENT
         .try_with(|a| a.lock().terminal_provider_request_id.clone())
@@ -1899,6 +1980,12 @@ pub(crate) fn attempt_used_provider_key(index: u32) -> bool {
                 .is_some_and(|response| response.received && !response.caller_credential)
         })
         .unwrap_or(false)
+}
+
+/// The attempt in flight is answered by the gateway itself: the wait
+/// [`note_attempt_started`] opened is no upstream's.
+pub(crate) fn note_attempt_answered_locally() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.open = None);
 }
 
 /// Close the upstream wait [`note_upstream_wait_begin`] opened: the

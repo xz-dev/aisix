@@ -14,7 +14,7 @@
 //! `OpenAiBridge` and reuses the helpers from
 //! `aisix_provider_openai::overrides`.
 
-use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
+use aisix_core::{RequestOverrides, ResponseOverrides};
 use aisix_gateway::upstream_http::with_deadline;
 use aisix_gateway::{
     apply_request_headers, Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream,
@@ -33,14 +33,12 @@ use std::time::{Duration, Instant};
 
 use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
-    StreamDoneOutcome,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
-use aisix_provider_openai::reasoning::{is_reasoning_model, ReasoningFamily};
 use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
-    response_into_chat_response, stream_chunk_into_chat_chunks,
+    response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
@@ -461,9 +459,15 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
 }
 
 /// Discriminated auth scheme. Today's resource-key deployments keep
-/// the verbatim-string secret shape (backward-compat); the AAD path
-/// is opted into by encoding the secret as JSON
-/// `{tenant_id, client_id, client_secret}`.
+/// the verbatim-string secret shape (backward-compat); the Entra paths
+/// are opted into by encoding the secret as JSON:
+///
+/// - `{tenant_id, client_id, client_secret, authority_host?}` (no
+///   `auth_type`): the client credentials grant for that app registration.
+/// - `{"auth_type": "default_chain", "client_id"?}`: no credential
+///   fields — the gateway's own environment supplies the Entra token (see
+///   [`crate::entra_default_chain`]). `client_id` selects a user-assigned
+///   managed identity.
 ///
 /// Detection is by the leading character of the trimmed secret —
 /// `{` triggers JSON parse, anything else is treated as a literal
@@ -473,6 +477,7 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
 pub(crate) enum AzureSecret {
     ApiKey(String),
     Aad(crate::aad_token_mint::AadCredentials),
+    DefaultChain { client_id: Option<String> },
 }
 
 /// Whether the configured credential authenticates with an Entra token.
@@ -482,7 +487,7 @@ pub fn uses_entra_credentials(secret: &str) -> bool {
 
 impl AzureSecret {
     /// Parse the inbound `ProviderKey.api_key` into either the api-key
-    /// or AAD branch.
+    /// or an Entra branch.
     ///
     /// **Audit-aware:** error messages MUST NOT echo raw secret
     /// bytes. The branch heuristic is `starts_with('{')` after
@@ -496,20 +501,53 @@ impl AzureSecret {
                 "provider_key.api_key is empty".into(),
             ));
         }
-        if uses_entra_credentials(trimmed) {
-            let creds: crate::aad_token_mint::AadCredentials = serde_json::from_str(trimmed)
-                .map_err(|_e| {
-                    BridgeError::InvalidUpstreamCredentials(
-                        "azure provider_key.api_key looks JSON-shaped but failed to parse \
-                         as AAD client_credentials \
-                         {tenant_id, client_id, client_secret}"
-                            .into(),
-                    )
-                })?;
-            creds.validate()?;
-            Ok(AzureSecret::Aad(creds))
-        } else {
-            Ok(AzureSecret::ApiKey(trimmed.to_string()))
+        if !uses_entra_credentials(trimmed) {
+            return Ok(AzureSecret::ApiKey(trimmed.to_string()));
+        }
+        let shape_error = || {
+            BridgeError::InvalidUpstreamCredentials(
+                "azure provider_key.api_key looks JSON-shaped but failed to parse \
+                 as AAD client_credentials {tenant_id, client_id, client_secret} \
+                 or {auth_type: \"default_chain\", client_id?}"
+                    .into(),
+            )
+        };
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_e| shape_error())?;
+        match value.get("auth_type") {
+            None => {
+                let creds: crate::aad_token_mint::AadCredentials =
+                    serde_json::from_value(value).map_err(|_e| shape_error())?;
+                creds.validate()?;
+                Ok(AzureSecret::Aad(creds))
+            }
+            Some(serde_json::Value::String(mode)) if mode == "default_chain" => {
+                for field in ["tenant_id", "client_secret", "authority_host"] {
+                    if value.get(field).is_some() {
+                        return Err(BridgeError::InvalidUpstreamCredentials(format!(
+                            "azure provider_key.api_key carries `{field}`, which does not \
+                             apply to auth_type \"default_chain\""
+                        )));
+                    }
+                }
+                let client_id = match value.get("client_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {
+                        Some(id.trim().to_string())
+                    }
+                    Some(_) => {
+                        return Err(BridgeError::InvalidUpstreamCredentials(
+                            "azure provider_key.api_key.client_id must be a non-empty string"
+                                .into(),
+                        ))
+                    }
+                };
+                Ok(AzureSecret::DefaultChain { client_id })
+            }
+            Some(_) => Err(BridgeError::InvalidUpstreamCredentials(
+                "azure provider_key.api_key has an unknown `auth_type` — expected \
+                 \"default_chain\", or no `auth_type` for client credentials"
+                    .into(),
+            )),
         }
     }
 }
@@ -543,6 +581,10 @@ async fn resolve_credential_with(
     match AzureSecret::parse(secret)? {
         AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
         AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
+        AzureSecret::DefaultChain { client_id } => minter
+            .get_default_chain_token(client_id.as_deref())
+            .await
+            .map(AzureCredential::Bearer),
     }
 }
 
@@ -629,7 +671,7 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
 fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
-    reasoning_model: bool,
+    chat_completions: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Result<(Value, Option<&'a str>), BridgeError> {
@@ -640,8 +682,8 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
     // second copy, because these two bodies have to stay identical.
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
     // Before `param_renames`, so an operator's explicit rename wins.
-    if reasoning_model {
-        aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+    if chat_completions {
+        aisix_provider_openai::reasoning::apply_max_completion_tokens(&mut body);
     }
     let mut messages_field = Some("messages");
     if let Some(r) = request {
@@ -649,17 +691,20 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(&mut body, constraints);
         }
-        // A default `max_tokens` fills a cap the caller did not send, so a
-        // reasoning model needs it converted as well; a `max_tokens` already
-        // present here was put back by the operator's own rename and stays.
+        // A default `max_tokens` fills a cap the caller did not send, so it
+        // is converted as well; a `max_tokens` already present here was put
+        // back by the operator's own rename and stays.
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(&mut body, &r.default_body_fields);
-        if reasoning_model && !had_max_tokens {
-            aisix_provider_openai::reasoning::apply_reasoning_token_cap(&mut body);
+        if chat_completions && !had_max_tokens {
+            aisix_provider_openai::reasoning::apply_default_token_cap(&mut body, &r.param_renames);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(&mut body);
+    }
+    if let Some(r) = request {
+        apply_drop_params(&mut body, &r.drop_params);
     }
     Ok((body, messages_field))
 }
@@ -746,6 +791,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;
@@ -770,7 +818,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                true,
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -817,7 +865,10 @@ impl Bridge for AzureOpenAiBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
                     .await?;
-            Ok(response_into_chat_response(parsed))
+            Ok(response_into_chat_response_from(
+                parsed,
+                &ctx.provider_key_id,
+            ))
         })
         .await
     }
@@ -968,6 +1019,9 @@ impl Bridge for AzureOpenAiBridge {
     ) -> Result<ChatChunkStream, BridgeError> {
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let deployment = upstream_model(ctx)?;
+        let (req, charged) =
+            aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
         // Before auth, so an unusable `api_base` or deployment name fails
         // without an Entra ID round-trip.
         let url = self.resolve_url(ctx, deployment, AzureOperation::ChatCompletions)?;
@@ -983,7 +1037,7 @@ impl Bridge for AzureOpenAiBridge {
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                is_reasoning_model(ReasoningFamily::AzureOpenai, deployment),
+                true,
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -1031,13 +1085,6 @@ impl Bridge for AzureOpenAiBridge {
             .response
             .as_ref()
             .and_then(|r| r.reasoning_field.clone());
-        let done_marker_policy = ctx
-            .provider_key
-            .response
-            .as_ref()
-            .and_then(|r| r.stream_done_marker);
-        let bridge_name = self.name;
-        let request_id_for_log = ctx.request_id.clone();
 
         // Audit H2: thread the budget into the streaming loop so a slow /
         // hanging upstream body can't wedge the connection after headers
@@ -1048,14 +1095,8 @@ impl Bridge for AzureOpenAiBridge {
         let per_chunk_timeout = ctx.deadline;
 
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(
-            byte_stream,
-            reasoning_path,
-            done_marker_policy,
-            bridge_name,
-            request_id_for_log,
-            per_chunk_timeout,
-        );
+        let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, per_chunk_timeout, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -1063,19 +1104,15 @@ impl Bridge for AzureOpenAiBridge {
 fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
-    done_marker_policy: Option<StreamDoneMarker>,
-    bridge_name: &'static str,
-    request_id: String,
     per_chunk_timeout: Option<Duration>,
+    mut tool_call_indexer: ToolCallIndexer,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
-        let mut done_marker_seen = false;
         'outer: loop {
             // Audit H2: bound each individual chunk wait. `tokio::time::timeout`
             // (not `timeout_at`) so the budget restarts on every chunk — the
@@ -1098,10 +1135,7 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => {
-                        done_marker_seen = true;
-                        break 'outer;
-                    }
+                    SseEvent::Done => break 'outer,
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
@@ -1112,38 +1146,13 @@ where
             }
         }
         match decoder.finish().map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
-            Some(SseEvent::Done) => {
-                done_marker_seen = true;
-            }
             Some(SseEvent::Data(payload)) => {
                 let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                 for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                     yield chunk;
                 }
             }
-            None => {}
-        }
-        // Issue #302 §5 `response.stream_done_marker` — violations
-        // are logged (operator diagnostic) but never error the
-        // request: customer chunks have already been delivered.
-        if let Some(policy) = done_marker_policy {
-            match apply_stream_done_marker_policy(policy, done_marker_seen) {
-                StreamDoneOutcome::Ok => {}
-                StreamDoneOutcome::MissingDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream stream ended without [DONE] marker (policy=Required)"
-                    );
-                }
-                StreamDoneOutcome::UnexpectedDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream emitted [DONE] marker (policy=None)"
-                    );
-                }
-            }
+            Some(SseEvent::Done) | None => {}
         }
     }
 }
@@ -2679,10 +2688,8 @@ mod tests {
         let mut stream = Box::pin(build_chunk_stream(
             byte_stream,
             None,
-            None,
-            "azure-openai",
-            "req-per-chunk".to_string(),
             Some(budget),
+            ToolCallIndexer::default(),
         ));
 
         let mut content = String::new();
@@ -2839,7 +2846,7 @@ mod tests {
         let parsed = AzureSecret::parse("legacy-api-key-string").unwrap();
         match parsed {
             AzureSecret::ApiKey(k) => assert_eq!(k, "legacy-api-key-string"),
-            AzureSecret::Aad(_) => panic!("verbatim string must parse as api-key, not AAD"),
+            other => panic!("verbatim string must parse as api-key, got {other:?}"),
         }
     }
 
@@ -2852,7 +2859,51 @@ mod tests {
                 assert_eq!(creds.client_id, "client-uuid-bbb");
                 assert_eq!(creds.client_secret, "aad-secret-rotation-managed");
             }
-            AzureSecret::ApiKey(_) => panic!("JSON-shaped secret must parse as AAD, not api-key"),
+            other => panic!("JSON-shaped secret must parse as AAD, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn azure_secret_parses_default_chain_with_and_without_a_client_id() {
+        assert!(matches!(
+            AzureSecret::parse(r#"{"auth_type":"default_chain"}"#).unwrap(),
+            AzureSecret::DefaultChain { client_id: None }
+        ));
+        assert!(matches!(
+            AzureSecret::parse(r#"{"auth_type":"default_chain","client_id":"uami"}"#).unwrap(),
+            AzureSecret::DefaultChain { client_id: Some(ref c) } if c == "uami"
+        ));
+        assert!(uses_entra_credentials(r#"{"auth_type":"default_chain"}"#));
+    }
+
+    #[test]
+    fn azure_secret_default_chain_rejects_static_credential_fields_and_unknown_modes() {
+        for (secret, needle) in [
+            (
+                r#"{"auth_type":"default_chain","client_secret":"SECRET-MARKER"}"#,
+                "`client_secret`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","tenant_id":"t"}"#,
+                "`tenant_id`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","authority_host":"https://x"}"#,
+                "`authority_host`",
+            ),
+            (
+                r#"{"auth_type":"default_chain","client_id":""}"#,
+                "client_id",
+            ),
+            (r#"{"auth_type":"managed_identity"}"#, "unknown `auth_type`"),
+        ] {
+            match AzureSecret::parse(secret).unwrap_err() {
+                BridgeError::InvalidUpstreamCredentials(msg) => {
+                    assert!(msg.contains(needle), "{secret}: {msg}");
+                    assert!(!msg.contains("SECRET-MARKER"));
+                }
+                other => panic!("{secret}: {other:?}"),
+            }
         }
     }
 

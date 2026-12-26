@@ -171,7 +171,9 @@ impl FunctionCall {
         }
     }
 
-    fn part(self) -> Option<Value> {
+    /// `origin`: the answering provider key's tag; when unknown (a cached
+    /// answer), the one the call's id records.
+    fn part(self, origin: Option<[u8; 8]>) -> Option<Value> {
         if self.name.is_empty() {
             return None;
         }
@@ -184,17 +186,34 @@ impl FunctionCall {
             return None;
         }
         let mut part = json!({"functionCall":{"name":self.name,"args":args}});
-        if !self.id.is_empty() {
-            part["functionCall"]["id"] = self.id.into();
+        // The signature goes in `thoughtSignature`, not in the id, tagged
+        // with its origin.
+        let (id, id_origin, from_id) = aisix_gateway::tool_calls::split_signed_id(&self.id);
+        let origin = origin
+            .as_ref()
+            .and_then(|o| std::str::from_utf8(o).ok())
+            .or(id_origin);
+        if !id.is_empty() {
+            part["functionCall"]["id"] = id.into();
         }
-        if let Some(s) = self.signature {
-            part["thoughtSignature"] = s;
+        let signature = self.signature.or_else(|| {
+            from_id
+                .filter(|s| !s.is_empty())
+                .map(|s| aisix_gateway::tool_calls::decode_signature(s).into())
+        });
+        if let Some(s) = signature {
+            part["thoughtSignature"] = origin
+                .zip(s.as_str())
+                .and_then(|(origin, s)| {
+                    aisix_gateway::tool_calls::tag_thought_signature_with_origin(s, origin)
+                })
+                .map_or(s, Value::from);
         }
         Some(part)
     }
 }
 
-pub(super) fn unary(chat: Value, audio_mime: Option<&str>) -> Value {
+pub(super) fn unary(chat: Value, audio_mime: Option<&str>, origin: Option<[u8; 8]>) -> Value {
     let mut candidates = Vec::new();
     for choice in chat["choices"].as_array().into_iter().flatten() {
         let msg = &choice["message"];
@@ -203,7 +222,7 @@ pub(super) fn unary(chat: Value, audio_mime: Option<&str>) -> Value {
         for call in msg["tool_calls"].as_array().into_iter().flatten() {
             let mut function = FunctionCall::default();
             function.append(call);
-            match function.part() {
+            match function.part(origin) {
                 Some(part) => parts.push(part),
                 None => malformed = true,
             }
@@ -220,7 +239,12 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub(super) fn chunk(&mut self, chat: Value, audio_mime: Option<&str>) -> Option<Value> {
+    pub(super) fn chunk(
+        &mut self,
+        chat: Value,
+        audio_mime: Option<&str>,
+        origin: Option<[u8; 8]>,
+    ) -> Option<Value> {
         let mut candidates = Vec::new();
         for choice in chat["choices"].as_array().into_iter().flatten() {
             let delta = &choice["delta"];
@@ -236,7 +260,7 @@ impl Stream {
             let mut malformed = false;
             if choice["finish_reason"].is_string() {
                 for (_, call) in self.calls.remove(&index).unwrap_or_default() {
-                    match call.part() {
+                    match call.part(origin) {
                         Some(p) => parts.push(p),
                         None => malformed = true,
                     }
@@ -267,5 +291,28 @@ impl Stream {
 
     pub(super) fn finish(&mut self) -> Option<Value> {
         self.pending_finish.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_carried_in_the_id_moves_to_thought_signature() {
+        let chat = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null, "tool_calls": [
+            {"id": "call_a__thought__ab-c_d", "type": "function",
+             "function": {"name": "f", "arguments": "{}"}},
+            {"id": "call_b__thought__x", "type": "function",
+             "function": {"name": "f", "arguments": "{}"},
+             "extra_content": {"google": {"thought_signature": "kept"}}}
+        ]}}]});
+        let out = unary(chat, None, None);
+        let parts = &out["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[0]["functionCall"]["id"], "call_a");
+        assert_eq!(parts[0]["thoughtSignature"], "ab+c/d==");
+        assert_eq!(parts[1]["functionCall"]["id"], "call_b");
+        assert_eq!(parts[1]["thoughtSignature"], "kept");
     }
 }

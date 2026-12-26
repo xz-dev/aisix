@@ -833,7 +833,17 @@ async fn native_responses_headroom_alone_restores_spooled_media_only_within_the_
         .insert(0, json!({"role":"user", "content":"earlier prompt"}));
     let mut body = request.to_string();
     body.push_str(&" ".repeat(limit - body.len()));
+    // Headroom gets only compressible history. The provider still gets the original media.
+    let projected = json!([
+        {"role":"user","content":"earlier prompt"},
+        {"role":"user","content":[
+            {"type":"input_text","text":"."},
+            {"type":"input_image","image_url":"."},
+            {"type":"input_file","file_data":"."}
+        ]}
+    ]);
     let original = Sha256::digest(serde_json::to_vec(&request["input"]).unwrap());
+    let projected_digest = Sha256::digest(serde_json::to_vec(&projected).unwrap());
     request["input"][0]["content"] = json!("short");
     let compressed = Sha256::digest(serde_json::to_vec(&request["input"]).unwrap());
     let (status, v) = send(&app, Body::from(body.clone()), &[]).await;
@@ -841,7 +851,7 @@ async fn native_responses_headroom_alone_restores_spooled_media_only_within_the_
     assert_eq!(
         std::mem::take(&mut *seen.lock().unwrap()),
         [
-            ("/v1/compress".into(), original, true),
+            ("/v1/compress".into(), projected_digest, true),
             ("/v1/responses".into(), compressed, true)
         ]
     );

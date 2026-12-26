@@ -192,6 +192,10 @@ const MAX_RETAINED_UNKNOWN_KINDS: usize = 256;
 /// buffer above (#871). Bounded by the number of config rows in practice;
 /// past the cap new rows are still logged by the loader but drop out of
 /// the aggregated report, with a WARN so the truncation is never silent.
+/// Which rows are retained past the cap depends on arrival order, so from
+/// there on a reported `count` is a lower bound and two gateways holding the
+/// same configuration may list different `resource_ids` (each still names a
+/// row that carries the field).
 const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 
 /// How long shutdown waits for an in-flight snapshot-cache write to
@@ -872,7 +876,7 @@ impl<P: ConfigProvider> Supervisor<P> {
 
     /// Aggregated partially-compatible observations for the currently
     /// served snapshot: one entry per (kind, field) with the number of
-    /// rows carrying it, sorted. Read by the heartbeat path (cloned, no
+    /// rows carrying it and their ids, sorted. Read by the heartbeat path (cloned, no
     /// lock held across the HTTP call).
     pub fn recent_partial_compat(&self) -> Vec<PartialCompatEntry> {
         let guard = self.partial_compat.lock().unwrap();
@@ -936,6 +940,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                 resource_kind: e.kind,
                 field: e.field,
                 count: e.count,
+                resource_ids: e.resource_ids,
             })
             .collect();
         let mut rows_by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -1849,23 +1854,38 @@ impl<P: ConfigProvider> Supervisor<P> {
                             "etcd refused this gateway's credentials — no configuration can be \
                              read until they are fixed; still retrying",
                         );
-                    } else if matches!(err, ProviderError::TokenRefused(_)) {
-                        // Deliberately NOT the line above. etcd accepted
-                        // the credentials — it issued the token being
-                        // refused — so pointing at the username and
-                        // password sends an operator somewhere there is
-                        // nothing to find. The causes are the auth store
-                        // changing faster than the gateway can
-                        // re-authenticate, and, under `--auth-token jwt`,
-                        // a token that is already outside its `ttl` when
-                        // it arrives because the two clocks disagree.
+                    } else if matches!(err, ProviderError::Unauthenticated(_)) {
+                        // Deliberately NOT the line above: none of these
+                        // is a wrong username or password. With no
+                        // username configured there is no token, so what
+                        // the server refuses is the client certificate —
+                        // the control plane answers a managed gateway's
+                        // reconnects this way once its certificate is
+                        // revoked (an expired one fails the TLS handshake
+                        // instead, and is reported as unreachable). With a
+                        // username, etcd issued the token it is refusing:
+                        // the auth store is changing faster than the
+                        // gateway can re-authenticate, or, under
+                        // `--auth-token jwt`, the token is already past its
+                        // `ttl` on arrival because the two clocks disagree.
+                        // With neither, etcd demands a username the
+                        // gateway does not send. One line, naming each
+                        // cause by the configuration it applies to; the
+                        // server's own message is in `error`.
                         tracing::error!(
                             error = %err,
                             backoff_ms = delay.as_millis() as u64,
-                            "etcd would not accept an auth token it had just issued to this \
-                             gateway — the credentials are fine; check whether etcd's auth \
-                             store is being changed continuously, and whether this host's \
-                             clock agrees with etcd's; still retrying",
+                            "etcd refused this gateway as unauthenticated even on a fresh \
+                             connection, so no configuration can be read. If the gateway \
+                             connects with a client certificate and no etcd username (as a \
+                             managed gateway does), the control plane no longer accepts that \
+                             certificate, which is what happens once it is revoked: issue a new \
+                             gateway certificate and restart the gateway with it. If it \
+                             authenticates with an etcd username and password, etcd accepted \
+                             them moments ago: check whether etcd's auth store is being changed \
+                             continuously, and whether this host's clock agrees with etcd's. If \
+                             it has neither, etcd requires authentication: set etcd.user and \
+                             etcd.password_env. Still retrying",
                         );
                     } else {
                         tracing::warn!(
@@ -2529,6 +2549,7 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = src;
     for e in models.entries() {
         dst.models.insert_arc(e);
@@ -2596,6 +2617,9 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
     for e in usage_accounting.entries() {
         dst.usage_accounting.insert_arc(e);
     }
+    for e in id_signing_key.entries() {
+        dst.id_signing_key.insert_arc(e);
+    }
 }
 
 /// Remove `(kind, id)` from `snap`.
@@ -2628,6 +2652,7 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = snap;
     match kind {
         "models" => {
@@ -2698,6 +2723,9 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
         }
         "usage_accounting" => {
             usage_accounting.remove(id);
+        }
+        "id_signing_key" => {
+            id_signing_key.remove(id);
         }
         _ => {}
     }
@@ -2778,6 +2806,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         budgets,
         budget_policy,
         usage_accounting,
+        id_signing_key,
     } = snap;
     match kind {
         "models" => models.get_by_id(id).is_some(),
@@ -2802,6 +2831,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         "budgets" => budgets.get_by_id(id).is_some(),
         "budget_policy" => budget_policy.get_by_id(id).is_some(),
         "usage_accounting" => usage_accounting.get_by_id(id).is_some(),
+        "id_signing_key" => id_signing_key.get_by_id(id).is_some(),
         _ => false,
     }
 }
@@ -2845,6 +2875,7 @@ fn resource_counts(snap: &AisixSnapshot) -> BTreeMap<String, usize> {
         ("budgets", snap.budgets.len()),
         ("budget_policy", snap.budget_policy.len()),
         ("usage_accounting", snap.usage_accounting.len()),
+        ("id_signing_key", snap.id_signing_key.len()),
     ] {
         if n > 0 {
             counts.insert(kind.to_string(), n);
@@ -5866,6 +5897,27 @@ mod tests {
         assert_eq!(sup.recent_partial_compat().len(), 1);
         assert!(sup.apply_delete("/aisix/models/m-1"));
         assert!(sup.recent_partial_compat().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_compat_ids_follow_incremental_puts_and_deletes() {
+        let provider = Arc::new(FakeProvider::new(vec![], 0));
+        let sup = Supervisor::new(provider, "/aisix");
+        sup.load_once().await.unwrap();
+        // The heartbeat and `/status/config` must agree at every step.
+        let ids = || {
+            let heartbeat = sup.recent_partial_compat().remove(0).resource_ids;
+            let status = sup.config_status().view().partially_compatible.remove(0);
+            assert_eq!(status.resource_ids, heartbeat);
+            heartbeat
+        };
+
+        assert!(sup.apply_put(&entry("/aisix/models/m-2", YELLOW_MODEL, 1)));
+        assert_eq!(ids(), ["m-2"]);
+        assert!(sup.apply_put(&entry("/aisix/models/m-1", YELLOW_MODEL, 2)));
+        assert_eq!(ids(), ["m-1", "m-2"]);
+        assert!(sup.apply_delete("/aisix/models/m-2"));
+        assert_eq!(ids(), ["m-1"]);
     }
 
     #[tokio::test]

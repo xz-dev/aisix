@@ -5,20 +5,51 @@
 //! id, deadlines, the caller's ApiKey, custom headers) is excluded so
 //! two callers asking the same question hit the same entry.
 //!
-//! Hash function is `std::hash::DefaultHasher` (SipHash-1-3, u64). For an
-//! in-memory exact-match cache that's fine: collisions over the bounded
-//! request space are exceedingly rare, and a stronger hash would be a
-//! single-line drop-in if we ever need it.
+//! The hash is SHA-256: a caller chooses most of the hashed input, so an
+//! entry must not be reachable from a request that merely collides with the
+//! one that stored it.
 
 use aisix_gateway::{ChatFormat, ChatMessage, Role};
+use aws_lc_rs::digest;
 use std::hash::{Hash, Hasher};
+
+/// [`Hasher`] over SHA-256, read back whole with [`Self::hex`].
+pub(crate) struct Sha256Hasher(digest::Context);
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self(digest::Context::new(&digest::SHA256))
+    }
+}
+
+impl Sha256Hasher {
+    pub(crate) fn hex(self) -> String {
+        hex(self.0.finish())
+    }
+}
+
+pub(crate) fn hex(digest: digest::Digest) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Hasher for Sha256Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Required by the trait; the fingerprints never read the short form.
+    fn finish(&self) -> u64 {
+        let digest = self.0.clone().finish();
+        u64::from_be_bytes(digest.as_ref()[..8].try_into().expect("eight bytes"))
+    }
+}
 
 /// Version of the stored entry's serialized form, hashed into every key and
 /// scope fingerprint. Bump it whenever that form changes: an entry another
 /// release wrote under the old form is then never looked up — a miss on
 /// every backend — instead of failing to decode or decoding with a field
 /// defaulted.
-const ENTRY_FORMAT: u32 = 2;
+const ENTRY_FORMAT: u32 = 3;
 
 /// Stable fingerprint of a chat request — the inputs to the upstream call.
 /// We hash this struct (not the whole `ChatFormat`) so caching policy is
@@ -101,11 +132,11 @@ impl CacheKey {
         self
     }
 
-    /// Hex-encoded u64 hash, used as the cache backend's lookup key.
+    /// Hex-encoded SHA-256, used as the cache backend's lookup key.
     pub fn fingerprint(&self) -> String {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Sha256Hasher::default();
         self.hash(&mut h);
-        format!("{:016x}", h.finish())
+        h.hex()
     }
 
     /// Fingerprint of everything EXCEPT the messages — the semantic
@@ -115,9 +146,9 @@ impl CacheKey {
     /// embedding similarity. This is what keeps a tool-calling request
     /// from ever being answered by a similar-but-toolless entry.
     pub fn scope_fingerprint(&self) -> String {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = Sha256Hasher::default();
         self.hash_scope(&mut h);
-        format!("{:016x}", h.finish())
+        h.hex()
     }
 
     /// Hash the non-message fields. Shared by [`Hash`] and
@@ -129,6 +160,7 @@ impl CacheKey {
         self.temperature_milli.hash(state);
         self.top_p_milli.hash(state);
         self.max_tokens.hash(state);
+        self.extras.len().hash(state);
         for (k, v) in &self.extras {
             k.hash(state);
             v.hash(state);
@@ -300,7 +332,11 @@ fn message_pair(m: &ChatMessage) -> (String, String) {
     // canonical content blocks, `j:` decorated) so a plain message
     // whose CONTENT happens to equal another form's serialization can
     // never collide with it.
-    if m.name.is_none() && m.tool_call_id.is_none() && m.extra.is_empty() {
+    if m.name.is_none()
+        && m.tool_call_id.is_none()
+        && m.extra.is_empty()
+        && m.reasoning_blocks.is_empty()
+    {
         let prefix = if m.content_blocks.is_some() {
             "b:"
         } else {
@@ -311,12 +347,16 @@ fn message_pair(m: &ChatMessage) -> (String, String) {
             format!("{prefix}{content_repr}"),
         );
     }
-    let decorated = serde_json::json!({
+    let mut decorated = serde_json::json!({
         "content": content_repr,
         "name": m.name,
         "tool_call_id": m.tool_call_id,
         "extra": canonicalise(&serde_json::Value::Object(m.extra.clone())),
     });
+    // Replayed reasoning state reaches a Claude upstream as well.
+    if !m.reasoning_blocks.is_empty() {
+        decorated["reasoning"] = serde_json::to_value(&m.reasoning_blocks).unwrap_or_default();
+    }
     (role_str(m.role).to_string(), format!("j:{decorated}"))
 }
 
@@ -493,11 +533,13 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_16_hex_chars() {
+    fn fingerprints_are_whole_sha256_digests() {
         let f = req("m", vec![ChatMessage::user("hi")], None);
-        let fp = CacheKey::from_request(&f).fingerprint();
-        assert_eq!(fp.len(), 16);
-        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        let key = CacheKey::from_request(&f);
+        for fp in [key.fingerprint(), key.scope_fingerprint()] {
+            assert_eq!(fp.len(), 64);
+            assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 
     /// Tools / response_format / seed all arrive through `ChatFormat::extra`.
@@ -844,5 +886,20 @@ mod tests {
             semantic_prompt_text(&forged).unwrap(),
             semantic_prompt_text(&literal).unwrap(),
         );
+    }
+
+    #[test]
+    fn replayed_thinking_blocks_change_the_fingerprint() {
+        let history = |signature: &str| -> Vec<ChatMessage> {
+            serde_json::from_value(serde_json::json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "thinking_blocks": [
+                    {"type": "thinking", "thinking": "t", "signature": signature}]},
+                {"role": "user", "content": "more"},
+            ]))
+            .unwrap()
+        };
+        let pairs = |m: Vec<ChatMessage>| m.iter().map(message_pair).collect::<Vec<_>>();
+        assert_ne!(pairs(history("a")), pairs(history("b")));
     }
 }

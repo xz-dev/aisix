@@ -4,11 +4,15 @@
 //! caller's body reaches Claude as it was sent, apart from what
 //! [`aisix_provider_anthropic::platform::shape_request`] adapts, and the
 //! response — JSON or Anthropic SSE — comes back as Vertex AI sent it.
+//!
+//! The Gemini ingress reaches Gemini on Vertex AI the same way, on the
+//! `google` publisher's `:generateContent` / `:streamGenerateContent` /
+//! `:countTokens` routes; this module only names the route and its credentials.
 
 use std::time::Instant;
 
 use aisix_gateway::media_fetch::{fetch_urls, Encoding};
-use aisix_gateway::{BridgeContext, BridgeError, NativeMessages};
+use aisix_gateway::{BridgeContext, BridgeError, GeminiAction, NativeMessages};
 use aisix_provider_anthropic::platform::{self, Platform};
 use futures::StreamExt;
 use http::header::{HeaderName, HeaderValue};
@@ -21,6 +25,10 @@ use super::{
 
 pub(super) fn serves_anthropic_messages(upstream_id: &str) -> bool {
     VertexPublisher::from_upstream_id(upstream_id) == Some(VertexPublisher::Anthropic)
+}
+
+pub(super) fn serves_gemini_generate_content(upstream_id: &str) -> bool {
+    VertexPublisher::from_upstream_id(upstream_id) == Some(VertexPublisher::Google)
 }
 
 impl VertexBridge {
@@ -59,6 +67,48 @@ impl VertexBridge {
         )
     }
 
+    /// The same URLs [`Self::chat_gemini`] and [`Self::chat_gemini_stream`]
+    /// post to, under the same cache rows.
+    pub(super) async fn gemini_route(
+        &self,
+        ctx: &BridgeContext,
+        action: GeminiAction,
+    ) -> Result<(aisix_gateway::url_cache::EndpointUrl, http::HeaderMap), BridgeError> {
+        let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
+        let model = upstream_model(ctx)?;
+        validate_url_token("project", &creds.project)?;
+        validate_url_token("region", &creds.region)?;
+        validate_url_token("upstream_id", model)?;
+        let (cache_row, query) = match action {
+            GeminiAction::Generate => ("vertex/gemini-generate", ""),
+            GeminiAction::Stream => ("vertex/gemini-stream-generate", "?alt=sse"),
+            GeminiAction::CountTokens => ("vertex/gemini-count-tokens", ""),
+        };
+        let method = action.method();
+        let url = aisix_gateway::url_cache::cached_model_endpoint_url(
+            self.url_cache_key(ctx),
+            cache_row,
+            model,
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &creds.project,
+                &creds.region,
+            ],
+            || {
+                let base =
+                    self.resolve_api_base(&creds.region, ctx.provider_key.api_base.as_deref())?;
+                Ok::<_, BridgeError>(format!(
+                    "{base}/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:{method}{query}",
+                    project = creds.project,
+                    region = creds.region,
+                ))
+            },
+        )?;
+        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
+        Ok((url, headers))
+    }
+
     pub(super) async fn native_messages(
         &self,
         mut body: Value,
@@ -91,7 +141,16 @@ impl VertexBridge {
         // takes; an unknown one is a 400 there.
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(platform::header_betas(Some(&headers)));
-        let betas = platform::shape_request(&mut body, Platform::Vertex, upstream_id, betas);
+        let betas = platform::shape_request(
+            &mut body,
+            Platform::Vertex,
+            betas,
+            ctx.provider_key.request.as_ref(),
+        );
+        // After the shaping, which can add fields of its own.
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let beta_header = HeaderName::from_static("anthropic-beta");
         headers.remove(&beta_header);
         if !betas.is_empty() {
@@ -142,7 +201,11 @@ impl VertexBridge {
         // (`claude-sonnet-4-6@default`).
         let upstream_id = upstream_model(ctx)?;
         let model = upstream_id.split('@').next().unwrap_or(upstream_id);
-        let body = platform::vertex_count_tokens_body(&body, model);
+        let mut body =
+            platform::vertex_count_tokens_body(&body, model, ctx.provider_key.request.as_ref());
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let url =
             self.anthropic_url(ctx, &creds, "count-tokens", "vertex/anthropic-count-tokens")?;
         let access_token = creds.resolve_access_token(&self.token_minter).await?;

@@ -112,17 +112,64 @@ pub fn client_builder() -> reqwest::ClientBuilder {
 /// (`upstream.tls.ca_file` and `verify`), but never the upstream mTLS
 /// client identity, which only upstreams may be shown.
 pub fn caller_chosen_peer_client_builder() -> reqwest::ClientBuilder {
-    let mut b = base_client_builder();
-    for root in &crate::upstream_tls::reqwest_material().roots {
-        b = b.add_root_certificate(root.clone());
-    }
-    if !config().tls.verify {
-        b = b.danger_accept_invalid_certs(true);
-    }
-    b
+    caller_chosen_peer_client_builder_for(&config().tls)
+        .expect("validated upstream.tls builds classical caller-chosen TLS client")
 }
 
-fn base_client_builder() -> reqwest::ClientBuilder {
+/// Fallible core of [`caller_chosen_peer_client_builder`] accepting explicit
+/// `TlsSettings`. Never falls back to PQC-enabled default TLS when
+/// `tls` departs from the library's handshake defaults.
+pub fn caller_chosen_peer_client_builder_for(
+    tls: &TlsSettings,
+) -> Result<reqwest::ClientBuilder, String> {
+    let mut b = base_client_builder();
+    if !tls.uses_library_handshake() {
+        // Never send the upstream mTLS client identity to a caller-chosen peer.
+        let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
+            if let Some(cfg) =
+                &crate::upstream_tls::reqwest_material().policy_caller_chosen_client_config
+            {
+                cfg.clone()
+            } else {
+                crate::upstream_tls::build_rustls_client_config_for(
+                    tls,
+                    None,
+                    tls.verify,
+                    tls.post_quantum_key_exchange,
+                    false,
+                    vec![b"http/1.1".to_vec()],
+                )?
+            }
+        } else {
+            crate::upstream_tls::build_rustls_client_config_for(
+                tls,
+                None,
+                tls.verify,
+                tls.post_quantum_key_exchange,
+                false,
+                vec![b"http/1.1".to_vec()],
+            )?
+        };
+        return Ok(b.use_preconfigured_tls(rustls_cfg));
+    }
+    if std::ptr::eq(tls, &config().tls) {
+        for root in &crate::upstream_tls::reqwest_material().roots {
+            b = b.add_root_certificate(root.clone());
+        }
+    } else if let Some(pem) = &tls.extra_ca_pem {
+        let roots = reqwest::Certificate::from_pem_bundle(pem)
+            .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+        for root in roots {
+            b = b.add_root_certificate(root);
+        }
+    }
+    if !tls.verify {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    Ok(b)
+}
+
+pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
     let cfg = config();
     let mut b = reqwest::Client::builder()
         .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
@@ -153,21 +200,72 @@ fn base_client_builder() -> reqwest::ClientBuilder {
 /// Layer the outbound trust decision onto a builder. Split out so the
 /// per-ProviderKey clients get byte-for-byte the same treatment as the
 /// shared one.
-pub(crate) fn apply_tls(
+pub(crate) fn apply_tls(b: reqwest::ClientBuilder, tls: &TlsSettings) -> reqwest::ClientBuilder {
+    apply_tls_checked(b, tls).expect("validated upstream.tls builds classical TLS client")
+}
+
+/// Fallible core of [`apply_tls`]. Never falls back to PQC-enabled default TLS
+/// when `tls` departs from the library's handshake defaults.
+pub fn apply_tls_checked(
     mut b: reqwest::ClientBuilder,
     tls: &TlsSettings,
-) -> reqwest::ClientBuilder {
-    let material = crate::upstream_tls::reqwest_material();
-    for root in &material.roots {
-        b = b.add_root_certificate(root.clone());
+) -> Result<reqwest::ClientBuilder, String> {
+    if !tls.uses_library_handshake() {
+        let rustls_cfg = if std::ptr::eq(tls, &config().tls) {
+            if let Some(cfg) = &crate::upstream_tls::reqwest_material().policy_client_config {
+                cfg.clone()
+            } else {
+                crate::upstream_tls::build_rustls_client_config_for(
+                    tls,
+                    None,
+                    tls.verify,
+                    tls.post_quantum_key_exchange,
+                    true,
+                    vec![b"http/1.1".to_vec()],
+                )?
+            }
+        } else {
+            crate::upstream_tls::build_rustls_client_config_for(
+                tls,
+                None,
+                tls.verify,
+                tls.post_quantum_key_exchange,
+                true,
+                vec![b"http/1.1".to_vec()],
+            )?
+        };
+        return Ok(b.use_preconfigured_tls(rustls_cfg));
     }
-    if let Some(identity) = &material.identity {
-        b = b.identity(identity.clone());
+    if std::ptr::eq(tls, &config().tls) {
+        let material = crate::upstream_tls::reqwest_material();
+        for root in &material.roots {
+            b = b.add_root_certificate(root.clone());
+        }
+        if let Some(identity) = &material.identity {
+            b = b.identity(identity.clone());
+        }
+    } else {
+        if let Some(pem) = &tls.extra_ca_pem {
+            let roots = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|e| format!("upstream.tls.ca_file: {}", error_with_causes(&e)))?;
+            for root in roots {
+                b = b.add_root_certificate(root);
+            }
+        }
+        if let Some(id) = &tls.client_identity {
+            let identity = reqwest::Identity::from_pem(&id.joined()).map_err(|e| {
+                format!(
+                    "upstream.tls.client_cert_file/client_key_file: {}",
+                    error_with_causes(&e)
+                )
+            })?;
+            b = b.identity(identity);
+        }
     }
     if !tls.verify {
         b = b.danger_accept_invalid_certs(true);
     }
-    b
+    Ok(b)
 }
 
 /// Render a `reqwest::Error` as a single diagnostic line: the top-level
@@ -194,13 +292,12 @@ pub fn transport_error_message(err: &reqwest::Error) -> String {
 pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     use std::io::ErrorKind;
 
-    let mut source = Some(err);
-    while let Some(cause) = source {
-        source = cause.source();
+    for cause in transport_causes(err) {
         if let Some(tls) = cause.downcast_ref::<rustls::Error>() {
             return Some(match tls {
-                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
-                    "TLS certificate verification failed"
+                rustls::Error::InvalidCertificate(cert) => certificate_failure(cert),
+                rustls::Error::NoCertificatesPresented => {
+                    "TLS certificate verification failed: the upstream presented no certificate"
                 }
                 _ => "TLS handshake failed",
             });
@@ -220,11 +317,66 @@ pub fn transport_diagnostic(err: &(dyn std::error::Error + 'static)) -> Option<&
             if reason.is_some() {
                 return reason;
             }
-            // io::Error::source() skips the wrapped error itself.
-            source = io.get_ref().map(|inner| inner as _).or(source);
         }
     }
     None
+}
+
+/// Why the upstream's certificate was rejected, in words an operator can
+/// act on. rustls reports some causes only as an opaque
+/// `CertificateError::Other` wrapping the validator's own error.
+fn certificate_failure(cert: &rustls::CertificateError) -> &'static str {
+    use rustls::CertificateError as E;
+    match cert {
+        E::UnknownIssuer => {
+            "TLS certificate verification failed: the upstream's certificate is not \
+             issued by a trusted CA"
+        }
+        E::Expired | E::ExpiredContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate has expired"
+        }
+        E::NotValidYet | E::NotValidYetContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate is not valid yet"
+        }
+        E::NotValidForName | E::NotValidForNameContext { .. } => {
+            "TLS certificate verification failed: the upstream's certificate is not valid \
+             for the host name or IP address it was reached at"
+        }
+        E::Other(other)
+            if matches!(
+                other.0.downcast_ref::<webpki::Error>(),
+                Some(webpki::Error::CaUsedAsEndEntity)
+            ) =>
+        {
+            "TLS certificate verification failed: the upstream presented a CA certificate \
+             as its server certificate; it needs a leaf certificate (CA:FALSE) signed by \
+             that CA"
+        }
+        _ => "TLS certificate verification failed",
+    }
+}
+
+pub(crate) fn transport_has_io_kind(
+    err: &(dyn std::error::Error + 'static),
+    kind: std::io::ErrorKind,
+) -> bool {
+    transport_causes(err).any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == kind)
+    })
+}
+
+fn transport_causes<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(err), |cause| {
+        // io::Error::source() skips the wrapped error itself.
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref().map(|inner| inner as _))
+            .or_else(|| cause.source())
+    })
 }
 
 /// Classify a response read failure and carry its safe transport cause.
@@ -379,6 +531,16 @@ pub fn redact_url(url: &reqwest::Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_for_the_typed_io_cause_inside_wrapped_errors() {
+        use std::io::{Error, ErrorKind};
+
+        let eof = Error::other(Error::from(ErrorKind::UnexpectedEof));
+        let reset = Error::other(Error::from(ErrorKind::ConnectionReset));
+        assert!(transport_has_io_kind(&eof, ErrorKind::UnexpectedEof));
+        assert!(!transport_has_io_kind(&reset, ErrorKind::UnexpectedEof));
+    }
 
     #[test]
     fn json_body_is_the_serialization_in_a_buffer_of_exactly_its_length() {
@@ -826,11 +988,11 @@ mod tests {
     /// top of a file, and cutting there silently excused everything
     /// below from every scan in this module.
     fn production_half(src: &str) -> &str {
-        const MARKER: &str = "\n#[cfg(test)]\nmod ";
-        match src.find(MARKER) {
-            Some(i) => &src[..i],
-            None => src,
-        }
+        ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+            .iter()
+            .filter_map(|marker| src.find(marker))
+            .min()
+            .map_or(src, |i| &src[..i])
     }
 
     /// The scans above are only worth their runtime if they actually see
@@ -843,6 +1005,8 @@ mod tests {
         let production = production_half(src);
         assert!(production.contains("fn f()"), "{production}");
         assert!(!production.contains("fn t()"), "{production}");
+        let shared = "fn f() {}\n#[cfg(test)]\npub(crate) mod tests {\n    fn t() {}\n}\n";
+        assert!(!production_half(shared).contains("fn t()"));
     }
 
     /// On a thread-per-core worker every dispatch runs on that worker's
@@ -1033,19 +1197,12 @@ mod tests {
     /// made AISIX-Cloud#1122 undiagnosable from the logs.
     #[tokio::test]
     async fn real_transport_error_names_the_root_cause() {
-        // Bind an ephemeral loopback port and immediately release it, so the
-        // connect is refused straight away without assuming any fixed port
-        // is free (no timeout, no external network needed).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        drop(listener);
-
         let client = client_builder().build().expect("client builds");
         let err = client
-            .get(format!("http://{addr}/v1/chat/completions"))
+            .get("http://127.0.0.1:1/v1/chat/completions")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
 
         let top_level = err.to_string();
         let with_causes = transport_error_message(&err);
@@ -1265,5 +1422,42 @@ mod tests {
             .expect_err("the body is not JSON");
         let (_, logged) = capture_logs(async { log_body_read_causes(&parse_err) }).await;
         assert!(logged.is_empty(), "{logged}");
+    }
+
+    #[test]
+    fn classical_apply_tls_and_caller_chosen_fail_closed_on_malformed_material() {
+        use std::sync::Arc;
+
+        let bad_ca = TlsSettings {
+            extra_ca_pem: Some(Arc::new(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
+            )),
+            client_identity: None,
+            verify: true,
+            post_quantum_key_exchange: false,
+            policy: Default::default(),
+        };
+        let err = apply_tls_checked(base_client_builder(), &bad_ca)
+            .expect_err("malformed ca_file with PQC disabled must fail closed");
+        assert!(err.contains("upstream.tls.ca_file"), "{err}");
+
+        let err = caller_chosen_peer_client_builder_for(&bad_ca).expect_err(
+            "caller-chosen builder with malformed ca_file and PQC disabled must fail closed",
+        );
+        assert!(err.contains("upstream.tls.ca_file"), "{err}");
+
+        let bad_identity = TlsSettings {
+            extra_ca_pem: None,
+            client_identity: Some(Arc::new(crate::upstream_tls::ClientIdentityPem {
+                key: b"not a key".to_vec(),
+                cert: b"not a cert".to_vec(),
+            })),
+            verify: true,
+            post_quantum_key_exchange: false,
+            policy: Default::default(),
+        };
+        let err = apply_tls_checked(base_client_builder(), &bad_identity)
+            .expect_err("malformed client_identity with PQC disabled must fail closed");
+        assert!(err.contains("upstream.tls.client_cert_file"), "{err}");
     }
 }

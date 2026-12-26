@@ -56,9 +56,17 @@
 //! The relay harvests `response.done` usage frames (and
 //! `conversation.item.input_audio_transcription.completed` token usage)
 //! from the upstream stream and emits ONE aggregated UsageEvent per
-//! session (`inbound_protocol = "realtime"`), committing total tokens to
-//! the rate-limit reservation like the other non-chat surfaces (#911
-//! [21]).
+//! session (`inbound_protocol = "realtime"`).
+//!
+//! ## Token limits
+//!
+//! Each usage frame is charged to the session's token limits as it arrives.
+//! While one of them is spent, a client's `response.create` is answered with
+//! an `error` event instead of being forwarded, and a response the upstream
+//! starts by itself is cancelled and its events withheld ([`CancelledResponses`]).
+//! Everything else keeps flowing, and responses resume once the window has
+//! room. A transcription session has no response to refuse: its tokens are
+//! charged as they are reported, and the limit applies to the next session.
 
 pub(crate) mod fun_asr;
 
@@ -270,7 +278,12 @@ async fn connect_failure(
             return (error, None);
         }
         other => {
-            let error = BridgeError::Transport(describe(&aisix_gateway::error_with_causes(&other)));
+            let raw = aisix_gateway::error_with_causes(&other);
+            let cause = match aisix_gateway::upstream_http::transport_diagnostic(&other) {
+                Some(reason) => format!("{reason}: {raw}"),
+                None => raw,
+            };
+            let error = BridgeError::Transport(describe(&cause));
             return (error, None);
         }
     };
@@ -516,6 +529,8 @@ async fn connect_upstream_within(
         };
         tokio_tungstenite::client_async_with_config(request, stream, None).await
     };
+    // The error type is the WebSocket library's own.
+    #[allow(clippy::result_large_err)]
     let outcome = match budget {
         None => dial.await,
         Some(budget) => tokio::time::timeout(budget, dial)
@@ -605,12 +620,21 @@ pub(crate) async fn realtime(
             // UsageEvent, so the usage sender cannot stop between the two.
             let in_flight = crate::DrainGuard::new(state.livez.clone());
             let resource_tags = state.resource_tags.for_snapshot(&snapshot);
+            let downstream_tls = crate::attribution::downstream_tls();
             ws.protocols(["realtime"]).on_upgrade(move |socket| {
                 use tracing::Instrument as _;
                 async move {
                     crate::usage_attr::with_detached_resource_tags(
                         resource_tags,
-                        run_session(state2, prep, socket, client2, request_id, started),
+                        run_session(
+                            state2,
+                            prep,
+                            socket,
+                            client2,
+                            request_id,
+                            started,
+                            downstream_tls,
+                        ),
                     )
                     .await;
                     drop(in_flight);
@@ -639,6 +663,7 @@ pub(crate) async fn realtime(
                     (if known { provider } else { "" }, model)
                 }),
                 Some(&err),
+                None,
                 None,
                 None,
             );
@@ -1050,6 +1075,10 @@ struct SessionUsage {
 }
 
 impl SessionUsage {
+    fn total_tokens(&self) -> u64 {
+        self.input_tokens + self.output_tokens
+    }
+
     fn absorb(&mut self, text: &str) {
         // Fast path: only parse frames that can carry usage.
         if !text.contains("\"response.done\"")
@@ -1110,6 +1139,7 @@ async fn run_session(
     client: ClientContext,
     request_id: String,
     started: Instant,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let Prepared {
         auth,
@@ -1221,6 +1251,7 @@ async fn run_session(
                 Some(&provider_request_id)
                     .filter(|id| !id.is_empty())
                     .map(String::as_str),
+                downstream_tls,
             );
             // One load shared by the ProviderKey resolution below and the
             // usage event, like the session's own terminal path (#941) —
@@ -1333,6 +1364,9 @@ async fn run_session(
     let mut session_error: Option<ProxyError> = None;
     let mut client_error_frame = None;
     let mut opening = SessionOpening::default();
+    let token_limited = reservation.limits_tokens();
+    let mut charged_tokens = 0;
+    let mut cancelled = CancelledResponses::default();
     let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
         .filter(|_| {
             use aisix_guardrails::Guardrail;
@@ -1380,7 +1414,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             true,
                             &mut monitor_hits,
                         )
@@ -1398,6 +1432,20 @@ async fn run_session(
                             close_status = 400;
                             session_error = Some(refusal);
                             break;
+                        }
+                    }
+                    if token_limited && starts_response(&text) {
+                        if let Err(err) =
+                            crate::quota::check_session_tokens(&state, &reservation).await
+                        {
+                            let event_id = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
+                            let frame = token_limit_frame(&err, event_id.as_deref());
+                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                                break;
+                            }
+                            continue;
                         }
                     }
                     let text = restamp_session_model_in(text, &requested_model, &upstream_model);
@@ -1447,6 +1495,27 @@ async fn run_session(
                 Some(Ok(TgMessage::Text(text))) => {
                     usage.absorb(&text);
                     opening.observe(Some(&text));
+                    let uncharged = usage.total_tokens() - charged_tokens;
+                    if uncharged > 0 {
+                        reservation.add_tokens(aisix_ratelimit::TokenCharge::reported(uncharged));
+                        charged_tokens += uncharged;
+                    }
+                    if cancelled.withholds(&text) {
+                        continue;
+                    }
+                    if let Some(id) = created_response_id(&text).filter(|_| token_limited) {
+                        if let Err(err) =
+                            crate::quota::check_session_tokens(&state, &reservation).await
+                        {
+                            // A write failure here also ends the next read.
+                            let _ = up_tx.send(TgMessage::Text(cancelled.cancel(id))).await;
+                            let frame = token_limit_frame(&err, None);
+                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((content, cap)) = captured
                         .as_mut()
                         .filter(|(content, _)| !content.response_truncated)
@@ -1458,7 +1527,7 @@ async fn run_session(
                         if let Some(resp) = guardrail_block_event(
                             &chain,
                             &model_entry.value.display_name,
-                            &text,
+                            &realtime_frame_text(&text),
                             false,
                             &mut monitor_hits,
                         )
@@ -1581,9 +1650,11 @@ async fn run_session(
     };
 
     let elapsed = started.elapsed();
-    let total_tokens = usage.input_tokens + usage.output_tokens;
+    let total_tokens = usage.total_tokens();
     reservation
-        .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
+        .commit_tokens(aisix_ratelimit::TokenCharge::reported(
+            total_tokens - charged_tokens,
+        ))
         .await;
 
     emit_access_log(
@@ -1597,6 +1668,7 @@ async fn run_session(
         session_error.as_ref(),
         Some((usage.input_tokens, usage.output_tokens)),
         Some(provider_request_id.as_str()).filter(|id| !id.is_empty()),
+        downstream_tls,
     );
     // A realtime session can run for minutes, so its terminal emits read a
     // FRESH snapshot rather than the one `prepare` resolved against (#941) —
@@ -1991,9 +2063,162 @@ where
     })
 }
 
+/// Whether a client frame asks for a response, read from its decoded `type`.
+fn starts_response(frame: &str) -> bool {
+    use crate::json_splice::{collect_string_values_where, PathSeg};
+    // Audio frames carry neither; anything else is cheap to read.
+    (frame.contains("response.create") || frame.contains('\\'))
+        && collect_string_values_where(
+            frame.as_bytes(),
+            |p| matches!(p, [PathSeg::Key(k)] if k == "type"),
+        )
+        .is_ok_and(|types| types.lines().any(|t| t == "response.create"))
+}
+
+/// The id of the response an upstream `response.created` event announces.
+fn created_response_id(frame: &str) -> Option<String> {
+    if !frame.contains("\"response.created\"") {
+        return None;
+    }
+    let event = serde_json::from_str::<Value>(frame).ok()?;
+    (event.get("type")?.as_str()? == "response.created")
+        .then(|| event.pointer("/response/id")?.as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// The `error` event for a response refused by a spent token limit: the
+/// `error` object a 429 carries, plus the id of the client event it answers.
+fn token_limit_frame(err: &ProxyError, client_event_id: Option<&str>) -> String {
+    let mut error = serde_json::json!(err.envelope().error);
+    error["code"] = "rate_limit_exceeded".into();
+    error["event_id"] = client_event_id.into();
+    serde_json::json!({
+        "type": "error",
+        "event_id": format!("event_{}", uuid::Uuid::new_v4().simple()),
+        "error": error,
+    })
+    .to_string()
+}
+
+const CANCEL_EVENT_PREFIX: &str = "aisix_cancel_";
+
+/// Responses the gateway cancelled at `response.created`, whose events the
+/// client does not see.
+#[derive(Default)]
+struct CancelledResponses {
+    /// Cancelled and not yet reported done.
+    running: std::collections::HashSet<String>,
+    /// Their output items, which `conversation.item.*` events name without
+    /// the response.
+    items: std::collections::HashSet<String>,
+}
+
+impl CancelledResponses {
+    /// Withhold response `id` from now on; returns the event cancelling it.
+    fn cancel(&mut self, id: String) -> String {
+        let event = serde_json::json!({
+            "type": "response.cancel",
+            "event_id": format!("{CANCEL_EVENT_PREFIX}{id}"),
+            "response_id": id,
+        })
+        .to_string();
+        self.running.insert(id);
+        event
+    }
+
+    /// Whether an upstream frame belongs to a cancelled response, or answers
+    /// the cancellation itself (it may arrive after the response ended).
+    fn withholds(&mut self, frame: &str) -> bool {
+        if self.running.is_empty()
+            && !frame.contains(CANCEL_EVENT_PREFIX)
+            && (self.items.is_empty() || !frame.contains("\"conversation.item."))
+        {
+            return false;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(frame) else {
+            return false;
+        };
+        let str_at = |path: &str| event.pointer(path).and_then(Value::as_str);
+        let kind = str_at("/type").unwrap_or_default();
+        if let Some(id) = str_at("/response_id")
+            .or_else(|| str_at("/response/id"))
+            .filter(|id| self.running.contains(*id))
+        {
+            if kind == "response.output_item.added" {
+                self.items.extend(str_at("/item/id").map(str::to_owned));
+            }
+            if kind == "response.done" {
+                self.running.remove(id);
+            }
+            return true;
+        }
+        if kind == "error" {
+            return str_at("/error/event_id").is_some_and(|id| id.starts_with(CANCEL_EVENT_PREFIX));
+        }
+        kind.starts_with("conversation.item.")
+            && str_at("/item/id")
+                .or_else(|| str_at("/item_id"))
+                .is_some_and(|id| self.items.contains(id))
+    }
+}
+
 enum Dir {
     FromClient(Option<Result<AxMessage, axum::Error>>),
     FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
+}
+
+/// The text a guardrail reads on one Realtime event: its string values in
+/// order, one per line, never its JSON keys, syntax or escape sequences.
+/// Left out: a `type` discriminator (outside caller `metadata`), and base64
+/// audio — a string `audio` field, and the `delta` of an audio `.delta`
+/// event. A delta's text split across frames is read whole on the event that
+/// closes it (`response.output_text.done`,
+/// `response.output_audio_transcript.done`,
+/// `response.function_call_arguments.done`, `response.done`), which every
+/// response carries. A function call's `arguments` are read by
+/// `aisix_gateway::tool_calls::arguments_scan_text`. Duplicate keys are all
+/// read, as the relay forwards the frame as sent. A frame that is not one JSON document within the scanner's
+/// limits is read as sent.
+fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
+    use crate::json_splice::{collect_scan_values_where, collect_string_values_where, PathSeg};
+    let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+    let Ok(types) = collect_string_values_where(
+        frame.as_bytes(),
+        |p| matches!(p, [only] if key(only, "type")),
+    ) else {
+        return frame.into();
+    };
+    let audio_delta = !types.is_empty() && types.lines().all(|t| t.ends_with("audio.delta"));
+    collect_scan_values_where(frame.as_bytes(), |p| {
+        // Caller metadata is free text under any key.
+        let metadata = p
+            .split_last()
+            .is_some_and(|(_, parents)| parents.iter().any(|s| key(s, "metadata")));
+        let include = match p.split_last() {
+            _ if metadata => true,
+            Some((last, _)) if key(last, "type") => false,
+            Some((last, [])) if key(last, "delta") => !audio_delta,
+            Some((last, _)) => !key(last, "audio"),
+            None => true,
+        };
+        // A function call's arguments: a `response.function_call_arguments`
+        // event's own, the event's item's (`conversation.item.*`,
+        // `response.output_item.*`), a `response.create` input's or a
+        // `response.done` output's.
+        let call_arguments = !metadata
+            && match p {
+                [a] => key(a, "arguments"),
+                [item, a] => key(item, "item") && key(a, "arguments"),
+                [r, o, PathSeg::Index(_), a] => {
+                    key(r, "response")
+                        && (key(o, "output") || key(o, "input"))
+                        && key(a, "arguments")
+                }
+                _ => false,
+            };
+        include.then_some(call_arguments)
+    })
+    .map_or(frame.into(), Into::into)
 }
 
 /// Whole-frame guardrail scan (the `/passthrough` blob precedent applied
@@ -2072,6 +2297,7 @@ fn emit_access_log(
     // event records. `None` before a session ran.
     tokens: Option<(u64, u64)>,
     provider_request_id: Option<&str>,
+    downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     // A session that counted nothing carries no token columns, as on every
     // other line.
@@ -2084,38 +2310,86 @@ fn emit_access_log(
         None => (None, None),
     };
     let log_target = crate::attribution::AccessLogTarget::current();
-    crate::attribution::emit_access_log(AccessLog {
-        method: method.as_str(),
-        path,
-        status,
-        latency: elapsed,
-        duration: elapsed,
-        provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
-        model: target.map(|(_, m)| m),
-        upstream_model: log_target.upstream_model(),
-        provider_key_id: log_target.provider_key_id(),
-        api_key_id,
-        prompt_tokens: tokens.map(|(input, _)| input),
-        completion_tokens: tokens.map(|(_, output)| output),
-        // OpenAI's realtime usage reports a cache hit as a subset of
-        // `input_tokens`, so the cache-inclusive total is the plain sum.
-        total_tokens: tokens.map(|(input, output)| input + output),
-        request_id,
-        provider_request_id,
-        served_by_model: None,
-        routing_attempt_count: None,
-        routing_fallback_count: None,
-        error_kind,
-        error: error.as_deref(),
-        mcp: None,
-        cache: None,
-        request_body_bytes: None,
-        response_body_bytes: None,
-    });
+    crate::attribution::emit_access_log_with_tls(
+        AccessLog {
+            method: method.as_str(),
+            path,
+            status,
+            latency: elapsed,
+            duration: elapsed,
+            provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
+            model: target.map(|(_, m)| m),
+            upstream_model: log_target.upstream_model(),
+            provider_key_id: log_target.provider_key_id(),
+            api_key_id,
+            prompt_tokens: tokens.map(|(input, _)| input),
+            completion_tokens: tokens.map(|(_, output)| output),
+            // OpenAI's realtime usage reports a cache hit as a subset of
+            // `input_tokens`, so the cache-inclusive total is the plain sum.
+            total_tokens: tokens.map(|(input, output)| input + output),
+            request_id,
+            provider_request_id,
+            served_by_model: None,
+            routing_attempt_count: None,
+            routing_fallback_count: None,
+            error_kind,
+            error: error.as_deref(),
+            mcp: None,
+            cache: None,
+            request_body_bytes: None,
+            response_body_bytes: None,
+        },
+        downstream_tls,
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    /// Every value of a duplicated key is read; a nested `audio` object's
+    /// text is read while a base64 `audio` string is not; `type` is read only
+    /// inside caller metadata.
+    #[test]
+    fn frame_text_reads_values_not_framing() {
+        let frame = r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"prompt":"PROMPTMARK"}}}},"item":{"content":[{"type":"input_audio","audio":"QUJD"}]},"item":{"text":"FIRSTDUP"},"response":{"metadata":{"type":"METAMARK"}}}"#;
+        let text = super::realtime_frame_text(frame);
+        for want in ["PROMPTMARK", "FIRSTDUP", "METAMARK"] {
+            assert!(text.contains(want), "{want} missing: {text:?}");
+        }
+        for framing in ["session.update", "input_audio", "QUJD", "{"] {
+            assert!(!text.contains(framing), "{framing} scanned: {text:?}");
+        }
+        let audio =
+            super::realtime_frame_text(r#"{"type":"response.output_audio.delta","delta":"QUJD"}"#);
+        assert_eq!(audio, "");
+        let text =
+            super::realtime_frame_text(r#"{"type":"response.output_text.delta","delta":"hi"}"#);
+        assert_eq!(text, "hi");
+        // A call's arguments are read by value: names and decoded values.
+        let args = super::realtime_frame_text(
+            r#"{"type":"response.function_call_arguments.done","name":"f","arguments":"{\"q\":\"\\u5317\"}"}"#,
+        );
+        assert_eq!(args, "f\nq\n北");
+        // Caller metadata is read as sent, whatever its keys.
+        let meta = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"metadata":{"audio":"A","arguments":"true","type":"T"}}}"#,
+        );
+        assert_eq!(meta, "A\ntrue\nT");
+        // So is an `arguments` value that is no call's, a tool schema's say;
+        // a call item's arguments are read by value.
+        let schema = super::realtime_frame_text(
+            r#"{"type":"session.update","session":{"tools":[{"name":"f","parameters":{"default":{"arguments":"true","item":{"arguments":"true"}}}}]}}"#,
+        );
+        assert_eq!(schema, "f\ntrue\ntrue");
+        let item = super::realtime_frame_text(
+            r#"{"type":"conversation.item.create","item":{"type":"function_call","name":"f","arguments":"{\"q\":1}"}}"#,
+        );
+        assert_eq!(item, "f\nq\n1");
+        let input = super::realtime_frame_text(
+            r#"{"type":"response.create","response":{"input":[{"type":"function_call","name":"f","arguments":"{\"q\":\"\\u5317\"}"}]}}"#,
+        );
+        assert_eq!(input, "f\nq\n北");
+    }
+
     #[tokio::test]
     async fn realtime_generated_failure_keeps_diagnosis_out_of_websocket_events() {
         let (mut tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -2553,6 +2827,7 @@ mod tests {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let hs2 = hs.clone();
+            #[allow(clippy::result_large_err)] // The WebSocket library's callback type.
             let ws = tokio_tungstenite::accept_hdr_async(
                 stream,
                 move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,

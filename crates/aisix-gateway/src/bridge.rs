@@ -290,6 +290,7 @@ impl BridgeContext {
             // A Bridge speaks HTTP to its upstream and owns no header
             // name the shared lists do not already cover.
             surface_blocked: &[],
+            forwarded_prefixes: &[],
         }
     }
 }
@@ -304,14 +305,26 @@ fn timeout_cause_suffix(cause: &str) -> String {
     }
 }
 
-/// A non-chat operation a Bridge may or may not implement.
-///
-/// The value domain is closed on purpose: it names exactly the three
-/// [`Bridge`] methods that ship a default implementation, and it is what
-/// [`BridgeError::UnsupportedCapability`] carries. Before it existed the
-/// proxy decided the 501 by searching the error's message text for a
-/// phrase, so rewording the sentence below would have silently turned a
-/// 501 into a 500 with nothing to catch it.
+/// A method of a Gemini model resource (`models/{model}:{method}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiAction {
+    Generate,
+    Stream,
+    CountTokens,
+}
+
+impl GeminiAction {
+    /// The method name, as the last path segment spells it.
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Generate => "generateContent",
+            Self::Stream => "streamGenerateContent",
+            Self::CountTokens => "countTokens",
+        }
+    }
+}
+
+/// An operation or output a bridge may be unable to provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeCapability {
     /// [`Bridge::embed`] — `/v1/embeddings`.
@@ -325,6 +338,13 @@ pub enum BridgeCapability {
     /// [`Bridge::anthropic_messages`] and [`Bridge::anthropic_count_tokens`]
     /// — `/v1/messages` served on the platform's own Claude routes.
     AnthropicMessages,
+    /// Audio output from Chat Completions.
+    ChatAudioOutput,
+    /// [`Bridge::gemini_generate_content_route`] — the Gemini
+    /// `generateContent` wire served on the platform's own Gemini routes.
+    GeminiGenerateContent,
+    /// [`Bridge::count_chat_tokens`] — token counting for a chat request.
+    TokenCounting,
 }
 
 impl BridgeCapability {
@@ -336,6 +356,9 @@ impl BridgeCapability {
             Self::TextCompletions => "text completions",
             Self::ImageGeneration => "image generation",
             Self::AnthropicMessages => "Anthropic messages",
+            Self::ChatAudioOutput => "Chat Completions audio output",
+            Self::GeminiGenerateContent => "Gemini generateContent",
+            Self::TokenCounting => "token counting",
         }
     }
 }
@@ -502,13 +525,15 @@ pub enum BridgeError {
     #[error("{diagnostic}")]
     InvalidRequestWithDiagnostic { message: String, diagnostic: String },
     /// The request outgrew `proxy.request_body_limit_bytes` once the media
-    /// the gateway downloaded for it is counted with its inbound body.
-    /// The same 413 an over-limit inbound body gets; never retried, and
-    /// raised before the upstream is contacted. The message counts both
-    /// parts, since the inbound body alone is under the limit.
+    /// the gateway downloads for it — one copy for each part that takes a
+    /// download — is counted with its inbound body. The same 413 an
+    /// over-limit inbound body gets; never retried, and raised before the
+    /// upstream is contacted. The message counts both, since the inbound
+    /// body alone is under the limit.
     #[error(
-        "the request body ({inbound_bytes} bytes) plus downloaded media ({downloaded_bytes} \
-         bytes) exceeds the {limit_bytes}-byte request_body_limit_bytes limit"
+        "the request body ({inbound_bytes} bytes) plus media from URLs ({downloaded_bytes} \
+         bytes, one copy for each part that references a URL) exceeds the \
+         {limit_bytes}-byte request_body_limit_bytes limit"
     )]
     RequestTooLarge {
         limit_bytes: usize,
@@ -812,11 +837,18 @@ impl BridgeError {
     }
 
     pub fn http_transport(error: &reqwest::Error) -> Self {
-        let diagnostic = crate::transport_error_message(error);
+        Self::transport(error, crate::transport_error_message(error))
+    }
+
+    /// A transport failure from any HTTP client: the caller is told the
+    /// cause [`transport_diagnostic`](crate::upstream_http::transport_diagnostic)
+    /// finds in `error`'s chain, and `diagnostic` is what the log and the
+    /// usage record keep.
+    pub fn transport(error: &(dyn std::error::Error + 'static), diagnostic: String) -> Self {
         match crate::upstream_http::transport_diagnostic(error) {
             Some(message) => Self::TransportWithDiagnostic {
                 message,
-                diagnostic,
+                diagnostic: format!("{message}: {diagnostic}"),
             },
             None => Self::Transport(diagnostic),
         }
@@ -1511,6 +1543,7 @@ impl BridgeError {
     pub fn http_status(&self) -> u16 {
         match self {
             BridgeError::RedriveRateLimited { .. } => 429,
+            BridgeError::UnsupportedCapability(BridgeCapability::ChatAudioOutput) => 501,
             BridgeError::Timeout { .. } => 504,
             BridgeError::UpstreamStatus {
                 status,
@@ -1620,6 +1653,9 @@ impl BridgeError {
     pub fn error_type(&self) -> &'static str {
         match self {
             BridgeError::Headroom { .. } => "headroom_error",
+            BridgeError::UnsupportedCapability(BridgeCapability::ChatAudioOutput) => {
+                "not_implemented"
+            }
             BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
             BridgeError::Timeout { .. } => "timeout",
             BridgeError::UpstreamStatus { .. }
@@ -1803,6 +1839,13 @@ pub trait Bridge: Send + Sync + 'static {
         ))
     }
 
+    /// Learn what the platform says `upstream_model` is, before the
+    /// synchronous decisions keyed on it ([`Bridge::serves_anthropic_messages`],
+    /// [`Bridge::reads_cache_markers`]) are asked: an id that names no model
+    /// itself, such as a Bedrock application inference profile ARN. A
+    /// bridge whose ids always name their model keeps the default no-op.
+    async fn prepare_model(&self, _provider_key: &ProviderKey, _upstream_model: &str) {}
+
     /// Whether `upstream_model` is a Claude model this platform serves on
     /// its own Anthropic Messages routes, so `/v1/messages` reaches it
     /// through [`Bridge::anthropic_messages`] rather than the chat
@@ -1834,6 +1877,42 @@ pub trait Bridge: Send + Sync + 'static {
     ) -> Result<serde_json::Value, BridgeError> {
         Err(BridgeError::UnsupportedCapability(
             BridgeCapability::AnthropicMessages,
+        ))
+    }
+
+    /// The input tokens of a chat request, counted by the platform's own
+    /// token-counting API over the request [`Bridge::chat_cow`] would send
+    /// it. For a platform's Claude models the count goes through
+    /// [`Bridge::anthropic_count_tokens`] instead.
+    async fn count_chat_tokens(
+        &self,
+        _req: std::borrow::Cow<'_, ChatFormat>,
+        _ctx: &BridgeContext,
+    ) -> Result<u64, BridgeError> {
+        Err(BridgeError::UnsupportedCapability(
+            BridgeCapability::TokenCounting,
+        ))
+    }
+
+    /// Whether `upstream_model` is a Gemini model this platform serves on
+    /// its own `generateContent` routes, so the Gemini ingress forwards the
+    /// caller's body there through [`Bridge::gemini_generate_content_route`]
+    /// rather than the chat translation.
+    fn serves_gemini_generate_content(&self, _upstream_model: &str) -> bool {
+        false
+    }
+
+    /// The platform's own Gemini URL for `action` on this attempt's model and
+    /// the headers it takes: credentials, content type, request id and the provider key's
+    /// header overrides. The caller sends the Gemini body and reads the
+    /// Gemini answer.
+    async fn gemini_generate_content_route(
+        &self,
+        _ctx: &BridgeContext,
+        _action: GeminiAction,
+    ) -> Result<(crate::url_cache::EndpointUrl, HeaderMap), BridgeError> {
+        Err(BridgeError::UnsupportedCapability(
+            BridgeCapability::GeminiGenerateContent,
         ))
     }
 }

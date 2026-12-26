@@ -81,6 +81,8 @@ async function startEmbeddingMock(): Promise<EmbeddingMock> {
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -144,6 +146,8 @@ async function startChatMock(content: string, failing = false): Promise<ChatMock
       res.end("data: [DONE]\n\n");
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   mock.baseUrl = `http://127.0.0.1:${port}`;
@@ -231,7 +235,7 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       allowed_cidrs: ["10.0.0.0/8"],
     });
 
-    // Anthropic targets for count_tokens, which only Anthropic upstreams serve.
+    // Anthropic targets, which count for themselves.
     const anthropicTarget = async (name: string, inputTokens: number | "fail") => {
       const mock = await startOpenAiUpstream(
         inputTokens === "fail"
@@ -303,6 +307,7 @@ describe("semantic routing on every protocol, with model-group targets", () => {
     await router("sp-limited-router", "sp-limited-group", "sp-default");
     await router("ct-router", "ct-legal", "ct-default");
     await router("ct-group-router", "ct-legal-group", "ct-default");
+    await router("ct-direct-router", "sp-member-up", "ct-default");
     await router("sp-capped-router", "sp-capped-group", "sp-default");
     await router("sp-full-router", "sp-full-group", "sp-default");
     // An embedding model that does not exist: every decision fails, and
@@ -580,6 +585,17 @@ describe("semantic routing on every protocol, with model-group targets", () => {
       expect(r.json).toEqual({ input_tokens: 33 });
       expect(r.route).toBe("legal");
       expect(anthropicMocks["ct-member-down"]!.receivedRequests.length).toBe(down + 1);
+    });
+
+    test("/v1/messages/count_tokens counts for the route's target when no upstream counts for it", async (ctx) => {
+      if (!ready()) return ctx.skip();
+      const chatHits = chatMocks["sp-member-up"]!.hits;
+      const r = await countTokens("ct-direct-router", [{ role: "user", content: LEGAL_ASK }]);
+      expect(r.status, r.text).toBe(200);
+      expect(r.route).toBe("legal");
+      // The default would have answered 22.
+      expect((r.json as { input_tokens: number }).input_tokens).toBeLessThan(22);
+      expect(chatMocks["sp-member-up"]!.hits).toBe(chatHits);
     });
 
     test("a failure target that is a group fails over inside the group", async (ctx) => {

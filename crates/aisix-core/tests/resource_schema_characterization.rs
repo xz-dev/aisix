@@ -491,17 +491,7 @@ fn provider_key_corpus() {
             (
                 "response full",
                 true,
-                json!({"display_name": "x", "api_key": "k", "response": {"stream_done_marker": "none", "content_list_to_string": false, "error_envelope": "openai", "reasoning_field": "delta.reasoning_content"}}),
-            ),
-            (
-                "response bad stream_done_marker",
-                false,
-                json!({"display_name": "x", "api_key": "k", "response": {"stream_done_marker": "maybe"}}),
-            ),
-            (
-                "response stream_done_marker case-sensitive",
-                false,
-                json!({"display_name": "x", "api_key": "k", "response": {"stream_done_marker": "Required"}}),
+                json!({"display_name": "x", "api_key": "k", "response": {"content_list_to_string": false, "reasoning_field": "delta.reasoning_content"}}),
             ),
             (
                 "response typo field",
@@ -1641,6 +1631,11 @@ const UNKNOWN_FIELD_TOLERANCE: &[Probe] = &[
         resource: "usage_accounting",
         pointer: "",
         document: || json!({"exclude_estimated_usage": true}),
+    },
+    Probe {
+        resource: "id_signing_key",
+        pointer: "",
+        document: || json!({"secret": "0123456789abcdef0123456789abcdef"}),
     },
 ];
 

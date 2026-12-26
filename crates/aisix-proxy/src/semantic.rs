@@ -367,10 +367,13 @@ pub(crate) async fn resolve(
                         None,
                         true,
                     )?;
-                    state.session_pins.touch(key, hit, *ttl).await;
+                    if session.updates_pins {
+                        state.session_pins.touch(key, hit, *ttl).await;
+                    }
                     return Ok(dispatch);
                 }
-                None => state.session_pins.discard(key, &hit).await,
+                None if session.updates_pins => state.session_pins.discard(key, &hit).await,
+                None => {}
             }
         }
     }
@@ -462,7 +465,7 @@ pub(crate) async fn resolve(
             )?;
             match (&affinity, &dispatch.route) {
                 (Some((key, ttl)), Some(route_name))
-                    if session.create_pins && !is_side_request(routing.headers, prompt) =>
+                    if session.updates_pins && !is_side_request(routing.headers, prompt) =>
                 {
                     let target_id = snapshot
                         .models
@@ -521,9 +524,10 @@ pub(crate) async fn resolve(
 pub(crate) struct SessionRequest<'a> {
     /// The body's `metadata` object, where a client may name its session.
     pub metadata: Option<&'a serde_json::Value>,
-    /// Whether a matched route pins the session. Off for requests that only
-    /// measure (`count_tokens`): they follow a pin but never set one.
-    pub create_pins: bool,
+    /// Whether the request may set, extend or drop the session's pin. Off
+    /// for requests that only count tokens: they follow a pin and leave it
+    /// as it is.
+    pub updates_pins: bool,
 }
 
 /// Phrases of the prompts agent clients send beside a session's main loop
@@ -1441,7 +1445,7 @@ fn select_eligible(
             if let Ok(candidate) = candidate_for_target(snapshot, default.alias) {
                 candidates.push((candidate, true));
             }
-        } else if let Some(admits) = routing.gemini_target {
+        } else if let Some(crate::routing::TargetFilter::Gemini(admits)) = routing.target_filter {
             // An ACL-denied default may still affect Gemini's compatibility
             // with a Chat cache entry keyed on the router alias.
             if let Some(entry) = snapshot
@@ -1468,13 +1472,13 @@ fn select_eligible(
     if candidates.is_empty() {
         return Err(ProxyError::ModelIpRestricted(router.display_name.clone()));
     }
-    if let Some(admits) = routing.gemini_target {
+    if let Some(filter) = routing.target_filter {
         candidates.retain(|(candidate, _)| match candidate {
-            Candidate::Direct(entry) => admits(&entry.value),
+            Candidate::Direct(entry) => filter.admits(snapshot, &entry.value),
             Candidate::Group(_) => true,
         });
         if candidates.is_empty() {
-            return Err(crate::gemini::unsupported_target());
+            return Err(filter.unavailable());
         }
     }
     // A candidate on a provider key whose budget is exhausted is excluded

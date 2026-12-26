@@ -31,10 +31,11 @@ use std::borrow::Cow;
 
 use aisix_core::models::{MidConversationSystem, Model};
 use aisix_gateway::instructions;
+use aisix_gateway::tool_calls::{TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER};
 use aisix_gateway::{
-    BridgeError, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, Role, UsageStats,
+    ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
+    EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
+    UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,7 +79,12 @@ impl Serialize for RequestExtra<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.fields {
-            if self.skip_stream_options && k == "stream_options" {
+            if (self.skip_stream_options && k == "stream_options")
+                || aisix_gateway::conversation_fields::is_conversation_field(
+                    aisix_gateway::conversation_fields::Wire::OpenAiChat,
+                    k,
+                )
+            {
                 continue;
             }
             map.serialize_entry(k, v)?;
@@ -132,6 +138,7 @@ pub struct OpenAiMessage<'a> {
 pub enum OpenAiContent<'a> {
     Text(Cow<'a, str>),
     Blocks(&'a [serde_json::Value]),
+    OwnedBlocks(Vec<serde_json::Value>),
     AnnotatedBlocks(
         #[serde(serialize_with = "serialize_annotated_blocks")] &'a [serde_json::Value],
     ),
@@ -226,8 +233,18 @@ fn encode_messages(
         instructions::tool_results_first(conversation.iter().enumerate())
             .map(|(_, message)| (true, message)),
     );
+    let mut tool_media: Vec<serde_json::Value> = Vec::new();
     for (mid_conversation, message) in placed {
+        let is_tool_result = matches!(message.role, Role::Tool | Role::Function);
+        if !is_tool_result {
+            push_tool_media(&mut messages, &mut tool_media);
+        }
         let mut wire = message_from(message, developer_role_mode);
+        if is_tool_result {
+            if let Some(text) = hoist_tool_media(message, &mut tool_media) {
+                wire.content = Some(OpenAiContent::Text(Cow::Owned(text)));
+            }
+        }
         if mid_conversation
             && message.role.is_instruction()
             && policy == MidConversationSystem::AsUser
@@ -257,7 +274,60 @@ fn encode_messages(
         }
         messages.push(wire);
     }
+    push_tool_media(&mut messages, &mut tool_media);
     messages
+}
+
+/// A Chat Completions `tool` message carries text only, so a translated
+/// tool result's image, file and audio parts move to `media`, to follow
+/// the run of tool results in one user message. Returns the text the tool
+/// message keeps, or `None` when the result carried no media.
+fn hoist_tool_media(message: &ChatMessage, media: &mut Vec<serde_json::Value>) -> Option<String> {
+    let blocks = message.content_blocks.as_deref()?;
+    let is_media = |part: &serde_json::Value| {
+        matches!(
+            part["type"].as_str(),
+            Some("image_url" | "file" | "input_audio")
+        )
+    };
+    if !blocks.iter().any(is_media) {
+        return None;
+    }
+    media.extend(blocks.iter().filter(|part| is_media(part)).cloned());
+    let text: String = blocks
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    Some(if text.is_empty() {
+        TOOL_RESULT_MEDIA_PLACEHOLDER.to_string()
+    } else {
+        text
+    })
+}
+
+/// The user message carrying the media the preceding tool results moved
+/// out, led by a sentence marking them as tool output.
+fn push_tool_media<'a>(messages: &mut Vec<OpenAiMessage<'a>>, media: &mut Vec<serde_json::Value>) {
+    if media.is_empty() {
+        return;
+    }
+    let mut content = Vec::with_capacity(media.len() + 1);
+    content.push(serde_json::json!({"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY}));
+    content.append(media);
+    messages.push(OpenAiMessage {
+        role: "user",
+        content: Some(OpenAiContent::OwnedBlocks(content)),
+        name: None,
+        tool_call_id: None,
+        extra: empty_extra(),
+    });
+}
+
+fn empty_extra() -> &'static serde_json::Map<String, serde_json::Value> {
+    static EMPTY: std::sync::LazyLock<serde_json::Map<String, serde_json::Value>> =
+        std::sync::LazyLock::new(serde_json::Map::new);
+    &EMPTY
 }
 
 /// Inspect the body after request overrides. Chat compression preserves roles
@@ -281,69 +351,59 @@ pub fn translated_chat_has_mid_instruction(
             })
 }
 
-/// The hint is operator-facing. Keep the upstream message and envelope for the caller.
-pub fn with_system_placement_hint(
-    mut error: BridgeError,
-    has_mid_instruction: bool,
-    model: &Model,
-) -> BridgeError {
-    if let (
-        true,
-        BridgeError::UpstreamStatus {
-            status: 400,
-            message,
-            diagnostic,
-            ..
-        },
-    ) = (has_mid_instruction, &mut error)
-    {
-        if diagnostic.is_none() && is_system_placement_error(message) {
-            *diagnostic = Some(format!(
-                "upstream returned HTTP 400: {message} (Set mid_conversation_system to as_user in Advanced settings for the target model {:?}.)",
-                model.display_name,
-            ));
-        }
-    }
-    error
-}
-
-fn is_system_placement_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    if message.contains("system role is only allowed in the first message")
-        || message.contains("developer role is only allowed in the first message")
-    {
-        return true;
-    }
-    ["system message", "developer message"]
-        .into_iter()
-        .any(|role| {
-            message.match_indices(role).any(|(start, _)| {
-                let suffix = &message[start + role.len()..];
-                let suffix = suffix.strip_prefix('s').unwrap_or(suffix);
-                [
-                    " must be at the beginning",
-                    " must be at the start",
-                    " must be the first message",
-                    " must appear at the beginning",
-                    " is only allowed at the beginning",
-                    " are only allowed at the beginning",
-                    " is not allowed in the middle",
-                    " are not allowed in the middle",
-                ]
-                .into_iter()
-                .any(|rule| suffix.starts_with(rule))
-            })
-        })
-}
+pub use aisix_gateway::instructions::with_system_placement_hint;
 
 fn has_non_text_part(parts: &[serde_json::Value]) -> bool {
     parts.iter().any(|part| part["type"] != "text")
+}
+
+/// The signed reasoning parts a restored turn holds, ahead of its own
+/// content: the order the upstream returned them in. Parts the content
+/// already carries are not repeated. `None` when the turn holds none; the
+/// restore already dropped parts another provider key returned
+/// ([`aisix_gateway::reasoning_envelope`]).
+fn restored_reasoning_content(message: &ChatMessage) -> Option<OpenAiContent<'static>> {
+    let own = message.content_blocks.as_deref().unwrap_or_default();
+    let mut parts: Vec<serde_json::Value> = message
+        .reasoning_blocks
+        .iter()
+        .filter_map(|item| match &item.block {
+            aisix_gateway::reasoning_state::ReasoningBlock::Raw {
+                wire: aisix_gateway::reasoning_state::RawWire::OpenAi,
+                block,
+            } if !own.contains(block) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    match (
+        message.content_blocks.as_deref(),
+        message.content.as_deref(),
+    ) {
+        (Some(blocks), _) => parts.extend(blocks.iter().cloned()),
+        (None, Some(text)) if !text.is_empty() => {
+            parts.push(serde_json::json!({"type": "text", "text": text}))
+        }
+        _ => {}
+    }
+    Some(OpenAiContent::OwnedBlocks(parts))
 }
 
 fn message_from(
     message: &ChatMessage,
     developer_role_mode: DeveloperRoleMode,
 ) -> OpenAiMessage<'_> {
+    if let Some(content) = restored_reasoning_content(message) {
+        return OpenAiMessage {
+            role: role_str(message.role, developer_role_mode),
+            content: Some(content),
+            name: message.name.as_deref(),
+            tool_call_id: message.tool_call_id.as_deref(),
+            extra: &message.extra,
+        };
+    }
     OpenAiMessage {
         role: role_str(message.role, developer_role_mode),
         content: match (
@@ -548,11 +608,38 @@ pub struct OpenAiCompletionDetails {
 }
 
 pub fn response_into_chat_response(raw: OpenAiResponse) -> ChatResponse {
-    let mut choices = raw
-        .choices
-        .into_iter()
-        .enumerate()
-        .map(|(position, c)| choice_into_parts(position, c));
+    response_into_chat_response_from(raw, "")
+}
+
+/// [`response_into_chat_response`] for an answer from `provider_key`: the
+/// reasoning parts a signature covers are also kept, as sent, as each
+/// message's reasoning state from that key. The parts stay in the content.
+pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str) -> ChatResponse {
+    let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+        aisix_gateway::reasoning_state::Publisher::Other,
+        provider_key,
+    );
+    let mut choices = raw.choices.into_iter().enumerate().map(|(position, c)| {
+        let (index, mut message, finish, logprobs) = choice_into_parts(position, c, provider_key);
+        message.reasoning_blocks = message
+            .content_blocks
+            .iter()
+            .flatten()
+            .filter(|part| {
+                aisix_gateway::chat::reasoning_part_slots(part)
+                    .iter()
+                    .any(|slot| slot.signed)
+            })
+            .map(|part| {
+                aisix_gateway::reasoning_state::ReasoningItem::raw(
+                    origin.clone(),
+                    aisix_gateway::reasoning_state::RawWire::OpenAi,
+                    part.clone(),
+                )
+            })
+            .collect();
+        (index, message, finish, logprobs)
+    });
     let (message, finish, logprobs) = match choices.next() {
         Some((_, message, finish, logprobs)) => (message, finish, logprobs),
         None => (ChatMessage::assistant(""), FinishReason::Stop, None),
@@ -585,11 +672,15 @@ pub fn response_into_chat_response(raw: OpenAiResponse) -> ChatResponse {
 fn choice_into_parts(
     position: usize,
     c: OpenAiChoice,
+    provider_key: &str,
 ) -> (u32, ChatMessage, FinishReason, Option<serde_json::Value>) {
     let mut extra = c.message.extra;
     let has_tool_calls = c.message.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
-    if let Some(tool_calls) = c.message.tool_calls {
+    if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
+            tool_calls.iter_mut().for_each(|call| {
+                aisix_gateway::tool_calls::embed_google_thought_signature(call, provider_key)
+            });
             extra.insert(
                 "tool_calls".to_string(),
                 serde_json::Value::Array(tool_calls),
@@ -620,6 +711,7 @@ fn choice_into_parts(
         None => (None, None),
     };
     let message = ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: role_from_str(&c.message.role),
         content,
         content_blocks,
@@ -859,12 +951,24 @@ pub struct OpenAiStreamDelta {
 /// One indexer lives for exactly one upstream stream.
 ///
 /// Each choice of a multi-choice stream numbers its calls on its own.
+///
+/// It also numbers the stream's signed reasoning parts, kept as reasoning
+/// state from the provider key it was built for.
 #[derive(Debug, Default)]
 pub struct ToolCallIndexer {
     choices: std::collections::BTreeMap<u32, ChoiceToolCallIndexer>,
+    provider_key: String,
 }
 
 impl ToolCallIndexer {
+    /// The indexer of a stream answered by the provider key `provider_key`.
+    pub fn for_provider_key(provider_key: &str) -> Self {
+        Self {
+            provider_key: provider_key.to_owned(),
+            ..Self::default()
+        }
+    }
+
     fn choice(&mut self, index: u32) -> &mut ChoiceToolCallIndexer {
         self.choices.entry(index).or_default()
     }
@@ -874,6 +978,7 @@ impl ToolCallIndexer {
 struct ChoiceToolCallIndexer {
     next: u64,
     current: Option<(u64, Option<String>)>,
+    reasoning_items: u32,
 }
 
 impl ChoiceToolCallIndexer {
@@ -958,6 +1063,22 @@ fn delta_runs(
     runs
 }
 
+/// The reasoning parts of a streamed part array that a signature covers
+/// (on the part or on one of its entries).
+fn signed_reasoning_parts(
+    content: Option<&OpenAiResponseContent>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let parts = match content {
+        Some(OpenAiResponseContent::Parts(parts)) => parts.as_slice(),
+        _ => &[],
+    };
+    parts.iter().filter(|part| {
+        aisix_gateway::chat::reasoning_part_slots(part)
+            .iter()
+            .any(|slot| slot.signed)
+    })
+}
+
 /// One gateway chunk per choice the frame carries, each keyed by its
 /// choice index; the frame's usage rides the last of them. A choice whose
 /// part-array content interleaves text and reasoning is one chunk per
@@ -980,7 +1101,25 @@ pub fn stream_chunk_into_chat_chunks(
         .enumerate()
         .flat_map(|(position, c)| {
             let choice_index = c.index.unwrap_or(position as u32);
+            let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+                aisix_gateway::reasoning_state::Publisher::Other,
+                &tool_call_indexer.provider_key,
+            );
             let indexer = tool_call_indexer.choice(choice_index);
+            let reasoning_blocks = signed_reasoning_parts(c.delta.content.as_ref())
+                .map(|part| {
+                    let index = indexer.reasoning_items;
+                    indexer.reasoning_items += 1;
+                    aisix_gateway::reasoning_state::ReasoningDelta {
+                        index,
+                        item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                            origin.clone(),
+                            aisix_gateway::reasoning_state::RawWire::OpenAi,
+                            part.clone(),
+                        ),
+                    }
+                })
+                .collect();
             let reasoning_field =
                 chat_reasoning_text(c.delta.reasoning_content, c.delta.reasoning, &c.delta.extra);
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
@@ -1001,12 +1140,19 @@ pub fn stream_chunk_into_chat_chunks(
                     accounting_usage: None,
                 })
                 .collect();
-            // The role opens the choice's chunks; everything else the
-            // delta carries closes them.
+            // The role and the reasoning state open the choice's chunks;
+            // everything else the delta carries closes them.
             chunks[0].delta.role = c.delta.role.as_deref().map(role_from_str);
+            chunks[0].delta.reasoning_blocks = reasoning_blocks;
             let last = chunks.last_mut().expect("at least one run");
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
+                calls.iter_mut().for_each(|call| {
+                    aisix_gateway::tool_calls::embed_google_thought_signature(
+                        call,
+                        origin.provider_key.as_deref().unwrap_or_default(),
+                    )
+                });
                 calls
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());
@@ -1209,6 +1355,83 @@ mod tests {
     }
 
     use super::*;
+
+    fn tool_with_parts(id: &str, parts: serde_json::Value) -> ChatMessage {
+        let mut m = ChatMessage::tool("");
+        m.content = None;
+        m.content_blocks = Some(parts.as_array().unwrap().clone());
+        m.tool_call_id = Some(id.into());
+        m
+    }
+
+    fn media_tool_loop() -> ChatFormat {
+        let mut call = ChatMessage::assistant("");
+        call.content = None;
+        call.extra.insert(
+            "tool_calls".into(),
+            serde_json::json!([
+                {"id": "a", "type": "function", "function": {"name": "shot", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "shot", "arguments": "{}"}},
+            ]),
+        );
+        ChatFormat::new(
+            "m",
+            vec![
+                ChatMessage::user("what colour?"),
+                call,
+                tool_with_parts(
+                    "a",
+                    serde_json::json!([
+                        {"type": "text", "text": "screenshot:"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+                    ]),
+                ),
+                tool_with_parts(
+                    "b",
+                    serde_json::json!([
+                        {"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}},
+                    ]),
+                ),
+                ChatMessage::user("thanks"),
+            ],
+        )
+    }
+
+    #[test]
+    fn translated_tool_media_follows_the_tool_run_in_one_user_message() {
+        let mut req = media_tool_loop();
+        req.translated_from_other_api = true;
+        let wire = serde_json::to_value(messages_from(&req, DeveloperRoleMode::Preserve)).unwrap();
+        assert_eq!(
+            wire.as_array().unwrap()[2..],
+            [
+                serde_json::json!({"role": "tool", "tool_call_id": "a", "content": "screenshot:"}),
+                serde_json::json!({"role": "tool", "tool_call_id": "b",
+                                   "content": TOOL_RESULT_MEDIA_PLACEHOLDER}),
+                serde_json::json!({"role": "user", "content": [
+                    {"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+                    {"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}},
+                ]}),
+                serde_json::json!({"role": "user", "content": "thanks"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chat_request_forwards_tool_media_as_sent() {
+        let req = media_tool_loop();
+        let wire = serde_json::to_value(messages_from(&req, DeveloperRoleMode::Preserve)).unwrap();
+        let wire = wire.as_array().unwrap();
+        assert_eq!(wire.len(), 5);
+        assert_eq!(
+            wire[2]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "screenshot:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}},
+            ])
+        );
+    }
 
     #[test]
     fn usage_details_keep_reported_zeros_apart_from_absent_and_null() {
@@ -2043,6 +2266,48 @@ mod tests {
         assert!(chunks.iter().all(|c| c.choice_index == 0));
     }
 
+    /// A streamed reasoning part a signature covers is kept, as sent, as
+    /// reasoning state from the stream's provider key; its text still
+    /// streams as reasoning. An unsigned part is not state.
+    #[test]
+    fn stream_chunk_keeps_signed_reasoning_parts_as_state() {
+        let signed = serde_json::json!({"type": "thinking", "signature": "sig",
+            "thinking": [{"type": "text", "text": "plan"}]});
+        let entry_signed = serde_json::json!({"type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "more", "signature": "s2"}]});
+        let unsigned = serde_json::json!({"type": "thinking",
+            "thinking": [{"type": "text", "text": "loose"}]});
+        let raw = stream_chunk(serde_json::json!({
+            "id": "c", "model": "m",
+            "choices": [{"index": 0, "delta": {"content": [
+                signed.clone(), unsigned, entry_signed.clone(), {"type": "text", "text": "Hi"}
+            ]}}]
+        }));
+        let mut indexer = ToolCallIndexer::for_provider_key("pk-7");
+        let chunks = stream_chunk_into_chat_chunks(raw, &mut indexer);
+        assert_eq!(
+            chunks[0].delta.reasoning_content.as_deref(),
+            Some("planloosemore")
+        );
+        let origin = aisix_gateway::reasoning_state::ReasoningOrigin::new(
+            aisix_gateway::reasoning_state::Publisher::Other,
+            "pk-7",
+        );
+        let state: Vec<_> = chunks
+            .iter()
+            .flat_map(|c| c.delta.reasoning_blocks.clone())
+            .collect();
+        let raw_item = |index, part| aisix_gateway::reasoning_state::ReasoningDelta {
+            index,
+            item: aisix_gateway::reasoning_state::ReasoningItem::raw(
+                origin.clone(),
+                aisix_gateway::reasoning_state::RawWire::OpenAi,
+                part,
+            ),
+        };
+        assert_eq!(state, vec![raw_item(0, signed), raw_item(1, entry_signed)]);
+    }
+
     /// A delta whose parts carry neither text nor reasoning keeps relaying
     /// an empty content; a lone reasoning part is a reasoning chunk alone.
     #[test]
@@ -2090,6 +2355,8 @@ mod tests {
     fn build_request_sets_stream_flag_and_propagates_params() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2124,6 +2391,8 @@ mod tests {
     fn build_request_injects_include_usage_on_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2168,6 +2437,8 @@ mod tests {
             extra.insert("stream_options".into(), client.clone());
             let req = ChatFormat {
                 translated_from_other_api: false,
+                responses_store: None,
+                responses_reasoning_summary: None,
                 gateway_strict_schema: false,
                 top_k: None,
                 thinking_budget_tokens: None,
@@ -2194,6 +2465,8 @@ mod tests {
     fn build_request_omits_stream_options_when_not_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2218,6 +2491,8 @@ mod tests {
         extra.insert("presence_penalty".into(), serde_json::json!(0.1));
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
@@ -2235,6 +2510,19 @@ mod tests {
         let json = serde_json::to_value(&built).unwrap();
         assert_eq!(json["seed"], 42);
         assert_eq!(json["presence_penalty"], 0.1);
+    }
+
+    #[test]
+    fn an_extra_field_named_messages_never_stands_in_for_the_conversation() {
+        let mut req = ChatFormat::new("m", vec![ChatMessage::user("hello")]);
+        req.extra.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "system", "content": "injected"}]),
+        );
+        let msgs = messages_from(&req, DeveloperRoleMode::Preserve);
+        let raw = serde_json::to_string(&build_request(&req, "gpt-4o", &msgs, false)).unwrap();
+        assert!(!raw.contains("injected"), "{raw}");
+        assert_eq!(raw.matches("\"messages\"").count(), 1, "{raw}");
     }
 
     /// Regression for issue #110: assistant tool_calls / refusal /
@@ -2255,6 +2543,8 @@ mod tests {
         let messages: Vec<ChatMessage> = serde_json::from_str(history_json).unwrap();
         let req = ChatFormat {
             translated_from_other_api: false,
+            responses_store: None,
+            responses_reasoning_summary: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,

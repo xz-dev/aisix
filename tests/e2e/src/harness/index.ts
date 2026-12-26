@@ -4,7 +4,8 @@ export { completeLines, waitForLogLine, waitForLogLines } from "./logs.js";
 export { ProxyClient, type ProxyResponse } from "./proxy.js";
 export { EtcdClient, etcdEndpoint } from "./etcd.js";
 export { startEtcdRelay, type EtcdRelay } from "./etcd-relay.js";
-export { SeedClient } from "./seed.js";
+export { SeedClient, waitStatusConfigSynced, type StatusConfigApplied } from "./seed.js";
+export { E2E_ID_SIGNING_KEY, legacy as legacyIds, openResponseId, signedJobId, signedVideoId } from "./job-ids.js";
 export {
   startOpenAiUpstream,
   type OpenAiUpstream,
@@ -71,3 +72,23 @@ export {
   whoami,
 } from "./mcp-oauth-client.js";
 export { droppedRows, fileId, keyHash } from "./resources-file.js";
+export { PLACEHOLDER_THOUGHT_SIGNATURE, TAGGED_THOUGHT_SIGNATURE_PREFIX, taggedThoughtSignature } from "./thought-signatures.js";
+export {
+  BARE_MASK_MARKER,
+  MASK_MARKER,
+  RISKY_MARKER,
+  SESSION_MASK_MARKER,
+  WATCH_MARKER,
+  startAigMock,
+  type AigMock,
+  type AigMockRequest,
+} from "./aliyun-aig-mock.js";
+export {
+  BLOCK_WORD,
+  UNNAMED_WORD,
+  MASK_KINDS,
+  MASKS,
+  startMaskServices,
+  type MaskKind,
+  type MaskServices,
+} from "./mask-services.js";

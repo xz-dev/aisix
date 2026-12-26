@@ -24,8 +24,8 @@
 //! threshold, and the API's own `flagged` is ignored (LiteLLM has no
 //! equivalent knob).
 //!
-//! The cp-api decrypts the envelope-encrypted `api_key` at kine-projection
-//! time so this module only handles plaintext keys. The key is never
+//! The control plane delivers the `api_key` to the gateway decrypted, so
+//! this module only handles plaintext keys. The key is never
 //! logged; block reasons carry category NAMES only, never matched content
 //! (#153).
 //!
@@ -73,7 +73,7 @@ pub struct OpenaiModerationGuardrail {
     row_name: String,
     /// Endpoint with trailing slash stripped.
     endpoint: String,
-    /// Plaintext Bearer key (decrypted by cp-api before kine write).
+    /// Plaintext Bearer key, delivered to the gateway decrypted.
     api_key: String,
     model: String,
     category_thresholds: BTreeMap<String, f64>,
@@ -95,14 +95,12 @@ impl OpenaiModerationGuardrail {
         cfg: &OpenaiModerationConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: cfg
                 .endpoint
@@ -118,7 +116,7 @@ impl OpenaiModerationGuardrail {
             output_fail_open: cfg.output_fail_open,
             timeout: Duration::from_millis(cfg.timeout_ms as u64),
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -382,7 +380,7 @@ impl Guardrail for OpenaiModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(&text, self.fail_open).await
@@ -393,7 +391,7 @@ impl Guardrail for OpenaiModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(&text, self.output_fail_open).await
@@ -442,6 +440,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -528,7 +527,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.category_thresholds.insert("violence".into(), 0.3);
-        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false);
+        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
         match g.check_input(&req("x")).await {
             GuardrailVerdict::Block { reason, .. } => {
                 assert!(reason.contains("violence=0.400"), "reason: {reason}");
@@ -558,7 +557,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.category_thresholds.insert("violence".into(), 0.8);
-        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false);
+        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
         assert_eq!(g.check_input(&req("x")).await, GuardrailVerdict::Allow);
     }
 
@@ -630,7 +629,8 @@ mod tests {
             &cfg(&server.uri()),
             GuardrailHookPoint::Input,
             false,
-        );
+        )
+        .unwrap();
         assert!(!g.runs_on_output());
     }
 

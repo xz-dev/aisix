@@ -19,7 +19,7 @@
 //! - malformed JSON from upstream → `BridgeError::UpstreamDecode`
 //! - elapsed deadline → `BridgeError::Timeout { elapsed_ms }`
 
-use aisix_core::{RequestOverrides, ResponseOverrides, StreamDoneMarker};
+use aisix_core::{RequestOverrides, ResponseOverrides};
 use aisix_gateway::structured_output::close_object_schemas;
 use aisix_gateway::url_cache::{cached_endpoint_url, EndpointUrl};
 use aisix_gateway::{
@@ -39,26 +39,22 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::overrides::{
-    apply_content_list_to_string, apply_default_body_fields, apply_param_constraints,
-    apply_param_renames_tracking, apply_stream_done_marker_policy, extract_reasoning_field,
-    StreamDoneOutcome,
+    apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
+    apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
-use crate::reasoning::{is_reasoning_model, ReasoningFamily};
 use crate::wire::{
     build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_system_policy, response_into_chat_response, stream_chunk_into_chat_chunks,
+    messages_with_system_policy, response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
-/// Whether this dispatch moves a reasoning model's `max_tokens` to
-/// `max_completion_tokens`. Only OpenAI's own API defines the second
-/// field; an OpenAI-compatible platform serving the same model names
-/// (OpenRouter documents only `max_tokens`) gets the field the caller
-/// sent.
-fn renames_token_cap(ctx: &BridgeContext, upstream: &str) -> bool {
+/// Whether this dispatch moves `max_tokens` to `max_completion_tokens`.
+/// Only OpenAI's own API defines the second field; an OpenAI-compatible
+/// platform (OpenRouter documents only `max_tokens`) gets the field the
+/// caller sent.
+fn renames_token_cap(ctx: &BridgeContext) -> bool {
     developer_role_mode(ctx) == DeveloperRoleMode::Preserve
-        && is_reasoning_model(ReasoningFamily::Openai, upstream)
 }
 
 fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
@@ -76,6 +72,26 @@ fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
         DeveloperRoleMode::Preserve
     } else {
         DeveloperRoleMode::MapToSystem
+    }
+}
+
+/// The request with its tool-call thought signatures shaped for the target.
+/// Google's OpenAI-compatible endpoint (a key of the `google` provider)
+/// takes them in `extra_content.google.thought_signature`; every other
+/// target sees base ids only.
+fn with_thought_signatures_for_target<'a>(
+    req: std::borrow::Cow<'a, ChatFormat>,
+    ctx: &BridgeContext,
+) -> std::borrow::Cow<'a, ChatFormat> {
+    if ctx
+        .provider_key
+        .provider
+        .trim()
+        .eq_ignore_ascii_case("google")
+    {
+        aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
+    } else {
+        aisix_gateway::tool_calls::chat_without_thought_signatures(req)
     }
 }
 
@@ -197,6 +213,29 @@ impl OpenAiBridge {
             ));
         }
         Ok(normalize_api_base(&raw))
+    }
+
+    fn chat_url(&self, ctx: &BridgeContext) -> Result<EndpointUrl, BridgeError> {
+        let chat_base = ctx
+            .provider_key
+            .openai_chat_endpoint()
+            .and_then(|endpoint| endpoint.enabled_base());
+        cached_endpoint_url(
+            &ctx.provider_key_id,
+            "openai/chat",
+            &[
+                ctx.provider_key.api_base.as_deref().unwrap_or(""),
+                &ctx.provider_key.provider,
+                chat_base.unwrap_or(""),
+            ],
+            || {
+                let base = match chat_base {
+                    Some(base) => normalize_api_base(base),
+                    None => self.resolve_base(ctx)?,
+                };
+                Ok(format!("{base}/chat/completions"))
+            },
+        )
     }
 }
 
@@ -402,14 +441,14 @@ where
 fn prepare_outbound_body<'a, T: serde::Serialize>(
     typed: &T,
     gateway_strict_schema: bool,
-    reasoning_model: bool,
+    renames_token_cap: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Result<(Value, Option<&'a str>), BridgeError> {
     let mut body = serde_json::to_value(typed)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
-    let messages_field = apply_outbound_overrides(&mut body, reasoning_model, request, response);
+    let messages_field = apply_outbound_overrides(&mut body, renames_token_cap, request, response);
     Ok((body, messages_field))
 }
 
@@ -417,13 +456,13 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
 /// caller already owns as a `Value`.
 fn apply_outbound_overrides<'a>(
     body: &mut Value,
-    reasoning_model: bool,
+    renames_token_cap: bool,
     request: Option<&'a RequestOverrides>,
     response: Option<&ResponseOverrides>,
 ) -> Option<&'a str> {
     // Before `param_renames`, so an operator's explicit rename wins.
-    if reasoning_model {
-        crate::reasoning::apply_reasoning_token_cap(body);
+    if renames_token_cap {
+        crate::reasoning::apply_max_completion_tokens(body);
     }
     let mut messages_field = Some("messages");
     if let Some(r) = request {
@@ -431,17 +470,20 @@ fn apply_outbound_overrides<'a>(
         if let Some(constraints) = &r.param_constraints {
             apply_param_constraints(body, constraints);
         }
-        // A default `max_tokens` fills a cap the caller did not send, so a
-        // reasoning model needs it converted as well; a `max_tokens` already
-        // present here was put back by the operator's own rename and stays.
+        // A default `max_tokens` fills a cap the caller did not send, so it
+        // is converted as well; a `max_tokens` already present here was put
+        // back by the operator's own rename and stays.
         let had_max_tokens = body.get("max_tokens").is_some();
         apply_default_body_fields(body, &r.default_body_fields);
-        if reasoning_model && !had_max_tokens {
-            crate::reasoning::apply_reasoning_token_cap(body);
+        if renames_token_cap && !had_max_tokens {
+            crate::reasoning::apply_default_token_cap(body, &r.param_renames);
         }
     }
     if response.is_some_and(|r| r.content_list_to_string) {
         apply_content_list_to_string(body);
+    }
+    if let Some(r) = request {
+        apply_drop_params(body, &r.drop_params);
     }
     messages_field
 }
@@ -561,26 +603,20 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
+        let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
 
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
+        let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                renames_token_cap(ctx, upstream),
+                renames_token_cap(ctx),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -621,7 +657,10 @@ impl Bridge for OpenAiBridge {
             let parsed: OpenAiResponse =
                 aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
                     .await?;
-            Ok(response_into_chat_response(parsed).with_fallback_service_tier(header_tier))
+            Ok(
+                response_into_chat_response_from(parsed, &ctx.provider_key_id)
+                    .with_fallback_service_tier(header_tier),
+            )
         })
         .await
     }
@@ -828,26 +867,20 @@ impl Bridge for OpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = with_thought_signatures_for_target(req, ctx);
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
+        let (req, charged) = crate::remote_media::inline_remote_media(req, ctx, false).await?;
+        let ctx = &*charged;
 
-        let url = cached_endpoint_url(
-            &ctx.provider_key_id,
-            "openai/chat",
-            &[
-                ctx.provider_key.api_base.as_deref().unwrap_or(""),
-                &ctx.provider_key.provider,
-            ],
-            || Ok(format!("{}/chat/completions", self.resolve_base(ctx)?)),
-        )?;
+        let url = self.chat_url(ctx)?;
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);
             let (outbound, messages_field) = prepare_outbound_body(
                 &typed,
                 req.gateway_strict_schema,
-                renames_token_cap(ctx, upstream),
+                renames_token_cap(ctx),
                 ctx.provider_key.request.as_ref(),
                 ctx.provider_key.response.as_ref(),
             )?;
@@ -894,24 +927,11 @@ impl Bridge for OpenAiBridge {
             .response
             .as_ref()
             .and_then(|r| r.reasoning_field.clone());
-        let done_marker_policy = ctx
-            .provider_key
-            .response
-            .as_ref()
-            .and_then(|r| r.stream_done_marker);
-        let bridge_name = "openai";
-        let request_id_for_log = ctx.request_id.clone();
 
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
-        let stream = build_chunk_stream(
-            byte_stream,
-            reasoning_path,
-            done_marker_policy,
-            bridge_name,
-            request_id_for_log,
-            header_tier,
-        );
+        let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -919,27 +939,20 @@ impl Bridge for OpenAiBridge {
 fn build_chunk_stream<S>(
     byte_stream: S,
     reasoning_path: Option<String>,
-    done_marker_policy: Option<StreamDoneMarker>,
-    bridge_name: &'static str,
-    request_id: String,
     header_tier: Option<aisix_gateway::ServiceTier>,
+    mut tool_call_indexer: ToolCallIndexer,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut tool_call_indexer = ToolCallIndexer::default();
         let mut stream = Box::pin(byte_stream);
-        let mut done_marker_seen = false;
         'outer: while let Some(next) = stream.next().await {
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => {
-                        done_marker_seen = true;
-                        break 'outer;
-                    }
+                    SseEvent::Done => break 'outer,
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
@@ -957,40 +970,13 @@ where
         // tolerates both), so we treat `finish()`-returned Done the
         // same as a feed()-returned Done.
         match decoder.finish().map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
-            Some(SseEvent::Done) => {
-                done_marker_seen = true;
-            }
             Some(SseEvent::Data(payload)) => {
                 let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                 for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                     yield chunk.with_fallback_service_tier(&header_tier);
                 }
             }
-            None => {}
-        }
-        // Issue #302 §5 `response.stream_done_marker` — evaluate the
-        // policy once the stream ends. Violations are logged (operator
-        // diagnostic) but never error the request: the customer's
-        // chunks have already been delivered, and surfacing a wire-
-        // shape violation now would only break a working chat.
-        if let Some(policy) = done_marker_policy {
-            match apply_stream_done_marker_policy(policy, done_marker_seen) {
-                StreamDoneOutcome::Ok => {}
-                StreamDoneOutcome::MissingDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream stream ended without [DONE] marker (policy=Required)"
-                    );
-                }
-                StreamDoneOutcome::UnexpectedDoneMarker => {
-                    tracing::warn!(
-                        bridge = bridge_name,
-                        request_id = %request_id,
-                        "upstream emitted [DONE] marker (policy=None)"
-                    );
-                }
-            }
+            Some(SseEvent::Done) | None => {}
         }
     }
 }
@@ -2357,44 +2343,6 @@ data: [DONE]\n\n";
         );
     }
 
-    /// `stream_done_marker` policy is evaluated but never errors the
-    /// stream — the contract is "log-only" so a working chat is not
-    /// broken by a wire-shape diagnostic. The test asserts that
-    /// (a) the stream completes successfully, and (b) all chunks
-    /// are delivered, even when policy=Required and the upstream
-    /// omitted the `[DONE]` marker.
-    #[tokio::test]
-    async fn chat_stream_done_marker_required_but_missing_does_not_error() {
-        let server = MockServer::builder().start().await;
-        // No `data: [DONE]` line — Required policy will fire a
-        // MissingDoneMarker warning, but the stream must still
-        // complete cleanly.
-        let sse = "\
-data: {\"id\":\"cmpl-s\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse),
-            )
-            .mount(&server)
-            .await;
-
-        let bridge = OpenAiBridge::new();
-        let pk = pk_with_overrides(
-            &server.uri(),
-            r#""response": {"stream_done_marker": "required"}"#,
-        );
-        let ctx = BridgeContext::new("req-1", sample_model(), pk);
-        let mut stream = bridge.chat_stream(&req(), &ctx).await.unwrap();
-        let mut chunks = Vec::new();
-        while let Some(item) = stream.next().await {
-            chunks.push(item.expect("chunk must not error on missing DONE"));
-        }
-        assert_eq!(chunks.len(), 1, "all chunks delivered before policy check");
-    }
-
     /// Negative axis on the parse path: a malformed SSE payload still
     /// surfaces as `UpstreamDecode` after the reasoning-field roundtrip
     /// — the typed↔Value detour must not swallow parse errors.
@@ -2423,19 +2371,11 @@ data: {\"id\":\"cmpl-s\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\
         assert!(matches!(first, Err(BridgeError::UpstreamDecode(_))));
     }
 
-    /// Audit regression: a `data: [DONE]` line without the trailing
-    /// blank line is held in `SseDecoder`'s tail buffer and only
-    /// surfaces via `decoder.finish()`. The bridge must treat that as
-    /// "the marker was seen" — otherwise a policy=Required stream that
-    /// happened to omit the trailing blank line would log a false-
-    /// positive MissingDoneMarker warning. The customer-visible
-    /// behavior we pin here: the chunks are yielded AND the stream
-    /// completes cleanly without a spurious warning being the only
-    /// observable. (We can't easily assert on tracing output without
-    /// adding a dev-dep, so we lock in the next-best contract: chunks
-    /// arrive intact.)
+    /// A `data: [DONE]` line without the trailing blank line is held in
+    /// `SseDecoder`'s tail buffer and only surfaces via `decoder.finish()`;
+    /// the stream must still deliver its chunks and end cleanly.
     #[tokio::test]
-    async fn chat_stream_done_marker_in_decoder_finish_tail_is_counted_as_seen() {
+    async fn chat_stream_done_marker_in_decoder_finish_tail_ends_cleanly() {
         let server = MockServer::builder().start().await;
         // Note: NO trailing `\n\n` after [DONE] — exercises the
         // decoder.finish() flush path rather than feed().
@@ -2453,11 +2393,7 @@ data: [DONE]\n";
             .await;
 
         let bridge = OpenAiBridge::new();
-        let pk = pk_with_overrides(
-            &server.uri(),
-            r#""response": {"stream_done_marker": "required"}"#,
-        );
-        let ctx = BridgeContext::new("req-1", sample_model(), pk);
+        let ctx = sample_ctx(&server.uri());
         let mut stream = bridge.chat_stream(&req(), &ctx).await.unwrap();
         let mut chunks = Vec::new();
         while let Some(item) = stream.next().await {

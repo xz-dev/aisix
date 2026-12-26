@@ -371,7 +371,7 @@ describe("status/config: etcd watch source", () => {
     await etcd.delete(`${app.etcdPrefix}/provider_keys/${leakId}`);
   });
 
-  test("a lazy guardrail build failure degrades status and clears after repair", async (ctx) => {
+  test("a guardrail build failure degrades status and clears after repair", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
       return;
@@ -399,14 +399,13 @@ describe("status/config: etcd watch source", () => {
       return (await proxy.listModels()).status === 200;
     });
 
-    // Index construction is lazy: the first request after the snapshot swap
-    // is what discovers the script the loader deliberately accepted cannot
-    // compile.
+    // The script the loader deliberately accepted cannot compile, so the
+    // guardrail is not in force: traffic is served without it.
     expect(
       (
         await proxy.chat({
           model: "status-model",
-          messages: [{ role: "user", content: "trigger the lazy build" }],
+          messages: [{ role: "user", content: "served without the guardrail" }],
         })
       ).status,
     ).toBe(200);
@@ -452,7 +451,7 @@ describe("status/config: etcd watch source", () => {
       (
         await repairProxy.chat({
           model: "status-model",
-          messages: [{ role: "user", content: "trigger the repaired build" }],
+          messages: [{ role: "user", content: "served with the repaired guardrail" }],
         })
       ).status,
     ).toBe(200);
@@ -597,7 +596,9 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
   // from /status/ready still means the listener is up).
   const deadline = Date.now() + 10_000;
   for (;;) {
-    if (child.exitCode !== null) throw new Error(`aisix exited early code=${child.exitCode}`);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`aisix exited early code=${child.exitCode} signal=${child.signalCode}`);
+    }
     try {
       const res = await fetch(`${metricsUrl}/status/ready`);
       await res.text();
@@ -611,12 +612,13 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
   return {
     metricsUrl,
     async stop() {
-      if (child.exitCode === null) child.kill("SIGTERM");
-      await Promise.race([
-        new Promise<void>((r) => child.once("exit", () => r())),
-        new Promise<void>((r) => setTimeout(r, 3000)),
-      ]);
-      if (child.exitCode === null) child.kill("SIGKILL");
+      const running = () => child.exitCode === null && child.signalCode === null;
+      if (running()) {
+        const exited = new Promise<void>((r) => child.once("exit", () => r()));
+        child.kill("SIGTERM");
+        await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 3000))]);
+      }
+      if (running()) child.kill("SIGKILL");
       await rm(dir, { recursive: true, force: true });
     },
   };

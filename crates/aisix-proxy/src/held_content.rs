@@ -50,7 +50,14 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
-    /// Whether admitting one more held frame would cross either bound.
+    /// The generated content held.
+    pub(crate) fn content(&self) -> usize {
+        self.content
+    }
+
+    /// Whether admitting one more held frame would cross either bound, the
+    /// raw one leaving out `besides_raw` held bytes: frames whose content the
+    /// cap counts in full.
     ///
     /// The relay uses this before decoding an unterminated terminal frame so
     /// the configured raw-buffer cap wins over its otherwise fail-closed
@@ -59,10 +66,12 @@ impl HeldBuffer {
         &self,
         content: usize,
         raw: usize,
+        besides_raw: usize,
         max_buffer_bytes: usize,
     ) -> bool {
         self.content.saturating_add(content) > max_buffer_bytes
-            || self.raw.saturating_add(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+            || self.raw.saturating_sub(besides_raw).saturating_add(raw)
+                > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 
     /// Past either bound: the content cap, or the raw-byte guard derived
@@ -70,6 +79,18 @@ impl HeldBuffer {
     pub(crate) fn exceeds(&self, max_buffer_bytes: usize) -> bool {
         self.content > max_buffer_bytes
             || self.raw > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
+    }
+
+    /// [`Self::exceeds`] leaving out `content` bytes another cap bounds,
+    /// and the `raw` bytes held to carry them.
+    pub(crate) fn exceeds_besides(
+        &self,
+        content: usize,
+        raw: usize,
+        max_buffer_bytes: usize,
+    ) -> bool {
+        self.content.saturating_sub(content) > max_buffer_bytes
+            || self.raw.saturating_sub(raw) > max_buffer_bytes.saturating_mul(RAW_HOLD_FACTOR)
     }
 }
 
@@ -114,42 +135,6 @@ impl HeldBytes {
 impl Drop for HeldBytes {
     fn drop(&mut self) {
         self.clear();
-    }
-}
-
-/// The leading JSON values that fit in `cap` serialized bytes. Once one
-/// does not fit, nothing after it is kept, so the values stay a prefix of
-/// the stream.
-#[derive(Debug, Default)]
-pub(crate) struct BoundedValues {
-    values: Vec<Value>,
-    bytes: usize,
-    full: bool,
-}
-
-impl BoundedValues {
-    pub(crate) fn push(&mut self, v: &Value, cap: usize) {
-        if self.full {
-            return;
-        }
-        let len = json_len(v);
-        if self.bytes.saturating_add(len) > cap {
-            self.full = true;
-            return;
-        }
-        self.bytes += len;
-        self.values.push(v.clone());
-    }
-
-    /// Whether a value was refused for lack of room.
-    pub(crate) fn is_full(&self) -> bool {
-        self.full
-    }
-
-    /// The kept values, or `None` when there are none.
-    pub(crate) fn take(&mut self) -> Option<Vec<Value>> {
-        self.bytes = 0;
-        (!self.values.is_empty()).then(|| std::mem::take(&mut self.values))
     }
 }
 
@@ -963,6 +948,63 @@ pub(crate) fn responses_event(v: &Value) -> usize {
     responses_event_parts(v).held()
 }
 
+/// Transcript text held in a streamed transcription. The text deltas (or a
+/// chat-style chunk stream's `choices[].delta.content`), the diarized
+/// segments and the terminal `transcript.text.done` each carry the whole
+/// transcript, so what is held is the largest of the three.
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptHeld {
+    deltas: usize,
+    segments: usize,
+    done: usize,
+}
+
+impl TranscriptHeld {
+    /// Held content the SSE frames in `frames` add (complete frames; an
+    /// unterminated trailing fragment counts as one more frame).
+    pub(crate) fn observe_frames(&mut self, frames: &[u8]) -> usize {
+        let before = self.held();
+        let mut opaque = 0usize;
+        for payload in crate::redact::sse_frame_payloads(frames) {
+            let p = payload.trim();
+            if p.is_empty() || p == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(p) else {
+                opaque += p.len();
+                continue;
+            };
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map_or(0, str::len);
+            match v.get("type").and_then(Value::as_str) {
+                Some("transcript.text.delta") => self.deltas += text("delta"),
+                Some("transcript.text.segment") => self.segments += text("text"),
+                Some("transcript.text.done") => self.done += text("text"),
+                // A chat-style chunk (`transcription.chunk`): each choice's
+                // `delta.content` is transcript text.
+                _ => {
+                    for c in v
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.deltas += c
+                            .get("delta")
+                            .and_then(|d| d.get("content"))
+                            .and_then(Value::as_str)
+                            .map_or(0, str::len);
+                    }
+                }
+            }
+        }
+        self.held() - before + opaque
+    }
+
+    fn held(&self) -> usize {
+        self.deltas.max(self.segments).max(self.done)
+    }
+}
+
 /// Held content across every SSE frame in `frames` (complete frames; an
 /// unterminated trailing fragment counts as one more frame).
 pub(crate) fn sse_frames(frames: &[u8], per_event: fn(&Value) -> usize) -> usize {
@@ -1003,14 +1045,69 @@ pub(crate) fn responses_sse_held_frames(ledger: &mut ResponsesHeldContent, frame
         .sum()
 }
 
+/// Of `raw` held bytes carrying `args` bytes of tool-call arguments, those
+/// the raw-byte guard leaves out because the arguments are bounded by a cap
+/// of their own: no more than the guard's ratio to the arguments, so padded
+/// framing still counts. Taken over a whole call, so a call streamed in
+/// deltas of a byte or two among longer ones is not refused.
+pub(crate) fn args_raw(raw: usize, args: usize) -> usize {
+    raw.min(args.saturating_mul(RAW_HOLD_FACTOR))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
+    fn a_transcript_counts_once_whichever_carrier_holds_it() {
+        let frame = |v: Value| format!("data: {v}\n\n");
+        let mut segments = TranscriptHeld::default();
+        let held = segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s0", "speaker": "A", "start": 0.0, "end": 1.0, "text": "hello "}))
+                .as_bytes(),
+        ) + segments.observe_frames(
+            frame(json!({"type": "transcript.text.segment", "id": "s1", "speaker": "B", "start": 1.0, "end": 2.0, "text": "world"}))
+                .as_bytes(),
+        );
+        assert_eq!(held, 11, "diarized segments are the transcript");
+        let done = frame(json!({"type": "transcript.text.done", "text": "hello world"}));
+        assert_eq!(
+            segments.observe_frames(done.as_bytes()),
+            0,
+            "done repeats them"
+        );
+
+        let mut deltas = TranscriptHeld::default();
+        let both = [
+            frame(json!({"type": "transcript.text.delta", "delta": "hello world"})),
+            done,
+        ]
+        .concat();
+        assert_eq!(deltas.observe_frames(both.as_bytes()), 11);
+        assert_eq!(
+            deltas.observe_frames(b"data: not json\n\n"),
+            8,
+            "opaque payloads count whole"
+        );
+    }
+
+    #[test]
+    fn a_chat_style_transcript_chunk_counts_its_content() {
+        let mut chunks = TranscriptHeld::default();
+        let frames = concat!(
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+            "data: {\"object\":\"transcription.chunk\",\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(chunks.observe_frames(frames.as_bytes()), 11);
+    }
+
+    #[test]
     fn chat_delta_counts_text_reasoning_and_tool_arguments_only() {
         let delta = ChatDelta {
+            reasoning_blocks: Vec::new(),
             extra: Default::default(),
             role: None,
             content: Some("abc".into()),
@@ -1226,28 +1323,6 @@ mod tests {
         let mut b = HeldBuffer::default();
         b.hold(0, 10 * RAW_HOLD_FACTOR + 1);
         assert!(b.exceeds(10), "content-free bytes past the raw guard");
-    }
-
-    #[test]
-    fn bounded_values_stop_at_their_own_size() {
-        let empty_delta = json!({"index": 0});
-        let len = serde_json::to_string(&empty_delta).unwrap().len();
-        let mut kept = BoundedValues::default();
-        for _ in 0..1_000 {
-            kept.push(&empty_delta, 10 * len);
-        }
-        assert_eq!(kept.take().map(|v| v.len()), Some(10));
-        assert_eq!(kept.take(), None);
-    }
-
-    #[test]
-    fn bounded_values_stay_a_prefix() {
-        let mut kept = BoundedValues::default();
-        // 6 bytes fit, 10 more don't, and the 3 after them would.
-        kept.push(&json!("aaaa"), 10);
-        kept.push(&json!("bbbbbbbb"), 10);
-        kept.push(&json!("c"), 10);
-        assert_eq!(kept.take(), Some(vec![json!("aaaa")]));
     }
 
     #[test]

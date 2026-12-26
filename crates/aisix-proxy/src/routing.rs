@@ -167,8 +167,8 @@ pub(crate) fn caller_visible_routing_error(public_model: &Model, err: ProxyError
 ///
 /// Kept in one place because the endpoint family had already drifted:
 /// `/v1/chat/completions` wrote this line on both its branches while
-/// `/v1/messages`, `/v1/responses` and `/v1/messages/count_tokens`
-/// emitted nothing at all on a failed attempt, at any level.
+/// `/v1/messages`, `/v1/responses` and token counting emitted
+/// nothing at all on a failed attempt, at any level.
 ///
 /// The status list is on the line because the retry/failover decision is
 /// not reconstructable without it. A group configured to fail over on an
@@ -658,7 +658,8 @@ where
             api_key_id: auth.entry.id.as_str(),
             source_ip: &client.source_ip,
             context_origin: None,
-            gemini_target: None,
+            target_filter: None,
+            counting: false,
             budget: Some(&budget_gate),
             checked_ancestor_tags: None,
             client: Some(client),
@@ -1469,6 +1470,50 @@ pub(crate) fn filter_attempt_models(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TargetFilter<'a> {
+    Chat,
+    Messages,
+    Responses { additional_tools: bool },
+    Gemini(&'a (dyn Fn(&Model) -> bool + Sync)),
+}
+
+impl TargetFilter<'_> {
+    pub(crate) fn admits(self, snapshot: &AisixSnapshot, model: &Model) -> bool {
+        use crate::dispatch::{self, ChatUpstream};
+        if let Self::Gemini(admits) = self {
+            return admits(model);
+        }
+        let key = model
+            .provider_key_id
+            .as_deref()
+            .and_then(|id| snapshot.provider_keys.get_by_id(id));
+        let Some(key) =
+            key.filter(|key| dispatch::chat_upstream(&key.value) == ChatUpstream::Unavailable)
+        else {
+            return true;
+        };
+        match self {
+            Self::Messages => dispatch::serves_natively_with(
+                model,
+                Some(&key.value),
+                aisix_core::ApiSurface::Messages,
+            ),
+            Self::Responses { additional_tools } => {
+                dispatch::responses_served_natively_with(model, Some(&key.value), additional_tools)
+            }
+            Self::Chat | Self::Gemini(_) => false,
+        }
+    }
+
+    pub(crate) fn unavailable(self) -> ProxyError {
+        match self {
+            Self::Gemini(_) => crate::gemini::unsupported_target(),
+            _ => ProxyError::ProviderUnavailable,
+        }
+    }
+}
+
 /// Per-request routing inputs threaded into [`resolve_attempt_models`]: the
 /// tags that gate tag/metadata routing, the raw material for the
 /// `consistent_hash` hash key (the inbound headers plus the caller's API key
@@ -1486,14 +1531,19 @@ pub(crate) struct RoutingRequest<'a> {
     pub headers: Option<&'a HeaderMap>,
     pub api_key_id: &'a str,
     pub source_ip: &'a str,
-    /// The target that produced the context a `/v1/responses` follow-up
-    /// carries ([`crate::responses_affinity`]). When set, the targets that
-    /// can read that context are attempted first, ahead of the strategy's
-    /// order. `None` everywhere else.
-    pub context_origin: Option<&'a crate::responses_affinity::Origin>,
-    /// On Gemini requests, only targets that can serve the generation
-    /// protocol participate in balancing and consume a fallback slot.
-    pub gemini_target: Option<&'a (dyn Fn(&Model) -> bool + Sync)>,
+    /// Where the reasoning state a follow-up turn carries came from
+    /// ([`crate::context_pin`]). When set, the targets that can read that
+    /// state are attempted first, ahead of the strategy's order. Keyed on
+    /// each dispatched target (its id and provider key), so only a routing
+    /// group orders by it — addressed directly or picked by a semantic
+    /// router; a direct model, a semantic router's direct-model target and
+    /// an ensemble's members are not reordered.
+    pub context_origin: Option<&'a crate::context_pin::PinOrigin>,
+    /// Only compatible targets participate in balancing and consume fallback slots.
+    pub target_filter: Option<TargetFilter<'a>>,
+    /// The request only counts tokens. It selects as the generation request
+    /// it stands for would, but on balancing state of its own.
+    pub counting: bool,
     /// The request's budget gate. A target whose provider key's budget is
     /// exhausted is not a candidate, and a direct model on one is refused.
     /// `None` only in tests that exercise no budget.
@@ -1593,11 +1643,11 @@ pub(crate) fn resolve_attempt_models(
     req: RoutingRequest<'_>,
 ) -> Result<Vec<AttemptModel>, ProxyError> {
     let Some(routing) = virtual_model.routing.as_ref() else {
-        if req
-            .gemini_target
-            .is_some_and(|admits| !admits(virtual_model))
+        if let Some(filter) = req
+            .target_filter
+            .filter(|f| !f.admits(snapshot, virtual_model))
         {
-            return Err(crate::gemini::unsupported_target());
+            return Err(filter.unavailable());
         }
         if let Some(gate) = req.budget {
             gate.check_model(
@@ -1691,15 +1741,15 @@ pub(crate) fn resolve_attempt_models(
         }
         None => eligible,
     };
-    if let Some(admits) = req.gemini_target {
+    if let Some(filter) = req.target_filter {
         eligible.retain(|t| {
             snapshot
                 .models
                 .get_by_name(&t.model)
-                .is_none_or(|e| admits(&e.value))
+                .is_none_or(|e| filter.admits(snapshot, &e.value))
         });
         if eligible.is_empty() {
-            return Err(crate::gemini::unsupported_target());
+            return Err(filter.unavailable());
         }
     }
     let filtered_routing = Routing {
@@ -1713,7 +1763,14 @@ pub(crate) fn resolve_attempt_models(
     } else {
         String::new()
     };
-    let names = routing_registry.pick_targets(virtual_name, routing, &hash_key);
+    // Clients send counts in bursts beside their real requests. Kept apart,
+    // a count neither advances nor resets the rotation those are balanced by.
+    let balancing_key = if req.counting {
+        std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
+    } else {
+        std::borrow::Cow::Borrowed(virtual_name)
+    };
+    let names = routing_registry.pick_targets(&balancing_key, routing, &hash_key);
     if names.is_empty() {
         return Err(ProxyError::InvalidRequest(
             "routing model has no targets".into(),
@@ -1759,9 +1816,9 @@ pub(crate) fn resolve_attempt_models(
         resolved = pin_context_origin(snapshot, runtime_status, routing, resolved, origin);
         tracing::debug!(
             virtual_model = %virtual_name,
-            origin = %origin.model_id,
+            origin = ?origin,
             first = resolved.first().map(|a| a.model.display_name.as_str()),
-            "responses context affinity reordered routing candidates",
+            "context affinity reordered routing candidates",
         );
     }
     resolved.truncate(routing.max_fallbacks_or_default() + 1);
@@ -1794,7 +1851,7 @@ pub(crate) fn resolve_attempt_models(
 
 /// Put the targets that can read a conversation's context first: the origin
 /// target whenever it is a candidate, then the other targets inside the
-/// [`crate::responses_affinity::Boundary`] in the strategy's order, then the
+/// [`crate::context_pin::PinBoundary`] in the strategy's order, then the
 /// rest. Targets the strategy left out of `resolved` (its
 /// `max_fallbacks` cut) are brought back behind the ones it ordered, since
 /// the pinned order can push those out and the cut is applied again after
@@ -1808,9 +1865,9 @@ fn pin_context_origin(
     runtime_status: &crate::ModelRuntimeStatusTracker,
     routing: &Routing,
     resolved: Vec<AttemptModel>,
-    origin: &crate::responses_affinity::Origin,
+    origin: &crate::context_pin::PinOrigin,
 ) -> Vec<AttemptModel> {
-    let boundary = crate::responses_affinity::Boundary::of(snapshot, origin);
+    let boundary = crate::context_pin::PinBoundary::of(snapshot, origin);
     let mut candidates = resolved;
     for t in &routing.targets {
         let Some(entry) = snapshot.models.get_by_name(&t.model) else {
@@ -2202,7 +2259,7 @@ mod tests {
         strategy: RoutingStrategy,
         targets: &[&str],
         max_fallbacks: Option<u32>,
-        origin: &crate::responses_affinity::Origin,
+        origin: &crate::context_pin::PinOrigin,
     ) -> Vec<String> {
         let mut group: Model = serde_json::from_value(serde_json::json!({
             "display_name": "group",
@@ -2233,6 +2290,42 @@ mod tests {
         .collect()
     }
 
+    fn target(origin: crate::responses_affinity::Origin) -> crate::context_pin::PinOrigin {
+        crate::context_pin::PinOrigin::Target(origin)
+    }
+
+    #[test]
+    fn a_provider_key_origin_puts_its_members_first_in_the_group_order() {
+        let snap = pk_snapshot(&[("c", "pk-2"), ("a", "pk-1"), ("b", "pk-3"), ("a2", "pk-1")]);
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let tag = crate::context_pin::PinOrigin::ProviderKeyTag(
+            aisix_gateway::tool_calls::thought_signature_origin("pk-1").unwrap(),
+        );
+        let order = |origin: &crate::context_pin::PinOrigin| {
+            pinned_order(
+                &snap,
+                &status,
+                RoutingStrategy::Failover,
+                &["c", "a", "b", "a2"],
+                None,
+                origin,
+            )
+        };
+        assert_eq!(order(&tag), ["a", "a2", "c", "b"]);
+        assert_eq!(
+            order(&crate::context_pin::PinOrigin::ProviderKey("pk-1".into())),
+            ["a", "a2", "c", "b"]
+        );
+        // A tag no candidate's key matches pins nothing.
+        let unknown = crate::context_pin::PinOrigin::ProviderKeyTag(
+            aisix_gateway::tool_calls::thought_signature_origin("pk-9").unwrap(),
+        );
+        assert_eq!(order(&unknown), ["c", "a", "b", "a2"]);
+        // A cooling member gives way to its available peer.
+        status.mark_cooldown("id-a", Duration::from_secs(60), "test");
+        assert_eq!(order(&tag), ["a2", "c", "b"]);
+    }
+
     #[test]
     fn context_origin_goes_first_then_its_provider_key_peers() {
         let snap = pk_snapshot(&[("c", "pk-2"), ("a", "pk-1"), ("b", "pk-3"), ("a2", "pk-1")]);
@@ -2244,7 +2337,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "a", "b", "a2"],
                 None,
-                &crate::responses_affinity::Origin::model("id-a2")
+                &target(crate::responses_affinity::Origin::model("id-a2"))
             ),
             ["a2", "a", "c", "b"],
         );
@@ -2256,7 +2349,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "b", "a2"],
                 Some(1),
-                &crate::responses_affinity::Origin::model("id-a")
+                &target(crate::responses_affinity::Origin::model("id-a"))
             ),
             ["a2", "c"],
         );
@@ -2274,10 +2367,10 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["c", "b", "a", "a2"],
                 None,
-                &crate::responses_affinity::Origin {
+                &target(crate::responses_affinity::Origin {
                     model_id: "id-a".into(),
                     key: Some("pk-1".into()),
-                }
+                })
             ),
             ["a", "b", "a2", "c"],
         );
@@ -2296,7 +2389,7 @@ mod tests {
                 RoutingStrategy::Failover,
                 &["a", "a2", "c"],
                 Some(1),
-                &crate::responses_affinity::Origin::model("id-a")
+                &target(crate::responses_affinity::Origin::model("id-a"))
             ),
             ["c"],
         );
@@ -2319,6 +2412,53 @@ mod tests {
             models: table,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn counting_does_not_advance_the_rotation_other_endpoints_balance_by() {
+        let snap = ip_snapshot(&[("a", None), ("b", None), ("c", None)]);
+        let mut group: Model = serde_json::from_value(serde_json::json!({
+            "display_name": "group",
+            "routing": {"strategy": "round_robin", "targets": []},
+        }))
+        .unwrap();
+        group.routing = Some(r(
+            RoutingStrategy::RoundRobin,
+            vec![
+                RoutingTarget::new("a"),
+                RoutingTarget::new("b"),
+                RoutingTarget::new("c"),
+            ],
+            Some(0),
+        ));
+        let registry = RoutingRegistry::new();
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let pricing = LivePricingIndex::new();
+        let resolve = |counting| {
+            resolve_attempt_models(
+                &registry,
+                &status,
+                &pricing,
+                &snap,
+                "group",
+                "g-1",
+                &group,
+                RoutingRequest {
+                    counting,
+                    ..RoutingRequest::default()
+                },
+            )
+            .unwrap()[0]
+                .model
+                .display_name
+                .clone()
+        };
+        let mut firsts = Vec::new();
+        for _ in 0..3 {
+            firsts.push(resolve(false));
+            resolve(true);
+        }
+        assert_eq!(firsts, vec!["a", "b", "c"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  openResponseId,
   metricDelta,
   ProxyClient,
   scrapeMetrics,
@@ -78,10 +79,10 @@ const BLOCKED_PHRASE = "a phrase the upstream never says";
 const AUDIO_ERROR_MESSAGE = "Audio transcription upstream is overloaded";
 const audioFailureStream = (text: string): OpenAiUpstreamOptions => ({
   rawStreamFrames: [
-    `data: ${JSON.stringify({ type: "transcript.text.delta", delta: text })}\r\n\r\n`,
+    // No `transcript.text.done`: an error after it no longer fails the request.
     `data: ${JSON.stringify({
-      type: "transcript.text.done",
-      text,
+      type: "transcript.text.delta",
+      delta: text,
       usage: { type: "tokens", input_tokens: 26, output_tokens: 12, total_tokens: 38 },
     })}\r\n\r\n`,
     `event: error\r\ndata: {"type":"error",\r\ndata: "error":{"code":429,"message":"${AUDIO_ERROR_MESSAGE}"}}\r\n\r\n`,
@@ -532,7 +533,9 @@ describe("an upstream 200 that reports a failure in its body", () => {
       const before = await scrapeMetrics(app.metricsUrl);
       const res = await post(path, { model, input: "hi" });
       expect(res.status).toBe(200);
-      expect(JSON.parse(res.text)).toEqual({
+      const relayed = JSON.parse(res.text);
+      if (route === "native") relayed.id = openResponseId(relayed.id)?.id;
+      expect(relayed).toEqual({
         ...FAILED_RESPONSE,
         model: route === "native" ? model : FAILED_RESPONSE.model,
       });

@@ -20,7 +20,6 @@ use std::time::Duration;
 use aisix_core::McpTokenExchangeProfile;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::error::{McpError, TokenExchangeError, TokenExchangeFailure};
 use crate::token_cache::{token_lifetime, TokenCache};
@@ -111,7 +110,7 @@ fn cache_key(cfg: &TokenExchangeConfig, subject: &str) -> String {
         None => "",
     };
     let scopes = cfg.scopes.join(" ");
-    let mut hasher = Sha256::new();
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for part in [
         subject,
         profile,
@@ -121,10 +120,10 @@ fn cache_key(cfg: &TokenExchangeConfig, subject: &str) -> String {
         scopes.as_str(),
         cfg.server.as_str(),
     ] {
-        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(&(part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    hex::encode(hasher.finalize())
+    hex::encode(hasher.finish())
 }
 
 /// The upstream access token for `subject` under `cfg`, from the cache or
@@ -456,17 +455,11 @@ mod tests {
     use super::test_logs::capture_logs;
     use super::*;
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     #[tokio::test]
     async fn a_failed_exchange_logs_its_cause_and_no_credential() {
         let cfg = TokenExchangeConfig {
             profile: Some(McpTokenExchangeProfile::EntraObo),
-            token_url: refused_url("/token"),
+            token_url: "http://127.0.0.1:1/token".to_string(),
             client_id: "cid".into(),
             client_secret: "obo-secret-LEAK".into(),
             scopes: vec!["api://x/.default".into()],

@@ -20,8 +20,8 @@
 //! auto-split on whitespace boundaries; the first chunk that returns
 //! `attackDetected=true` short-circuits and produces a `Block` verdict.
 //!
-//! The cp-api decrypts the envelope-encrypted `api_key` at kine-projection
-//! time so this module only handles plaintext keys. The key is never logged.
+//! The control plane delivers the `api_key` to the gateway decrypted, so
+//! this module only handles plaintext keys. The key is never logged.
 //!
 //! Behavior matrix (failure modes). The effective `fail_open` is the outer
 //! `Guardrail::fail_open` on the INPUT hook and the independent
@@ -72,7 +72,7 @@ pub struct PromptShieldGuardrail {
     /// Endpoint with trailing slash stripped, e.g.
     /// `https://my-resource.cognitiveservices.azure.com`.
     endpoint: String,
-    /// Plaintext subscription key (decrypted by cp-api before kine write).
+    /// Plaintext subscription key, delivered to the gateway decrypted.
     api_key: String,
     pub(crate) hook_point: GuardrailHookPoint,
     /// Fail-open policy for the INPUT hook (the outer `Guardrail::fail_open`).
@@ -99,14 +99,12 @@ impl PromptShieldGuardrail {
         cfg: &AzureContentSafetyConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Per-call timeout is enforced via tokio::time::timeout in
         // call_api(); the connection layer is the shared one, so a pooled
         // connection expires before a hop in front of the service reaps it.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             // Strip trailing slash so we can always append SHIELD_PATH with
             // a leading slash without getting a double slash.
@@ -117,7 +115,7 @@ impl PromptShieldGuardrail {
             output_fail_open: cfg.output_fail_open,
             timeout: Duration::from_millis(cfg.timeout_ms as u64),
             client: Arc::new(client),
-        }
+        })
     }
 
     /// Check `text` against Prompt Shield, splitting it into ≤10 000-char
@@ -125,6 +123,9 @@ impl PromptShieldGuardrail {
     /// `attackDetected=true`; returns `Allow` when all chunks pass.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
+            if crate::chunk::is_blank(&chunk) {
+                continue;
+            }
             match self.call_api(&chunk).await {
                 Ok(true) => {
                     return GuardrailVerdict::block(format!(
@@ -330,7 +331,7 @@ impl Guardrail for PromptShieldGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.shield(&text, self.fail_open).await
@@ -344,7 +345,7 @@ impl Guardrail for PromptShieldGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // Output hook follows its own fail policy (default fail-closed) so an
@@ -402,6 +403,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -592,7 +594,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.output_fail_open = true;
-        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false);
+        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false).unwrap();
         match g.check_output(&resp("model output")).await {
             GuardrailVerdict::Bypass { reason } => assert_eq!(reason, "azure_cs_5xx"),
             other => panic!("expected Bypass(azure_cs_5xx), got {other:?}"),

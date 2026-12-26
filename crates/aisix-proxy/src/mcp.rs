@@ -594,17 +594,16 @@ async fn dispatch(
         // The argument VALUES, joined — the same shape the output side
         // hands the blob-check kinds, so neither direction feeds them the
         // tool's parameter names or JSON punctuation. A payload with no
-        // string value falls back to the serialized arguments, as the
-        // output side falls back to the serialized result.
+        // string value falls back to its number values, as the output side
+        // does.
         let args_text = args
             .map(|args| {
                 let mut leaves = Vec::new();
                 collect_string_leaves(args, &mut leaves);
                 if leaves.is_empty() {
-                    args.to_string()
-                } else {
-                    leaves.join("\n")
+                    collect_number_leaves(args, &mut leaves);
                 }
+                leaves.join("\n")
             })
             .unwrap_or_default();
         let chat =
@@ -626,7 +625,7 @@ async fn dispatch(
                 verdict
             } else {
                 let (local, hits) =
-                    check_local_json(chain, &bytes, tool_argument_path, args, args, true);
+                    check_local_json(chain, &bytes, tool_argument_path, args, &[], true);
                 monitor_hits.extend(hits);
                 verdict.merged_with(local)
             };
@@ -774,15 +773,26 @@ async fn dispatch(
         _ => bytes,
     };
     // Async segment-moderation pass over the same `params.arguments`
-    // string leaves the sync write-back covers (#1363): every
+    // string leaves the sync write-back covers (#1363), plus the keys and
+    // numbers it judges but never rewrites: every
     // segment-moderating member decides — and masks — through here. The
     // pass reuses the byte-splice walker, so the scan slots and the
     // write-back slots are the same set by construction (no fourth text
     // shape; the aisix#1027 scan/rewrite divergence is not widened).
     let bytes = match &guardrail_chain {
         Some(chain) if aisix_guardrails::Guardrail::moderates_segments(chain) => {
-            match moderate_tool_arguments(chain, &bytes, &mut monitor_hits, &mut redaction_counts)
-                .await
+            let args = peek
+                .as_ref()
+                .and_then(|p| p.params.as_ref())
+                .and_then(|p| p.arguments.as_ref());
+            match moderate_tool_arguments(
+                chain,
+                &bytes,
+                args,
+                &mut monitor_hits,
+                &mut redaction_counts,
+            )
+            .await
             {
                 SegmentPassOutcome::Keep => bytes,
                 SegmentPassOutcome::Rewritten(rewritten) => {
@@ -1292,10 +1302,11 @@ enum SegmentPassOutcome {
     },
 }
 
-/// Segment pass over the request's `params.arguments` string leaves.
+/// Segment pass over the request's `params.arguments` (`args`).
 async fn moderate_tool_arguments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
+    args: Option<&serde_json::Value>,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
 ) -> SegmentPassOutcome {
@@ -1303,6 +1314,8 @@ async fn moderate_tool_arguments(
         chain,
         body,
         tool_argument_path,
+        args,
+        &[],
         true,
         monitor_hits,
         counts_out,
@@ -1311,15 +1324,20 @@ async fn moderate_tool_arguments(
 }
 
 /// Run the chain's segment-moderating members (custom scripts, Bedrock
-/// ANONYMIZE) over the string leaves `pred` selects (#1363): collect
-/// the decoded slots with the same byte-splice walker the write-back
-/// uses, moderate them in ONE chain pass, and splice the positionally
-/// aligned masked texts back. Every byte outside a masked span reaches
-/// the peer verbatim.
+/// ANONYMIZE) over the string leaves `pred` selects (#1363), and after
+/// them the object keys and numbers under `structured` and the `fallback`
+/// text ([`result_fallback_text`]), which a mask cannot rewrite and leaves
+/// as they are: collect the decoded slots with the
+/// same byte-splice walker the write-back uses, moderate them in ONE
+/// chain pass, and splice the positionally aligned masked texts back.
+/// Every byte outside a masked span reaches the peer verbatim.
+#[allow(clippy::too_many_arguments)]
 async fn moderate_selected_segments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
+    structured: Option<&serde_json::Value>,
+    fallback: &[String],
     input: bool,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
@@ -1342,11 +1360,23 @@ async fn moderate_selected_segments(
     // A `tools/call` with `"arguments": {}` has no string leaves, and
     // returning `Keep` here meant a guardrail scoped to the MCP server was
     // never consulted: the tool executed under an unconditional block rule.
-    let mut outcome = if input {
-        aisix_guardrails::Guardrail::moderate_input_segments(chain, &texts).await
-    } else {
-        aisix_guardrails::Guardrail::moderate_output_segments(chain, &texts).await
+    let mark = |role| aisix_guardrails::SegmentMark {
+        signed: false,
+        role,
+        in_latest_turn: true,
     };
+    let mut marks = vec![mark(aisix_guardrails::SegmentRole::Rewritable); texts.len()];
+    let mut seen = std::collections::HashSet::new();
+    let labels = structured.map(json_labels).unwrap_or_default();
+    for label in labels.into_iter().chain(fallback.iter().cloned()) {
+        if seen.insert(label.clone()) {
+            texts.push(label);
+            marks.push(mark(aisix_guardrails::SegmentRole::Unwritable));
+        }
+    }
+    let mut outcome =
+        aisix_guardrails::Guardrail::moderate_marked_segments(chain, &texts, &marks, input, None)
+            .await;
     monitor_hits.append(&mut outcome.monitor_hits);
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
@@ -1407,18 +1437,40 @@ async fn moderate_selected_segments(
     }
 }
 
+/// Every object key and number of `v`: judged, never rewritten.
+fn json_labels(v: &serde_json::Value) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
+            serde_json::Value::Object(map) => {
+                for (key, val) in map {
+                    if !key.is_empty() {
+                        labels.push(key.clone());
+                    }
+                    stack.push(val);
+                }
+            }
+            serde_json::Value::Number(n) => labels.push(n.to_string()),
+            _ => {}
+        }
+    }
+    labels
+}
+
 /// Run the chain's local kinds (keyword, pii) over one direction of a
 /// tool call (#1027): every string leaf `pred` selects — collected by the
 /// byte-splice walker the mask write-back uses, so the judged slots and
 /// the rewritten slots are one set — plus every object key and number
-/// under `structured`, which have no write-back and so block on a mask hit.
-/// A body with none of these is judged whole, scan-only.
+/// under `structured` and `fallback`, the content values of a tool result in
+/// no standard field ([`result_fallback_text`]), which have no write-back.
 fn check_local_json(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
     structured: Option<&serde_json::Value>,
-    whole: Option<&serde_json::Value>,
+    fallback: &[String],
     input: bool,
 ) -> (
     aisix_guardrails::GuardrailVerdict,
@@ -1449,30 +1501,17 @@ fn check_local_json(
         );
     }
     if let Some(v) = structured {
-        let mut stack = vec![v];
-        while let Some(node) = stack.pop() {
-            match node {
-                serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
-                serde_json::Value::Object(map) => {
-                    for (key, val) in map {
-                        if !key.is_empty() {
-                            segments.push(segment(key.clone(), SegmentRole::Label));
-                        }
-                        stack.push(val);
-                    }
-                }
-                serde_json::Value::Number(n) => {
-                    segments.push(segment(n.to_string(), SegmentRole::Label));
-                }
-                _ => {}
-            }
-        }
+        segments.extend(
+            json_labels(v)
+                .into_iter()
+                .map(|text| segment(text, SegmentRole::Unwritable)),
+        );
     }
-    if segments.is_empty() {
-        if let Some(whole) = whole {
-            segments.push(segment(whole.to_string(), SegmentRole::ScanOnly));
-        }
-    }
+    segments.extend(
+        fallback
+            .iter()
+            .map(|text| segment(text.clone(), SegmentRole::Unwritable)),
+    );
     aisix_guardrails::Guardrail::check_local_segments(chain, &segments, input)
 }
 
@@ -1630,10 +1669,15 @@ async fn apply_output_guardrails(
     if let Some(structured) = result.get("structuredContent") {
         collect_string_leaves(structured, &mut scanned);
     }
-    // Fall back to the whole serialized result for non-standard shapes so
-    // nothing escapes inspection.
+    // A non-standard shape is read by its other content values, so nothing
+    // a tool returns outside the standard fields escapes inspection.
+    let fallback = if scanned.is_empty() {
+        result_fallback_text(result)
+    } else {
+        Vec::new()
+    };
     let result_text = if scanned.is_empty() {
-        result.to_string()
+        fallback.join("\n")
     } else {
         scanned.join("\n")
     };
@@ -1663,7 +1707,7 @@ async fn apply_output_guardrails(
                 response_bytes,
                 tool_result_path,
                 result.get("structuredContent"),
-                Some(result),
+                &fallback,
                 false,
             );
             monitor_hits.extend(hits);
@@ -1728,6 +1772,8 @@ async fn apply_output_guardrails(
             chain,
             body_now,
             tool_result_path,
+            result.get("structuredContent"),
+            &fallback,
             false,
             monitor_hits,
             &mut counts,
@@ -1750,6 +1796,88 @@ async fn apply_output_guardrails(
     ToolResultOutcome::Allow(current.map(|bytes| (bytes, counts)))
 }
 
+/// Fields of a tool result that frame its content rather than carry it.
+/// On the result: `_meta` (protocol metadata) and `isError`.
+const RESULT_FRAMING_KEYS: [&str; 2] = ["_meta", "isError"];
+/// On every content block: its `type`, `mimeType`, and the `annotations`
+/// (audience, priority, last-modified) and `_meta` meant for the client.
+const BLOCK_FRAMING_KEYS: [&str; 4] = ["type", "mimeType", "annotations", "_meta"];
+
+/// The framing fields of a content block of MCP type `kind`, beyond
+/// [`BLOCK_FRAMING_KEYS`]: the base64 `data` of media, a link's `uri` and
+/// `name` (which address the resource), `size` and `icons`. A block type
+/// MCP does not define frames nothing else.
+fn block_framing_keys(kind: Option<&str>) -> &'static [&'static str] {
+    match kind {
+        Some("image" | "audio") => &["data"],
+        Some("resource_link") => &["uri", "name", "size", "icons"],
+        _ => &[],
+    }
+}
+
+/// On an embedded `resource`: its `uri` (which addresses it), `mimeType`,
+/// the base64 `blob` of a binary resource (not decoded) and `_meta`.
+const RESOURCE_FRAMING_KEYS: [&str; 4] = ["uri", "mimeType", "blob", "_meta"];
+
+/// The text a guardrail reads for a tool result whose standard fields
+/// (`text`, `description`, `title`, `resource.text`, `structuredContent`)
+/// carry none: every other content string value, or, when there are none,
+/// every number. Framing fields are never read, so a result of images,
+/// audio, binary resources or links alone has no text. A result that is not
+/// an object is read whole by its values.
+fn result_fallback_text(result: &serde_json::Value) -> Vec<String> {
+    let mut values: Vec<&serde_json::Value> = Vec::new();
+    match result.as_object() {
+        None => values.push(result),
+        Some(obj) => {
+            for (key, value) in obj {
+                if RESULT_FRAMING_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
+                let blocks = match (key.as_str(), value) {
+                    ("content", serde_json::Value::Array(blocks)) => blocks,
+                    _ => {
+                        values.push(value);
+                        continue;
+                    }
+                };
+                for block in blocks {
+                    let Some(block) = block.as_object() else {
+                        values.push(block);
+                        continue;
+                    };
+                    let own = block_framing_keys(block.get("type").and_then(|t| t.as_str()));
+                    for (key, value) in block {
+                        let key = key.as_str();
+                        if BLOCK_FRAMING_KEYS.contains(&key) || own.contains(&key) {
+                            continue;
+                        }
+                        match (key, value.as_object()) {
+                            ("resource", Some(resource)) => values.extend(
+                                resource
+                                    .iter()
+                                    .filter(|(k, _)| !RESOURCE_FRAMING_KEYS.contains(&k.as_str()))
+                                    .map(|(_, v)| v),
+                            ),
+                            _ => values.push(value),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for value in &values {
+        collect_string_leaves(value, &mut out);
+    }
+    if out.is_empty() {
+        for value in &values {
+            collect_number_leaves(value, &mut out);
+        }
+    }
+    out
+}
+
 /// Push every non-empty string leaf of `value` — walking objects and arrays —
 /// onto `out`, in document order. Object KEYS are skipped: they are the tool's
 /// declared schema field names rather than its data, so handing them to the
@@ -1757,6 +1885,19 @@ async fn apply_output_guardrails(
 /// decoding the content blocks avoids. (The local kinds judge keys on their
 /// own — see `check_local_json`.) The walk is iterative, so a deeply nested result cannot
 /// recurse the handler's stack.
+/// Every number value under `value`, in order, as written.
+fn collect_number_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Number(n) => out.push(n.to_string()),
+            serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
+            serde_json::Value::Object(map) => stack.extend(map.values().rev()),
+            _ => {}
+        }
+    }
+}
+
 fn collect_string_leaves(value: &serde_json::Value, out: &mut Vec<String>) {
     let mut stack = vec![value];
     while let Some(node) = stack.pop() {
@@ -1981,6 +2122,34 @@ fn jsonrpc_guardrail_block_body(
 
 #[cfg(test)]
 mod tests {
+    /// A tool result with no standard text is read by its content values:
+    /// a block type MCP does not define keeps every field but its `type`,
+    /// and a result that is not an object is read whole.
+    #[test]
+    fn result_fallback_reads_content_not_framing() {
+        let read = |v: serde_json::Value| result_fallback_text(&v);
+        assert!(read(serde_json::json!({"content": [
+            {"type": "image", "data": "QUJD", "mimeType": "image/png", "annotations": {"priority": 1}},
+            {"type": "resource", "resource": {"uri": "file:///b", "mimeType": "x/y", "blob": "QUJD"}},
+            {"type": "resource_link", "uri": "file:///l", "name": "n", "size": 3},
+        ], "_meta": {"k": "v"}, "isError": false}))
+        .is_empty());
+        assert_eq!(
+            read(serde_json::json!({"content": [
+                {"type": "record", "data": {"ssn": "123-45-6789"}, "name": "BLOCKED_WORD", "mimeType": "x/y"},
+            ]})),
+            vec!["123-45-6789", "BLOCKED_WORD"]
+        );
+        assert_eq!(read(serde_json::json!("SECRET")), vec!["SECRET"]);
+        assert_eq!(read(serde_json::json!(["a", {"b": "c"}])), vec!["a", "c"]);
+        assert_eq!(
+            read(
+                serde_json::json!({"content": [{"type": "image", "data": "QUJD"}], "structuredContent": {"n": 7}})
+            ),
+            vec!["7"]
+        );
+    }
+
     use super::*;
     use crate::build_router;
     use aisix_core::{AisixSnapshot, ApiKey, ProxyConfig, ResourceEntry, SnapshotHandle};
@@ -2102,7 +2271,9 @@ mod tests {
     fn tools_call_request() -> HttpRequest<Body> {
         mcp_request(
             "tools/call",
-            serde_json::json!({ "name": "ghost__tool", "arguments": {} }),
+            // An argument with text, so a text guardrail has something to
+            // read.
+            serde_json::json!({ "name": "ghost__tool", "arguments": { "q": "hello" } }),
         )
     }
 
@@ -2112,7 +2283,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": format!("{server}__tool"), "arguments": {} }
+            "params": { "name": format!("{server}__tool"), "arguments": { "q": "hello" } }
         });
         HttpRequest::post("/mcp")
             .header("host", "mcp.aisix.example.com")
@@ -3069,7 +3240,7 @@ mod tests {
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": { "name": "ghost__tool", "arguments": {} }
+                    "params": { "name": "ghost__tool", "arguments": { "q": "hello" } }
                 })
                 .to_string(),
             ))
@@ -3257,6 +3428,66 @@ mod tests {
             api_key_id: "ak-1",
             team_id: None,
         })
+    }
+
+    /// A result with no standard text is read by its other content values,
+    /// beside `structuredContent` names and numbers too, by the kinds that
+    /// moderate text by text and by the local ones. A mask cannot be written
+    /// back there, so it is released and reported.
+    #[tokio::test]
+    async fn output_guardrail_reads_a_result_without_standard_text() {
+        let script = |action: &str| {
+            serde_json::json!({
+                "name": "g", "kind": "custom", "hook_point": "output", "timeout_ms": 5000,
+                "script": format!("export function checkOutput(ctx) {{ {action} }}"),
+            })
+            .to_string()
+        };
+        let block = script(
+            r#"return ctx.text.includes("SECRET") ? { action: "block" } : { action: "none" };"#,
+        );
+        let mask = script(
+            r#"return { action: "mask", segments: ctx.segments.map((s) => s.replaceAll("SECRET", "[X]")) };"#,
+        );
+        let keyword = r#"{"name":"g","kind":"keyword","hook_point":"output","patterns":[{"kind":"literal","value":"SECRET"}]}"#;
+        let pii = r#"{"name":"g","kind":"pii","hook_point":"output","custom_patterns":[{"name":"s","regex":"SECRET","action":"mask"}]}"#;
+        for structured in ["", r#","structuredContent":{"n":7}"#] {
+            let body = |note: &str| {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"record","note":"{note}"}}]{structured}}}}}"#
+                )
+            };
+            for (guardrail, blocks) in [
+                (block.as_str(), true),
+                (keyword, true),
+                (&mask, false),
+                (pii, false),
+            ] {
+                let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+                let chain = env_chain_with(guardrail).with_audit_log(Some(log.clone()));
+                let read = |b: String| {
+                    let chain = &chain;
+                    async move {
+                        output_guardrail_block(chain, b.as_bytes(), "t", &mut Vec::new()).await
+                    }
+                };
+                assert_eq!(
+                    read(body("a SECRET")).await,
+                    blocks.then(|| Some("g".to_owned())),
+                    "{guardrail} {structured}"
+                );
+                let hits = log.snapshot();
+                let want = if blocks {
+                    "blocked"
+                } else {
+                    "mask_unsupported"
+                };
+                assert_eq!(hits.len(), 1, "{guardrail} {structured}: {hits:?}");
+                assert_eq!(hits[0].action, want, "{guardrail} {structured}");
+                assert!(blocks || hits[0].counts.values().eq([&1]), "{hits:?}");
+                assert_eq!(read(body("clean")).await, None, "{guardrail} {structured}");
+            }
+        }
     }
 
     /// AISIX-Cloud#1330: the output hook rewrites masked spans IN PLACE —

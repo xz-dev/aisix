@@ -1081,38 +1081,30 @@ fn build_client(mtls: &MtlsBundle) -> anyhow::Result<reqwest::Client> {
     let key_pem = std::fs::read(&mtls.client_key_path)
         .with_context(|| format!("read {}", mtls.client_key_path.display()))?;
 
-    // Ensure a newline separates the two PEM blocks (see heartbeat.rs).
-    let mut identity_pem = Vec::with_capacity(cert_pem.len() + key_pem.len() + 1);
-    identity_pem.extend_from_slice(&key_pem);
-    if !key_pem.ends_with(b"\n") {
-        identity_pem.push(b'\n');
-    }
-    identity_pem.extend_from_slice(&cert_pem);
-    let identity = reqwest::Identity::from_pem(&identity_pem)
-        .context("build mTLS Identity from client cert + key")?;
-
-    let ca = reqwest::Certificate::from_pem(&ca_pem).context("parse CA certificate")?;
-
-    let mut builder = aisix_gateway::client_builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
-        .identity(identity)
-        .add_root_certificate(ca)
-        // Pin HTTP/1.1 — see heartbeat::build_client. dp-manager cmux
-        // routes one TLS port to gRPC (h2) vs REST (http1) by ALPN; once
-        // the cloud-sink crates pulled reqwest's `http2` feature into the
-        // workspace, this telemetry client advertised `h2` and cmux
-        // misrouted the /dp/telemetry POSTs to the gRPC handler.
-        .http1_only()
-        .use_rustls_tls();
+    let mut ca_pems: Vec<&[u8]> = vec![ca_pem.as_slice()];
     // Mirror heartbeat::build_client — pick up the operator-supplied
     // extra trust root (managed.cp_ca_cert_file) when set.
     if let Some(extra) = mtls.extra_ca_pem.as_ref() {
-        let extra_ca = reqwest::Certificate::from_pem(extra)
-            .context("parse managed.cp_ca_cert_file as PEM certificate")?;
-        builder = builder.add_root_certificate(extra_ca);
+        ca_pems.push(extra.as_slice());
     }
-    builder.build().context("build reqwest client with mTLS")
+
+    // Pin HTTP/1.1 — see heartbeat::build_client. dp-manager cmux
+    // routes one TLS port to gRPC (h2) vs REST (http1) by ALPN; once
+    // the cloud-sink crates pulled reqwest's `http2` feature into the
+    // workspace, this telemetry client advertised `h2` and cmux
+    // misrouted the /dp/telemetry POSTs to the gRPC handler.
+    aisix_gateway::upstream_tls::client_builder_with_mtls_override(
+        &ca_pems,
+        &cert_pem,
+        &key_pem,
+        vec![b"http/1.1".to_vec()],
+    )
+    .map_err(|e| anyhow::anyhow!(e))?
+    .timeout(Duration::from_secs(10))
+    .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
+    .http1_only()
+    .build()
+    .context("build reqwest client with mTLS")
 }
 
 #[cfg(test)]
@@ -1715,6 +1707,110 @@ mod tests {
             .iter()
             .all(|(_, body)| body["events"][0].get("usage_request_id").is_none()));
         assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
+    }
+
+    /// Flush one single-event batch per id, advancing virtual time by
+    /// `advance` before each id that has one.
+    async fn flush_each(
+        server: &MockServer,
+        ids: &[(&str, Option<Duration>)],
+    ) -> (Metrics, SenderState) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let client = plain_client();
+        let mut state = SenderState::default();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        for (id, advance) in ids {
+            if let Some(advance) = advance {
+                tokio::time::pause();
+                tokio::time::advance(*advance).await;
+                tokio::time::resume();
+            }
+            let mut buffer = queue_usage([sample_event(id)]);
+            flush(
+                &client,
+                &cfg,
+                &metrics,
+                &mut state,
+                &mut buffer,
+                Retry::Allowed,
+                &mut cancel_rx,
+            )
+            .await;
+        }
+        (metrics, state)
+    }
+
+    async fn mount_admission(
+        server: &MockServer,
+        answers: Vec<serde_json::Value>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |_: &wiremock::Request| {
+                let call = recorded_calls.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200)
+                    .set_body_json(answers[call.min(answers.len() - 1)].clone())
+            })
+            .mount(server)
+            .await;
+        calls
+    }
+
+    #[tokio::test]
+    async fn an_unlimited_admission_answer_is_reused_until_it_expires() {
+        let (server, raw_posts) = scripted_server(vec![no_dedup(200)]).await;
+        let calls = mount_admission(
+            &server,
+            vec![
+                serde_json::json!({"limited": false}),
+                serde_json::json!({"limited": true, "admitted": []}),
+            ],
+        )
+        .await;
+        let (metrics, _) = flush_each(
+            &server,
+            &[
+                ("unlimited-1", None),
+                ("unlimited-2", Some(Duration::from_secs(30))),
+                ("unlimited-3", Some(Duration::from_secs(29))),
+                ("limited-after-expiry", Some(Duration::from_secs(1))),
+            ],
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let raw_posts = raw_posts.lock().unwrap();
+        assert_eq!(raw_posts.len(), 3);
+        assert!(raw_posts
+            .iter()
+            .all(|(_, body)| body["events"][0].get("usage_request_id").is_none()));
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 1);
+    }
+
+    #[tokio::test]
+    async fn a_limited_admission_answer_is_never_reused() {
+        let (server, raw_posts) = scripted_server(vec![no_dedup(200)]).await;
+        let calls = mount_admission(
+            &server,
+            vec![serde_json::json!({"limited": true, "admitted": []})],
+        )
+        .await;
+        let (metrics, _) = flush_each(
+            &server,
+            &[
+                ("limited-1", None),
+                ("limited-2", None),
+                ("limited-3", None),
+            ],
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert!(raw_posts.lock().unwrap().is_empty());
+        assert_eq!(drops_with_reason(&metrics, DROP_QUOTA_SUPPRESSED), 3);
     }
 
     #[tokio::test]

@@ -147,7 +147,8 @@ impl BlobStore {
 /// string becomes `[spooled <n> bytes]` (`[spooled]` when `store` does not
 /// resolve it), so no nonce reaches a log sink (D2).
 pub(crate) fn capture_json(body: &Value, store: Option<&BlobStore>) -> String {
-    let s = serde_json::to_string(body).unwrap_or_default();
+    let stripped = crate::responses_affinity::strip_state_envelopes(body);
+    let s = serde_json::to_string(stripped.as_ref().unwrap_or(body)).unwrap_or_default();
     if !s.contains(MARKER_PREFIX) {
         return s;
     }

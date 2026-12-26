@@ -25,18 +25,23 @@
 #![deny(rust_2018_idioms)]
 
 mod a2a;
+mod a2a_output;
+mod answer_finish;
 mod attempt;
 mod attribution;
 mod audio;
 mod auth;
 pub mod background;
+mod batch_lines;
 pub mod body_spool;
 pub mod budget;
 mod cancel;
 pub mod capacity;
 mod chat;
+mod chunk_window;
 mod client_ip;
 mod completions;
+mod context_pin;
 pub(crate) mod cooldown;
 mod count_tokens;
 mod decisions;
@@ -65,6 +70,7 @@ mod host;
 mod http_client;
 mod images;
 mod images_edits;
+mod job_ids;
 mod jobs;
 mod json_splice;
 mod jwt;
@@ -77,6 +83,7 @@ mod messages;
 mod model_echo;
 mod model_resolve;
 mod models;
+mod nvidia_rerank;
 mod operation;
 mod passthrough_route;
 mod policy_index;
@@ -86,12 +93,14 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_file_ids;
 mod request_id;
 mod request_metrics;
 mod rerank;
 mod responses;
 mod responses_affinity;
 mod responses_bridge;
+mod responses_upstream;
 mod rewrite;
 mod routing;
 mod semantic;
@@ -103,11 +112,14 @@ mod splice;
 pub mod spooled_json;
 mod sse_diagnostics;
 pub mod sse_keepalive;
+mod sse_window;
 mod state;
 mod stream_timeout;
+mod stream_window;
 #[cfg(test)]
 mod test_log;
 mod token_estimate;
+mod transcript_words;
 mod unsized_audio;
 mod usage_attr;
 /// The `model` metric label for a request that resolved no model. Exported
@@ -119,6 +131,7 @@ pub use usage_attr::UNRESOLVED_MODEL_LABEL;
 mod util;
 mod videos;
 
+pub use aisix_obs::DownstreamTlsInfo;
 pub use auth::AuthenticatedKey;
 pub use error::{ErrorEnvelope, ProxyError};
 pub use health::{
@@ -172,6 +185,10 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/v1/systemone", post(decisions::systemone))
         .route("/v1/decisions", post(decisions::decisions))
         .route("/v1/responses", post(responses::responses))
+        .route(
+            "/v1/responses/input_tokens",
+            post(count_tokens::input_tokens),
+        )
         .route("/v1/audio/transcriptions", post(audio::transcriptions))
         .route("/v1/audio/translations", post(audio::translations))
         .route("/v1/audio/speech", post(audio::speech))
@@ -416,12 +433,8 @@ fn apply_shared_proxy_layers(
 /// allowlist in sync with the routes registered in `build_router`; any
 /// unrecognized path (including unmatched 404s) maps to `"other"`.
 fn normalize_endpoint_label(path: &str) -> &'static str {
-    if let Some((_, stream)) = gemini::path(path) {
-        return if stream {
-            gemini::STREAM_ENDPOINT
-        } else {
-            gemini::ENDPOINT
-        };
+    if let Some((_, action)) = gemini::path(path) {
+        return gemini::endpoint(action);
     }
     match path {
         "/v1beta/models/*model_action"
@@ -444,6 +457,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
         "/v1/systemone" => "/v1/systemone",
         "/v1/decisions" => "/v1/decisions",
         "/v1/responses" => "/v1/responses",
+        "/v1/responses/input_tokens" => "/v1/responses/input_tokens",
         "/v1/audio/transcriptions" => "/v1/audio/transcriptions",
         "/v1/audio/translations" => "/v1/audio/translations",
         "/v1/audio/speech" => "/v1/audio/speech",
@@ -506,7 +520,10 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
 /// Shared by the in-flight gauge and the detailed request families
 /// (`request_metrics`) so the two can't disagree.
 fn inbound_protocol_for_endpoint(endpoint: &str) -> &'static str {
-    if matches!(endpoint, gemini::ENDPOINT | gemini::STREAM_ENDPOINT) {
+    if matches!(
+        endpoint,
+        gemini::ENDPOINT | gemini::STREAM_ENDPOINT | gemini::COUNT_ENDPOINT
+    ) {
         "gemini"
     } else if endpoint == "/v1/messages" || endpoint == "/v1/messages/count_tokens" {
         "anthropic"
@@ -713,6 +730,10 @@ async fn record_request_telemetry(
         request.uri(),
         started,
     );
+    let downstream_tls = request
+        .extensions()
+        .get::<aisix_obs::DownstreamTlsInfo>()
+        .copied();
     let attribution = std::sync::Arc::new(
         attribution::RequestAttribution::new(
             user_agent,
@@ -720,7 +741,8 @@ async fn record_request_telemetry(
             usage_attr::content_cap(&snapshot),
             request_id.clone(),
         )
-        .with_sse(sse),
+        .with_sse(sse)
+        .with_downstream_tls(downstream_tls),
     );
     // The access-log line is held on the cell until the guard below finishes
     // the request, which is when both body sizes are known. Written in the
@@ -1005,6 +1027,22 @@ impl axum::body::HttpBody for RequestBodyCounter {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+impl Drop for RequestBodyCounter {
+    /// hyper closes an HTTP/1.1 connection whose request body is dropped
+    /// unread, and a client still sending on it may take the failed write as
+    /// fatal and never read the answer. Where the refusal asked for it
+    /// ([`attribution::drain_unread_request_body`]), the rest is read and
+    /// discarded instead, in the bounds of [`drain_body`], and not counted:
+    /// the gateway holds none of it.
+    fn drop(&mut self) {
+        if self.cell.drains_unread_request_body()
+            && !axum::body::HttpBody::is_end_stream(&self.inner)
+        {
+            tokio::spawn(drain_body(std::mem::take(&mut self.inner)));
+        }
     }
 }
 
@@ -1844,12 +1882,9 @@ mod tests {
 
     /// Seed an env-scope keyword guardrail into a live snapshot handle.
     ///
-    /// Uses `handle.rcu()` to atomically replace the snapshot and bump the
-    /// version counter. `LiveGuardrailIndex` compares versions on every
-    /// `resolve()` call; without the bump it would return a stale (empty)
-    /// index regardless of when this helper is called relative to
-    /// `build_state`. With the bump the index rebuilds on the next request,
-    /// making the call-order invariant.
+    /// Publishes through `handle.rcu()`, which rebuilds the guardrail index of
+    /// a state already built on this handle, so it may be called before or
+    /// after `build_state`.
     ///
     /// `guardrail_json` must be a valid inline `Guardrail` JSON payload
     /// (same wire shape as `/aisix/<env>/guardrails/<uuid>`).
@@ -5678,8 +5713,8 @@ data: [DONE]\n\n";
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
-    /// A buffered `/v1/messages` or `/v1/responses` call whose caller hangs
-    /// up while the output guardrail is still checking the answer. The
+    /// A `/v1/messages` or `/v1/responses` call whose caller hangs up while
+    /// the output guardrail is still checking the answer. The
     /// upstream already spent the tokens, so they must count against TPM
     /// like chat's do: the attempt commits before the check, not after it.
     async fn assert_hangup_during_output_check_counts_against_tpm(
@@ -5722,10 +5757,12 @@ data: [DONE]\n\n";
                 .unwrap()
         };
 
-        let abandoned = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            run(build_router(state.clone()), make_req()),
-        )
+        // A stream released window by window answers at once and waits on
+        // the check in its body, so the caller hangs up while reading it.
+        let abandoned = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let resp = run(build_router(state.clone()), make_req()).await;
+            to_bytes(resp.into_body(), usize::MAX).await.unwrap()
+        })
         .await;
         assert!(
             abandoned.is_err(),
@@ -5891,9 +5928,9 @@ data: [DONE]\n\n";
         .await;
     }
 
-    /// `stream: true` with a block-capable output guardrail holds the whole
-    /// SSE response back and scans it before release — buffered, like the
-    /// non-streaming path.
+    /// `stream: true` with a block-capable output guardrail holds the
+    /// response back until it scans clean — a reply shorter than the
+    /// guardrail's window is held to the end-of-stream scan.
     #[tokio::test]
     async fn responses_held_back_stream_hangup_during_output_check_counts_against_tpm() {
         let completed = serde_json::json!({

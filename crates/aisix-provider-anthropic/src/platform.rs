@@ -8,7 +8,8 @@
 //! - the model is named by the URL, so `model` leaves the body, and the
 //!   platform's own `anthropic_version` goes in;
 //! - a closed set of top-level fields is accepted ([`allowed_fields`]),
-//!   and `metadata` carries `user_id` only;
+//!   plus the fields the provider key's body overrides name
+//!   ([`override_fields`]), and `metadata` carries `user_id` only;
 //! - `anthropic-beta` values are the ones the platform knows
 //!   ([`platform_beta`]), mapped to its own names where they differ —
 //!   Bedrock reads them from the body's `anthropic_beta`, Vertex AI from
@@ -23,6 +24,7 @@
 
 use std::collections::BTreeSet;
 
+use aisix_core::RequestOverrides;
 use aisix_gateway::media_fetch::{FetchedMedia, MediaUrl};
 use serde_json::{Map, Value};
 
@@ -102,6 +104,18 @@ pub fn allowed_fields(platform: Platform) -> &'static [&'static str] {
         Platform::Bedrock => BEDROCK_FIELDS,
         Platform::Vertex => VERTEX_FIELDS,
     }
+}
+
+/// The top-level fields a provider key's body overrides name: each
+/// `param_renames` target and each `default_body_fields` key. The operator
+/// asked for them in the upstream body, so they pass [`allowed_fields`].
+pub fn override_fields(overrides: Option<&RequestOverrides>) -> impl Iterator<Item = &str> {
+    overrides.into_iter().flat_map(|r| {
+        r.param_renames
+            .values()
+            .map(String::as_str)
+            .chain(r.default_body_fields.keys().map(String::as_str))
+    })
 }
 
 /// `anthropic-beta` values Bedrock accepts, keyed by the Anthropic name.
@@ -205,7 +219,6 @@ pub fn platform_beta(platform: Platform, beta: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == beta).map(|(_, v)| *v)
 }
 
-const EFFORT_BETA: &str = "effort-2025-11-24";
 const COMPACT_BETA: &str = "compact-2026-01-12";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
@@ -250,11 +263,13 @@ pub fn claude_name(upstream_id: &str) -> &str {
 /// return the `anthropic-beta` values to send: on Bedrock they are also
 /// written into the body, on Vertex AI the caller sends them as the
 /// header. `betas` are the request's own (`anthropic-beta` headers).
+/// `overrides` are the provider key's body overrides, already applied to
+/// `body`: the fields they name stay ([`override_fields`]).
 pub fn shape_request(
     body: &mut Value,
     platform: Platform,
-    upstream_id: &str,
     betas: Vec<String>,
+    overrides: Option<&RequestOverrides>,
 ) -> Vec<String> {
     let Some(obj) = body.as_object_mut() else {
         return Vec::new();
@@ -281,9 +296,6 @@ pub fn shape_request(
     let mut wanted: BTreeSet<String> = betas.into_iter().collect();
     match platform {
         Platform::Bedrock => {
-            if effort_needs_beta(obj, upstream_id) {
-                wanted.insert(EFFORT_BETA.to_string());
-            }
             if uses_tool_search(obj) {
                 wanted.insert(TOOL_SEARCH_BETA.to_string());
             }
@@ -354,7 +366,8 @@ pub fn shape_request(
     }
 
     let allowed = allowed_fields(platform);
-    obj.retain(|k, _| allowed.contains(&k.as_str()));
+    let named: BTreeSet<&str> = override_fields(overrides).collect();
+    obj.retain(|k, _| allowed.contains(&k.as_str()) || named.contains(k.as_str()));
 
     match platform {
         Platform::Bedrock => {
@@ -372,7 +385,10 @@ pub fn shape_request(
 /// which does not change the count. A plain-string message content goes in
 /// as one text block, so a body counts the same in either content form,
 /// `thinking` included.
-pub fn bedrock_count_tokens_invoke_body(body: &Value, upstream_id: &str) -> Value {
+pub fn bedrock_count_tokens_invoke_body(
+    body: &Value,
+    overrides: Option<&RequestOverrides>,
+) -> Value {
     let mut out = body.clone();
     for message in out
         .get_mut("messages")
@@ -388,7 +404,7 @@ pub fn bedrock_count_tokens_invoke_body(body: &Value, upstream_id: &str) -> Valu
             message["content"] = serde_json::json!([{"type": "text", "text": text}]);
         }
     }
-    shape_request(&mut out, Platform::Bedrock, upstream_id, Vec::new());
+    shape_request(&mut out, Platform::Bedrock, Vec::new(), overrides);
     let budget = out
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
@@ -410,9 +426,13 @@ pub fn bedrock_count_tokens_invoke_body(body: &Value, upstream_id: &str) -> Valu
 /// The body for Vertex AI's count-tokens model: the fields, `metadata` and
 /// `cache_control` adjustments `/v1/messages` gets there, with `model` —
 /// which this route reads from the body — set to `model`.
-pub fn vertex_count_tokens_body(body: &Value, model: &str) -> Value {
+pub fn vertex_count_tokens_body(
+    body: &Value,
+    model: &str,
+    overrides: Option<&RequestOverrides>,
+) -> Value {
     let mut out = body.clone();
-    shape_request(&mut out, Platform::Vertex, model, Vec::new());
+    shape_request(&mut out, Platform::Vertex, Vec::new(), overrides);
     if let Some(obj) = out.as_object_mut() {
         obj.remove("anthropic_version");
         obj.remove("stream");
@@ -582,18 +602,6 @@ fn uses_tool_search(obj: &Map<String, Value>) -> bool {
     })
 }
 
-/// `output_config.effort` takes a beta before the families that made it
-/// generally available (Claude 4.6). A model name the gateway cannot read
-/// is treated as needing it.
-fn effort_needs_beta(obj: &Map<String, Value>, upstream_id: &str) -> bool {
-    let effort_set = obj
-        .get("output_config")
-        .and_then(|c| c.get("effort"))
-        .and_then(Value::as_str)
-        .is_some_and(|e| !e.is_empty());
-    effort_set && crate::wire::claude_family(claude_name(upstream_id)).is_none_or(|v| v < (4, 6))
-}
-
 /// The legacy top-level `output_format` moves into `output_config.format`,
 /// winning over one already there.
 fn fold_output_format(obj: &mut Map<String, Value>) {
@@ -717,18 +725,17 @@ mod tests {
         let betas = shape_request(
             &mut body,
             Platform::Bedrock,
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             vec![
                 "context-1m-2025-08-07".into(),
                 "interleaved-thinking-2025-05-14".into(),
             ],
+            None,
         );
         assert_eq!(
             betas,
             [
                 "context-1m-2025-08-07",
                 "context-management-2025-06-27",
-                "effort-2025-11-24",
                 "interleaved-thinking-2025-05-14"
             ]
         );
@@ -766,12 +773,7 @@ mod tests {
                 "thinking": {"type": "enabled", "budget_tokens": 1024, "display": display.clone()},
                 "messages": [{"role": "user", "content": "hi"}]
             });
-            shape_request(
-                &mut body,
-                Platform::Bedrock,
-                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                Vec::new(),
-            );
+            shape_request(&mut body, Platform::Bedrock, Vec::new(), None);
             assert_eq!(body["thinking"]["budget_tokens"], 1024);
             assert_eq!(
                 body["thinking"].get("display") == Some(&display),
@@ -785,16 +787,47 @@ mod tests {
     }
 
     #[test]
+    fn fields_the_overrides_name_pass_the_allowlist_but_not_the_gateway_owned_ones() {
+        let overrides: RequestOverrides = serde_json::from_value(json!({
+            "param_renames": {"system": "system_renamed", "top_k": "model"},
+            "default_body_fields": {"qa_marker": "x", "stream": true, "metadata": {"tenant": "t"}}
+        }))
+        .unwrap();
+        for platform in [Platform::Bedrock, Platform::Vertex] {
+            let mut body = json!({
+                "system_renamed": "s",
+                "model": "m",
+                "qa_marker": "x",
+                "stream": true,
+                "metadata": {"user_id": "u", "tenant": "t"},
+                "service_tier": "auto",
+                "messages": []
+            });
+            shape_request(&mut body, platform, Vec::new(), Some(&overrides));
+            assert_eq!(body["system_renamed"], "s", "{platform:?}");
+            assert_eq!(body["qa_marker"], "x", "{platform:?}");
+            assert!(body.get("model").is_none(), "{platform:?}");
+            assert!(body.get("service_tier").is_none(), "{platform:?}");
+            assert_eq!(body["metadata"], json!({"user_id": "u"}), "{platform:?}");
+            assert_eq!(
+                body.get("stream").is_some(),
+                platform == Platform::Vertex,
+                "{platform:?}"
+            );
+        }
+    }
+
+    #[test]
     fn vertex_body_keeps_stream_and_sends_betas_as_the_header() {
         let mut body = caller_body();
         let betas = shape_request(
             &mut body,
             Platform::Vertex,
-            "claude-opus-4-6@default",
             vec![
                 "effort-2025-11-24".into(),
                 "interleaved-thinking-2025-05-14".into(),
             ],
+            None,
         );
         assert_eq!(
             betas,
@@ -813,18 +846,6 @@ mod tests {
         for gone in ["model", "service_tier", "unknown_future_field"] {
             assert!(body.get(gone).is_none(), "{gone} must not reach rawPredict");
         }
-    }
-
-    #[test]
-    fn effort_beta_only_before_claude_4_6() {
-        let mut body = json!({"output_config": {"effort": "low"}, "messages": []});
-        let betas = shape_request(
-            &mut body,
-            Platform::Bedrock,
-            "global.anthropic.claude-opus-4-6-v1",
-            Vec::new(),
-        );
-        assert!(betas.is_empty(), "{betas:?}");
     }
 
     #[test]

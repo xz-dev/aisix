@@ -57,9 +57,11 @@ jobs:
       AWS_REGION_CFG: ${{ secrets.AISIX_E2E_OBJSTORE_S3_REGION }}
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Report configuration
         run: |
@@ -77,7 +79,7 @@ jobs:
 
       - name: Assume the AWS IAM role via GitHub OIDC (keyless)
         if: env.AWS_ROLE_ARN != '' && env.AWS_REGION_CFG != ''
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION_CFG }}

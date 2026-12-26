@@ -20,8 +20,9 @@ import {
 // captured from `us.anthropic.claude-haiku-4-5-20251001-v1:0` (thinking
 // budget 1024): reasoning text deltas on block 0, the last one empty, then
 // a signature-only delta. The text is shortened and the signature replaced
-// with a marker; a redacted-reasoning block is added so the spec can show
-// that ciphertext stays out of the reply, as it does when not streamed.
+// with a marker; a redacted-reasoning block is added. A Chat Completions
+// caller receives both as `delta.thinking_blocks`; the Responses API carries
+// them only inside the reasoning item's opaque `encrypted_content`.
 //
 // `/v1/messages` is the exception: it reaches Claude on Bedrock through
 // InvokeModelWithResponseStream, in the Anthropic wire, so the signature
@@ -135,7 +136,16 @@ const CONVERSE_REPLY = {
 const PROMPT = "What is 17 * 23?";
 const CONVERSE_MODEL = "bedrock-deepseek-reasoning";
 
-describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
+// With a TLS handshake policy set on `upstream.tls`, the AWS SDK sends
+// through the gateway's own HTTP client instead of the SDK's; every case
+// runs over both.
+describe.each([
+  { client: "the SDK's HTTP client", extra: undefined },
+  {
+    client: "the TLS-policy HTTP client",
+    extra: { upstream: { tls: { min_version: "TLSv1.2" } } },
+  },
+])("Bedrock: streamed reasoning matches the non-streamed reply, over $client", ({ extra }) => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
   let etcdReachable = false;
@@ -166,11 +176,13 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
         }
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");
 
-    app = await spawnApp();
+    app = await spawnApp({ extra });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({
       display_name: "bedrock-stream-reasoning-pk",
@@ -244,18 +256,36 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     if (!etcdReachable || !app) return ctx.skip();
     const request = {
       model: MODEL,
-      reasoning_effort: "low",
+      thinking: { type: "enabled", budget_tokens: 1024 },
       messages: [{ role: "user", content: PROMPT }],
     };
 
     const plain = JSON.parse(await post("/v1/chat/completions", request));
     expect(plain.choices[0].message.reasoning_content).toBe(REASONING);
+    expect(plain.choices[0].message.thinking_blocks).toEqual([
+      { type: "thinking", thinking: REASONING, signature: SIGNATURE },
+      { type: "redacted_thinking", data: REDACTED },
+    ]);
 
     const raw = await post("/v1/chat/completions", { ...request, stream: true });
     const deltas = sseData(raw).map((c) => c.choices?.[0]?.delta ?? {});
     expect(deltas.map((d) => d.reasoning_content ?? "").join("")).toBe(REASONING);
     expect(deltas.map((d) => d.content ?? "").join("")).toBe(ANSWER);
-    expectNoOpaqueReasoning(raw);
+    // Claude's signature and redacted block come back as thinking_blocks
+    // fragments, which the caller replays on its next turn.
+    const fragments = deltas.flatMap((d) => d.thinking_blocks ?? []);
+    expect(fragments).toContainEqual({ type: "thinking", thinking: "", signature: SIGNATURE, index: 0 });
+    expect(fragments).toContainEqual({
+      type: "redacted_thinking",
+      data: Buffer.from(REDACTED, "base64").toString(),
+      index: 1,
+    });
+    expect(
+      fragments
+        .filter((f) => f.index === 0)
+        .map((f) => f.thinking)
+        .join(""),
+    ).toBe(REASONING);
   });
 
   test("/v1/messages streams the thinking block with its signature", async (ctx) => {
@@ -318,7 +348,13 @@ describe("Bedrock: streamed reasoning matches the non-streamed reply", () => {
     const completed = sseData(raw).find((e) => e.type === "response.completed");
     expect(completed, raw).toBeDefined();
     expect(reasoningIn(completed.response.output)).toContain(encoded);
+    // Claude's signature and redacted block travel only sealed inside the
+    // envelope the reasoning item carries for the caller to replay, so they
+    // are readable nowhere in the stream.
+    const reasoning = completed.response.output.find((i: any) => i.type === "reasoning");
+    expect(reasoning.encrypted_content).toMatch(/^aisix_enc_v1:state_v2\.[A-Za-z0-9_-]+$/);
     expectNoOpaqueReasoning(raw);
+    expect(raw).not.toContain(Buffer.from(REDACTED, "base64").toString());
   });
 
   // A non-Anthropic publisher answers through Converse both ways, so its

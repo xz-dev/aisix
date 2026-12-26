@@ -80,11 +80,13 @@ pub struct ProviderKey {
     /// applies to every operation sent with this key, so it must be one
     /// that each operation in use supports (realtime sessions, for
     /// example, are not in every dated version); use a separate key per
-    /// version when they differ.
+    /// version when they differ. Responses requests are the exception:
+    /// they always use the v1 API, `/openai/v1/responses`, with no
+    /// `api-version` query, whatever this value.
     ///
     /// When omitted, each operation uses its own default dated version:
-    /// `2024-10-21` for chat completions (and the Responses and Messages
-    /// requests translated to it), embeddings, audio transcriptions, audio
+    /// `2024-10-21` for chat completions (and the Messages requests
+    /// translated to it), embeddings, audio transcriptions, audio
     /// translations, files, batches and fine-tuning; `2025-04-01-preview` for
     /// audio speech, image generations and image edits; `2024-10-01-preview`
     /// for realtime sessions.
@@ -100,8 +102,7 @@ pub struct ProviderKey {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub azure_cohere: bool,
 
-    /// API surfaces this upstream serves natively, beyond the one its
-    /// `adapter` already implies, and the base URL each one lives at.
+    /// Native API surfaces and their base URLs for this upstream.
     ///
     /// One upstream account often exposes more than one protocol, on
     /// different paths of the same host — an OpenAI-compatible
@@ -172,7 +173,7 @@ pub struct ProviderKey {
     ///
     /// Honoured on every surface that dispatches through the Provider
     /// Key's own client: chat completions, completions, embeddings,
-    /// images, audio, `/v1/messages` (and `count_tokens`), `/v1/responses`,
+    /// images, audio, `/v1/messages`, `/v1/responses`, token counting,
     /// rerank, videos, the files/batches/fine-tuning surface and
     /// `/passthrough/*`. Not honoured for Amazon Bedrock or `/v1/realtime`,
     /// which connect on their own transports — the same two that
@@ -192,18 +193,14 @@ pub struct ProviderKey {
 
 /// The API surfaces a Provider Key can declare in [`ProviderKey::apis`].
 ///
-/// Only surfaces whose native path the gateway can choose *instead of*
-/// translating belong here — declaring one is a statement about which of
-/// the two it takes. `/v1/chat/completions` is deliberately absent: every
-/// path reaches it through a provider bridge at `api_base`, so there is
-/// no choice to declare.
+/// These are the protocols that declare a native passthrough path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiSurface {
     /// OpenAI-wire `/v1/responses`.
     Responses,
     /// Anthropic-wire `/v1/messages`, and its `/count_tokens` sub-route.
     Messages,
-    /// Google Gemini generateContent and streamGenerateContent.
+    /// Google Gemini generateContent, streamGenerateContent and countTokens.
     Gemini,
 }
 
@@ -227,13 +224,23 @@ pub enum ApiSurface {
 ///   other, and `adapter: openai` is not evidence either way. Leaving it
 ///   out is how an operator says "this endpoint has no `/v1/responses`" and
 ///   gets the request translated to chat completions instead of 404'd
-///   upstream.
+///   upstream. An `azure-openai` key is the exception: it always serves
+///   `/v1/responses` natively on Azure's v1 Responses API.
 ///
+/// - `chat_completions` can override the OpenAI Chat Completions base URL
+///   or disable that surface for a key using the OpenAI protocol family.
+///   Disabled, chat requests go to `gemini` when declared, else to
+///   `responses` when declared.
 /// - `gemini` enables native Google Gemini generation for Gemini requests.
 ///   Without this entry, the gateway translates those requests to chat.
 ///
+/// The map does not say who counts tokens for a key without a `messages`
+/// entry: that follows the vendor's API host, and an endpoint of any other
+/// host is not assumed to serve a counting API.
+///
 /// With no map at all, the gateway infers `/v1/messages` from the vendor id or the
-/// `anthropic` adapter, `/v1/responses` from the vendor id alone.
+/// `anthropic` adapter, `/v1/responses` from the vendor id alone, except on an
+/// `azure-openai` key as noted above.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ProviderApis {
     /// OpenAI-wire `/v1/responses`.
@@ -244,7 +251,11 @@ pub struct ProviderApis {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<ApiEndpoint>,
 
-    /// Google Gemini generateContent and streamGenerateContent. Set `base`
+    /// OpenAI Chat Completions settings for an OpenAI-compatible key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_completions: Option<ChatCompletionsEndpoint>,
+
+    /// Google Gemini generateContent, streamGenerateContent and countTokens. Set `base`
     /// to the versioned Gemini API root. When omitted, the gateway uses
     /// `api_base`, or Google's `https://generativelanguage.googleapis.com/v1beta`
     /// when neither base is set.
@@ -281,6 +292,39 @@ pub struct ApiEndpoint {
     pub base: Option<String>,
 }
 
+/// The OpenAI Chat Completions surface on an OpenAI-compatible key.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct ChatCompletionsEndpoint {
+    /// Whether the gateway can send OpenAI Chat Completions requests to
+    /// this key. Set to `false` to translate them to another API the key
+    /// declares: Gemini when `gemini` is declared, otherwise the Responses
+    /// API when `responses` is declared. Without either entry, this key
+    /// cannot serve requests that require the Chat Completions surface. On
+    /// an `azure-openai` key, `false` translates them to the Azure OpenAI
+    /// v1 Responses API, and this is the only setting the key reads from
+    /// `apis`.
+    #[serde(default = "default_chat_completions_enabled")]
+    pub enabled: bool,
+
+    /// Base URL for OpenAI Chat Completions requests. If omitted or empty,
+    /// the gateway uses the key's usual base URL for Chat Completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+fn default_chat_completions_enabled() -> bool {
+    true
+}
+
+impl ChatCompletionsEndpoint {
+    pub fn enabled_base(&self) -> Option<&str> {
+        self.base
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| self.enabled && !base.is_empty())
+    }
+}
+
 /// TLS settings for connections to one Provider Key's `api_base`.
 ///
 /// Use this when a single upstream endpoint needs trust settings that
@@ -311,6 +355,26 @@ pub struct ProviderKeyTls {
     /// party, and is intended only for test environments.
     #[serde(default = "default_verify")]
     pub verify: bool,
+
+    /// Whether to offer hybrid post-quantum key exchange (`X25519MLKEM768`) on
+    /// TLS 1.3 handshakes to this endpoint.
+    ///
+    /// When omitted or `null`, inherits the gateway's deployment-wide
+    /// `upstream.tls.post_quantum_key_exchange` setting. Set `false` to force
+    /// classical-only key exchange for an endpoint behind a middlebox that
+    /// drops large PQ ClientHellos; set `true` to force hybrid PQC enabled even
+    /// when `upstream.tls.post_quantum_key_exchange` is `false`.
+    ///
+    /// `/v1/realtime` uses deployment-wide `upstream.tls` rather than per-key
+    /// TLS overrides; DashScope Fun-ASR (`/api-ws/v1/inference`) rejects a
+    /// task before connecting upstream if its provider key sets any explicit
+    /// per-key TLS override (including `post_quantum_key_exchange`).
+    ///
+    /// Bedrock requests sent through the AWS SDK ignore this setting and always
+    /// use the SDK's default key-exchange groups. Other Bedrock requests honor
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_quantum_key_exchange: Option<bool>,
 }
 
 fn default_verify() -> bool {
@@ -322,6 +386,7 @@ impl Default for ProviderKeyTls {
         Self {
             ca_cert: None,
             verify: true,
+            post_quantum_key_exchange: None,
         }
     }
 }
@@ -330,7 +395,9 @@ impl ProviderKeyTls {
     /// Whether this leaves the connection exactly as the deployment-wide
     /// settings would build it, so the shared client can be reused.
     pub fn is_noop(&self) -> bool {
-        self.ca_cert.as_ref().is_none_or(|p| p.trim().is_empty()) && self.verify
+        self.ca_cert.as_ref().is_none_or(|p| p.trim().is_empty())
+            && self.verify
+            && self.post_quantum_key_exchange.is_none()
     }
 }
 
@@ -370,6 +437,17 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
+    /// The OpenAI Chat configuration follows the Hub's provider and adapter precedence.
+    pub fn openai_chat_endpoint(&self) -> Option<&ChatCompletionsEndpoint> {
+        match (self.provider.as_str(), self.adapter) {
+            ("anthropic", _) => None,
+            ("openai", _) | (_, Some(Adapter::Openai)) => {
+                self.apis.as_ref()?.chat_completions.as_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// Whether embeddings and reranking use the native Cohere API in Foundry.
     pub fn uses_azure_cohere(&self) -> bool {
         self.azure_cohere && self.adapter == Some(Adapter::AzureOpenai)
@@ -514,7 +592,8 @@ pub struct TelemetryTags {
 
 /// Per-`ProviderKey` request-shape overrides. Use these fields to rename
 /// request body parameters, clamp supported numeric parameters, add fallback
-/// outbound headers, or add fallback outbound body fields.
+/// outbound headers, add fallback outbound body fields, or remove outbound
+/// body fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct RequestOverrides {
     /// `apply_param_renames` input. Top-level body keys named on the left are renamed to the right. Leave empty to preserve request parameter names.
@@ -603,6 +682,26 @@ pub struct RequestOverrides {
     /// insertion order on serialize, matching the etcd round-trip.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub default_body_fields: Map<String, Value>,
+
+    /// Fields removed from the outbound request body, each written as a
+    /// dot-separated path of object keys (`"output_config.effort"`; a bare
+    /// name such as `"top_k"` removes a top-level field). Paths address
+    /// the body in the upstream's own protocol, after any translation, and
+    /// are applied after every other request override, so a listed field
+    /// never reaches the upstream. A path the request does not contain is
+    /// ignored, and removing a nested field leaves its parent object in
+    /// place. Array elements cannot be addressed.
+    ///
+    /// On Amazon Bedrock's Converse API each path is applied both to the
+    /// request body and inside its `additionalModelRequestFields`, where a
+    /// model's native fields travel, so one path covers a Bedrock model
+    /// whichever Bedrock API serves the request.
+    ///
+    /// Use this when a client that cannot be changed sends a parameter the
+    /// upstream rejects. Empty, the default, removes nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(regex(pattern = r"^[^.]+(\.[^.]+)*$")))]
+    pub drop_params: Vec<String>,
 }
 
 impl RequestOverrides {
@@ -612,6 +711,7 @@ impl RequestOverrides {
         !self.param_renames.is_empty()
             || self.param_constraints.is_some()
             || !self.default_body_fields.is_empty()
+            || !self.drop_params.is_empty()
     }
 }
 
@@ -629,43 +729,19 @@ pub struct ParamConstraints {
     pub temperature_min: Option<f64>,
 }
 
-/// Per-`ProviderKey` response-shape overrides. Use these fields to describe
-/// stream termination behavior, flatten list-style content when needed, select
-/// an error envelope strategy, or lift provider-specific reasoning content.
+/// Per-`ProviderKey` response-shape overrides. Use these fields to flatten
+/// list-style content when needed or lift provider-specific reasoning content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct ResponseOverrides {
-    /// Stream `[DONE]` terminator expectation. If omitted, either presence
-    /// or absence of the terminator is accepted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_done_marker: Option<StreamDoneMarker>,
-
     /// When `true`, the request-body `messages[*].content` array of text blocks gets flattened to a single string before dispatch.
     #[serde(default)]
     pub content_list_to_string: bool,
-
-    /// Stored error-envelope preference for compatibility with control-plane
-    /// configuration. The proxy does not currently apply this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_envelope: Option<String>,
 
     /// Path used to extract reasoning content from the provider response.
     /// If omitted or empty, no reasoning field is lifted. Example:
     /// `"delta.reasoning_content"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_field: Option<String>,
-}
-
-/// Stream `[DONE]` terminator policy for an SSE response. Values are `"required"`, `"optional"`, or `"none"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum StreamDoneMarker {
-    /// Upstream is expected to emit `data: [DONE]`. Absence is logged as a diagnostic warning.
-    Required,
-    /// Either presence or absence is acceptable. Used when the
-    /// upstream is OpenAI-compatible but does not require the terminator.
-    Optional,
-    /// Upstream is expected to omit the marker and terminate on connection close.
-    None,
 }
 
 impl Resource for ProviderKey {
@@ -1124,9 +1200,7 @@ mod tests {
         let p: ProviderKey =
             serde_json::from_str(r#"{"display_name":"x","api_key":"k","response":{}}"#).unwrap();
         let resp = p.response.expect("response was Some");
-        assert!(resp.stream_done_marker.is_none());
         assert!(!resp.content_list_to_string);
-        assert!(resp.error_envelope.is_none());
         assert!(resp.reasoning_field.is_none());
     }
 
@@ -1138,18 +1212,14 @@ mod tests {
                 "display_name": "deepseek-prod",
                 "api_key": "sk-x",
                 "response": {
-                    "stream_done_marker":     "required",
                     "content_list_to_string": false,
-                    "error_envelope":         "openai",
                     "reasoning_field":        "delta.reasoning_content"
                 }
             }"#,
         )
         .unwrap();
         let resp = p.response.expect("response was Some");
-        assert_eq!(resp.stream_done_marker, Some(StreamDoneMarker::Required));
         assert!(!resp.content_list_to_string);
-        assert_eq!(resp.error_envelope.as_deref(), Some("openai"));
         assert_eq!(
             resp.reasoning_field.as_deref(),
             Some("delta.reasoning_content")
@@ -1165,39 +1235,12 @@ mod tests {
             r#"{
                 "display_name": "x",
                 "api_key": "k",
-                "response": { "reasoning_fields": "delta.foo", "error_envelope": "openai" }
+                "response": { "reasoning_fields": "delta.foo", "reasoning_field": "delta.bar" }
             }"#,
         )
         .unwrap();
         let resp = p.response.expect("response was Some");
-        assert_eq!(resp.error_envelope.as_deref(), Some("openai"));
-    }
-
-    #[test]
-    fn stream_done_marker_deserialises_all_three_variants() {
-        // The on-disk wire form is the lowercased variant — verify
-        // every literal the cp-api spec promises.
-        for (raw, expected) in [
-            ("required", StreamDoneMarker::Required),
-            ("optional", StreamDoneMarker::Optional),
-            ("none", StreamDoneMarker::None),
-        ] {
-            let resp: ResponseOverrides =
-                serde_json::from_str(&format!(r#"{{"stream_done_marker":"{raw}"}}"#)).unwrap();
-            assert_eq!(resp.stream_done_marker, Some(expected));
-        }
-    }
-
-    #[test]
-    fn stream_done_marker_rejects_unknown_variant() {
-        // Closed enum — uppercase or unknown variants must fail loudly.
-        let r: Result<ResponseOverrides, _> =
-            serde_json::from_str(r#"{"stream_done_marker":"Required"}"#);
-        assert!(r.is_err());
-
-        let r: Result<ResponseOverrides, _> =
-            serde_json::from_str(r#"{"stream_done_marker":"maybe"}"#);
-        assert!(r.is_err());
+        assert_eq!(resp.reasoning_field.as_deref(), Some("delta.bar"));
     }
 
     #[test]
@@ -1278,5 +1321,41 @@ mod tests {
         // so the dashboard reads sanely.
         let pk = pk_with_strip(r#"["Cookie", "x-trace", "cookie", "X-Trace"]"#);
         assert_eq!(pk.strip_headers, vec!["cookie", "x-trace"]);
+    }
+
+    #[test]
+    fn provider_key_tls_post_quantum_key_exchange_override_semantics() {
+        // Omitted -> None -> noop
+        let default_tls: ProviderKeyTls = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(default_tls.post_quantum_key_exchange, None);
+        assert!(default_tls.is_noop());
+        let serialized = serde_json::to_string(&default_tls).unwrap();
+        assert!(!serialized.contains("post_quantum_key_exchange"));
+
+        // Explicit false -> not noop
+        let disabled: ProviderKeyTls =
+            serde_json::from_str(r#"{"post_quantum_key_exchange":false}"#).unwrap();
+        assert_eq!(disabled.post_quantum_key_exchange, Some(false));
+        assert!(!disabled.is_noop());
+
+        // Explicit true -> NOT noop (can override gateway-wide upstream.tls.post_quantum_key_exchange=false)
+        let enabled: ProviderKeyTls =
+            serde_json::from_str(r#"{"post_quantum_key_exchange":true}"#).unwrap();
+        assert_eq!(enabled.post_quantum_key_exchange, Some(true));
+        assert!(!enabled.is_noop());
+
+        let key = pk(serde_json::json!({
+            "display_name": "pqc-override",
+            "api_key": "sk-x",
+            "api_base": "https://api.example.com/v1",
+            "tls": {"post_quantum_key_exchange": true},
+        }));
+        let conn = key
+            .upstream_connection()
+            .expect("explicit true must produce a dedicated UpstreamConnection");
+        assert_eq!(
+            conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
+            Some(true)
+        );
     }
 }

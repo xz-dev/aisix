@@ -9,6 +9,7 @@ import { stringify as yamlStringify } from "yaml";
 import { pickFreePorts } from "./ports.js";
 import { EtcdClient, etcdEndpoint } from "./etcd.js";
 import { harnessRequest } from "./http.js";
+import { E2E_ID_SIGNING_KEY } from "./job-ids.js";
 
 export interface AppOverrides {
   /**
@@ -32,6 +33,14 @@ export interface AppOverrides {
   prometheusPath?: string;
   /** Extra raw config keys merged into the YAML at the top level. */
   extra?: Record<string, unknown>;
+  /**
+   * The startup `id_signing_key` the files / batches / fine-tuning surface
+   * signs its ids with, and `/v1/responses` seals carried reasoning state
+   * under. Defaults to {@link E2E_ID_SIGNING_KEY}, so every case can drive
+   * both; `null` leaves it unset, for a case that seeds an `id_signing_key`
+   * resource instead or wants the 503 (or no carried state).
+   */
+  idSigningKey?: string | null;
   /**
    * `proxy.real_ip` block (#492). Merged into the base proxy config so
    * the listener addr is preserved. Configures nginx-style trusted-proxy
@@ -76,7 +85,13 @@ export interface AppOverrides {
    * serves plain HTTP on.
    */
   proxyListeners?: Array<{
-    tls?: { cert_file: string; key_file: string };
+    /** The entry's `tls` block, written as given. */
+    tls?: {
+      cert_file: string;
+      key_file: string;
+      min_version?: string;
+      key_exchange_groups?: string[];
+    };
     /** Bind host; defaults to `127.0.0.1`. `::` binds dual-stack, still reached at 127.0.0.1. */
     host?: string;
   }>;
@@ -283,6 +298,7 @@ const BIN_PATH =
   process.env.AISIX_BIN ?? join(process.cwd(), "..", "..", "target", "debug", "aisix");
 const READY_TIMEOUT_MS = 10_000;
 const SHUTDOWN_GRACE_MS = 3_000;
+const KILL_WAIT_MS = 10_000;
 
 /**
  * Suite-wide `proxy.thread_per_core`, from `E2E_THREAD_PER_CORE`, so CI
@@ -458,6 +474,9 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
           }
         : {}),
     },
+    ...(overrides.idSigningKey === null
+      ? {}
+      : { id_signing_key: overrides.idSigningKey ?? E2E_ID_SIGNING_KEY }),
     admin: adminEnabled
       ? { addr: `127.0.0.1:${adminPort}`, admin_keys: [adminKey] }
       : { addr: `127.0.0.1:${adminPort}`, enabled: false },
@@ -621,13 +640,18 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     }
   } catch (err) {
     const detail = exitErr ?? "still running";
-    await terminate(child);
-    // `exit` can precede the final pipe data. Assertions need the full
-    // diagnostic, including an error between startup logs and a backtrace.
-    await closed;
+    let killErr = "";
+    try {
+      await terminate(child);
+      // `exit` can precede the final pipe data. Assertions need the full
+      // diagnostic, including an error between startup logs and a backtrace.
+      await closed;
+    } catch (e) {
+      killErr = `\n  ${(e as Error).message}`;
+    }
     await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
     throw new Error(
-      `${(err as Error).message}\n  binary state: ${detail}\n  stderr:\n${stderrBuf}`,
+      `${(err as Error).message}\n  binary state: ${detail}${killErr}\n  stderr:\n${stderrBuf}`,
     );
   }
 
@@ -659,13 +683,10 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       child.stdout?.resume();
     },
     signal(signal: NodeJS.Signals) {
-      if (child.exitCode === null) child.kill(signal);
+      if (!hasExited(child)) child.kill(signal);
     },
     waitForExit(timeoutMs = 10_000) {
-      // A signal-terminated child has exitCode === null and signalCode
-      // set — both mean "already exited", and the exit event will not
-      // fire again for a late listener.
-      if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+      if (hasExited(child)) return Promise.resolve();
       return new Promise<void>((resolve, reject) => {
         const onExit = () => {
           clearTimeout(timer);
@@ -679,8 +700,11 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       });
     },
     async exit() {
-      await terminate(child);
-      await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
+      try {
+        await terminate(child);
+      } finally {
+        await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
+      }
     },
     async stop() {
       await terminate(child);
@@ -735,17 +759,29 @@ export async function waitForReady(url: string, timeoutMs: number, bearer?: stri
   );
 }
 
+/**
+ * A child terminated by a signal has `exitCode === null` and `signalCode`
+ * set, and its `exit` event has already fired — a listener attached now
+ * would wait forever. Every liveness check goes through here.
+ */
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 async function terminate(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
+  if (hasExited(child)) return;
+  const exited = new Promise<void>((r) => child.once("exit", () => r()));
   child.kill("SIGTERM");
-  const exited = await Promise.race([
-    new Promise<boolean>((r) => child.once("exit", () => r(true))),
-    sleep(SHUTDOWN_GRACE_MS).then(() => false),
-  ]);
-  if (!exited && child.exitCode === null) {
-    child.kill("SIGKILL");
-    await new Promise<void>((r) => child.once("exit", () => r()));
-  }
+  if (await Promise.race([exited.then(() => true), sleep(SHUTDOWN_GRACE_MS).then(() => false)])) return;
+  // Names the gateway that ignored SIGTERM; the spec's own output is the
+  // only place a slow shutdown is otherwise visible.
+  console.warn(`aisix pid ${child.pid} still running ${SHUTDOWN_GRACE_MS}ms after SIGTERM; sending SIGKILL`);
+  child.kill("SIGKILL");
+  if (await Promise.race([exited.then(() => true), sleep(KILL_WAIT_MS).then(() => false)])) return;
+  throw new Error(
+    `aisix pid ${child.pid} did not exit within ${KILL_WAIT_MS}ms of SIGKILL ` +
+      `(exitCode=${child.exitCode} signalCode=${child.signalCode} killed=${child.killed})`,
+  );
 }
 
 async function cleanup(

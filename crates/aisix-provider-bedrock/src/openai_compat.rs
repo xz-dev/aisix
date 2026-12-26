@@ -13,14 +13,12 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use aisix_gateway::content_part::{parse_part, ContentPart, MediaSource};
-use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
 use aisix_gateway::{
-    BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse, Role,
-    SseDecoder, SseEvent,
+    BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatFormat, ChatResponse, SseDecoder,
+    SseEvent,
 };
 use aisix_provider_openai::wire::{
-    build_request, messages_with_system_policy, response_into_chat_response,
+    build_request, messages_with_system_policy, response_into_chat_response_from,
     stream_chunk_into_chat_chunks, translated_chat_has_mid_instruction, with_system_placement_hint,
     DeveloperRoleMode, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
@@ -154,68 +152,6 @@ fn shape_body(body: &mut Value) {
     }
 }
 
-/// A user turn's remote image URLs, inlined as `data:` URLs from what the
-/// gateway downloaded for them.
-///
-/// The second value is the request's deadline less the time the downloads
-/// took, which is what the upstream call has left.
-async fn inline_remote_images<'a>(
-    req: Cow<'a, ChatFormat>,
-    ctx: &BridgeContext,
-) -> Result<(Cow<'a, ChatFormat>, Option<Duration>), BridgeError> {
-    let fetched = fetch_media_urls(&req, ctx, Encoding::Base64, |m| {
-        m.kind == aisix_gateway::content_part::MediaKind::Image
-    })
-    .await?;
-    let deadline = fetched.charge(ctx).deadline;
-    let mut req = req;
-    let rewrites: Vec<(usize, usize, String)> = req
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.role, Role::User | Role::System | Role::Developer))
-        .flat_map(|(mi, m)| {
-            m.content_blocks
-                .iter()
-                .flatten()
-                .enumerate()
-                .filter_map(move |(pi, block)| {
-                    let Ok(ContentPart::Media(media)) = parse_part(block) else {
-                        return None;
-                    };
-                    let MediaSource::Uri { uri, .. } = media.source else {
-                        return None;
-                    };
-                    Some((mi, pi, uri.to_string()))
-                })
-        })
-        .collect();
-    for (mi, pi, uri) in rewrites {
-        let Some(download) = fetched.take(&uri) else {
-            continue;
-        };
-        let data_url = format!(
-            "data:{};base64,{}",
-            download.mime_type,
-            download.data.into_base64()
-        );
-        if let Some(block) = req.to_mut().messages[mi]
-            .content_blocks
-            .as_mut()
-            .and_then(|b| b.get_mut(pi))
-        {
-            match block.get_mut("image_url") {
-                Some(Value::Object(image_url)) => {
-                    image_url.insert("url".into(), Value::String(data_url));
-                }
-                Some(slot) => *slot = Value::String(data_url),
-                None => {}
-            }
-        }
-    }
-    Ok((req, deadline))
-}
-
 /// The endpoint URL: the provider key's `api_base` when set, else the
 /// region's bedrock-runtime host, with the Chat Completions path appended
 /// unless the base already carries it.
@@ -241,7 +177,7 @@ fn authenticated_headers(
     mut headers: Vec<(String, String)>,
     body: &[u8],
 ) -> Result<http::HeaderMap, BridgeError> {
-    let auth = auth_headers(auth, region, url, &headers, body)?;
+    let auth = auth_headers(auth, region, "POST", url, &headers, body)?;
     headers.extend(auth);
     let mut map = http::HeaderMap::new();
     for (name, value) in headers {
@@ -397,25 +333,50 @@ async fn send(
     model_id: &str,
     stream: bool,
 ) -> Result<(reqwest::Response, Instant, Option<Duration>), BridgeError> {
-    let (req, deadline) = inline_remote_images(req, ctx).await?;
+    // This endpoint reads no media URL itself: every image, and a file the
+    // translation referenced by URL, is downloaded and sent inline — a PDF
+    // as a `file` part.
+    let (req, charged) =
+        aisix_provider_openai::remote_media::inline_remote_media(req, ctx, true).await?;
+    let deadline = charged.deadline;
     let (body, has_mid_instruction) = {
         let messages =
             messages_with_system_policy(&req, DeveloperRoleMode::Preserve, false, &ctx.model);
         let mut body = serde_json::to_value(build_request(
             &req,
-            capability_id(model_id),
+            &capability_id(model_id),
             &messages,
             stream,
         ))
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         shape_body(&mut body);
+        let mut messages_field = Some("messages");
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            use aisix_gateway::body_overrides as o;
+            messages_field =
+                o::apply_param_renames_tracking(&mut body, &r.param_renames, messages_field);
+            if let Some(constraints) = &r.param_constraints {
+                o::apply_param_constraints(&mut body, constraints);
+            }
+            // A default `max_tokens` fills a cap the caller did not send, so
+            // it is converted as `shape_body` converted the caller's own.
+            let had_max_tokens = body.get("max_tokens").is_some();
+            o::apply_default_body_fields(&mut body, &r.default_body_fields);
+            if !had_max_tokens {
+                aisix_provider_openai::reasoning::apply_default_token_cap(
+                    &mut body,
+                    &r.param_renames,
+                );
+            }
+            o::apply_drop_params(&mut body, &r.drop_params);
+        }
         let bytes = bytes::Bytes::from(
             serde_json::to_vec(&body)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
         );
         (
             bytes,
-            translated_chat_has_mid_instruction(&req, &body, Some("messages")),
+            translated_chat_has_mid_instruction(&req, &body, messages_field),
         )
     };
     drop(req);
@@ -497,7 +458,7 @@ pub(crate) async fn chat(
         aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
     })
     .await?;
-    let mut chat = response_into_chat_response(parsed);
+    let mut chat = response_into_chat_response_from(parsed, &ctx.provider_key_id);
     if chat.id.is_empty() {
         chat.id = request_id;
     }
@@ -518,9 +479,9 @@ pub(crate) async fn chat_stream(
     let (resp, _, _) = send(&endpoint, req, ctx, model_id, true).await?;
     let request_id = request_id_header(resp.headers());
     let byte_stream = aisix_gateway::upstream_sse_stream(resp);
+    let mut indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
     let stream = async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut indexer = ToolCallIndexer::default();
         let mut minted: Vec<((u32, u64), String)> = Vec::new();
         let mut byte_stream = Box::pin(byte_stream);
         'outer: while let Some(next) = byte_stream.next().await {

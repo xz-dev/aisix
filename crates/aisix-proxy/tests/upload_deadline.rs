@@ -113,7 +113,7 @@ fn app(api_base: &str, stream_timeout_ms: u64) -> axum::Router {
 fn app_with(api_base: &str, timeout_ms: u64, stream_timeout_ms: u64) -> axum::Router {
     let snapshot = AisixSnapshot::new();
     let pk: ProviderKey = serde_json::from_value(json!({
-        "display_name": "deaf", "secret": "test-upstream-credential",
+        "display_name": "deaf", "api_key": "test-upstream-credential",
         "api_base": api_base, "provider": "openai", "adapter": "openai"
     }))
     .unwrap();

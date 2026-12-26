@@ -38,7 +38,7 @@ pub use config::{
     DebugListenerConfig, EtcdConfig, EtcdTlsConfig, HeapProfilingConfig, HistogramBucketsConfig,
     ManagedConfig, ObservabilityConfig, ProxyConfig, ProxyListener, RateLimitBackend,
     RateLimitConfig, RealIpConfig, RedisConnConfig, RedisMode, RequestIdConfig, TlsConfig,
-    UrlRewriteRule, CREDENTIAL_HEADERS,
+    TlsMinVersion, UpstreamTlsConfig, UrlRewriteRule, CREDENTIAL_HEADERS,
 };
 pub use config_status::{
     hash_entries, AppliedSnapshot, ConfigMetricsView, ConfigRejectionSnapshot, ConfigState,
@@ -68,11 +68,11 @@ pub use models::{
     ObservabilityExporter, ParamConstraints, PassthroughAuthMode, PassthroughCredentialMode,
     PassthroughRoute, PolicyScope, PolicyWindow, ProviderApis, ProviderKey, RateLimit,
     RateLimitPolicy, RateLimitWindowType, RequestOverrides, ResponseOverrides, Routing,
-    RoutingStrategy, RoutingTarget, SchemaError, StreamDoneMarker, Tags, Team, TelemetryKind,
-    TelemetryTags, User, WhenAllUnavailablePolicy, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
+    RoutingStrategy, RoutingTarget, SchemaError, Tags, Team, TelemetryKind, TelemetryTags, User,
+    WhenAllUnavailablePolicy, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use resource::{Resource, ResourceEntry};
 pub use sched::{demote_current_thread, run_demoted};
 pub use similarity::{best_similarity, best_similarity_by, cosine_similarity};
-pub use snapshot::{ResourceTable, SnapshotHandle};
+pub use snapshot::{PrepareSnapshot, ResourceTable, SnapshotHandle};
 pub use version::{BUILD_VERSION, HEARTBEAT_VERSION};

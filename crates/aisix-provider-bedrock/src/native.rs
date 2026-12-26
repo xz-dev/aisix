@@ -16,23 +16,29 @@ use aisix_provider_anthropic::platform::{self, Platform};
 use aws_sdk_bedrockruntime::error::SdkError;
 use aws_sdk_bedrockruntime::primitives::Blob;
 use aws_sdk_bedrockruntime::types::error::ResponseStreamError;
-use aws_sdk_bedrockruntime::types::{CountTokensInput, InvokeModelTokensRequest, ResponseStream};
+use aws_sdk_bedrockruntime::types::{
+    ConverseTokensRequest, CountTokensInput, InvokeModelTokensRequest, Message, ResponseStream,
+    SystemContentBlock, ToolConfiguration,
+};
 use serde_json::Value;
 
 use crate::bridge::{
-    strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge, BedrockPublisher,
-    BedrockSecret,
+    capability_id, strip_region_prefix, upstream_model, validate_model_id_chars, BedrockBridge,
+    BedrockPublisher, BedrockSecret, StableJsonBodyInterceptor,
 };
 
 /// Whether `/v1/messages` for `upstream_id` takes Bedrock's own Anthropic
-/// route: an `anthropic.` model id, region prefix or not, and an ARN that
-/// names a Claude model. An ARN that hides its model (an application
-/// inference profile) keeps the chat translation.
+/// route: a Claude model, addressed by its id (region prefix or not), an
+/// inference profile ARN, an ARN with a path segment naming one (a custom
+/// model), or an application inference profile ARN once resolved
+/// ([`crate::profile`]). An unresolved application inference profile keeps
+/// the chat translation.
 pub(crate) fn serves_anthropic_messages(upstream_id: &str) -> bool {
-    if upstream_id.starts_with("arn:") {
-        return upstream_id.contains("claude");
-    }
     BedrockPublisher::from_model_id(upstream_id) == Some(BedrockPublisher::Anthropic)
+        || crate::bridge::is_arn(upstream_id)
+            && upstream_id.split('/').skip(1).any(|segment| {
+                BedrockPublisher::from_model_id(segment) == Some(BedrockPublisher::Anthropic)
+            })
 }
 
 impl BedrockBridge {
@@ -43,6 +49,7 @@ impl BedrockBridge {
     ) -> Result<NativeMessages, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
         let fetched = fetch_urls(platform::media_urls(&body), ctx, Encoding::Base64).await?;
         let charged = fetched.charge(ctx);
@@ -52,7 +59,16 @@ impl BedrockBridge {
         drop(fetched);
         let mut betas = platform::header_betas(ctx.client_headers.as_deref());
         betas.extend(crate::bridge::header_betas(ctx));
-        platform::shape_request(&mut body, Platform::Bedrock, upstream_id, betas);
+        platform::shape_request(
+            &mut body,
+            Platform::Bedrock,
+            betas,
+            ctx.provider_key.request.as_ref(),
+        );
+        // After the shaping, which can add fields of its own.
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+        }
         let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
@@ -154,11 +170,16 @@ impl BedrockBridge {
     ) -> Result<Value, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         // CountTokens names the base model: no inference-profile prefix, no
-        // ARN path.
-        let tail = upstream_id.rsplit('/').next().unwrap_or(upstream_id);
-        let model_id = strip_region_prefix(tail);
-        let invoke = platform::bedrock_count_tokens_invoke_body(&body, upstream_id);
+        // ARN path, the model an application inference profile routes to.
+        let capability = capability_id(upstream_id);
+        let model_id = strip_region_prefix(&capability);
+        let mut invoke =
+            platform::bedrock_count_tokens_invoke_body(&body, ctx.provider_key.request.as_ref());
+        if let Some(r) = ctx.provider_key.request.as_ref() {
+            aisix_gateway::body_overrides::apply_drop_params(&mut invoke, &r.drop_params);
+        }
         let bytes = Vec::from(
             aisix_gateway::json_body(&invoke)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
@@ -183,14 +204,84 @@ impl BedrockBridge {
             // bedrock-runtime's CountTokens does not count every Claude model
             // (those Bedrock serves only through cross-region inference); AWS
             // counts them on Bedrock Mantle's Anthropic count_tokens instead.
-            Err(BridgeError::UpstreamStatus {
-                status: 400 | 404, ..
-            }) if model_id.to_ascii_lowercase().contains("claude") => {
-                aisix_gateway::response_tap::clear_upstream_body();
-                mantle_count_tokens(&body, model_id, ctx).await
+            // The same 400 also refuses an invalid body, so when Mantle refuses
+            // too the caller gets CountTokens' own error, as from `/v1/messages`;
+            // a transient Mantle failure stays the caller's to retry.
+            Err(
+                runtime_error @ BridgeError::UpstreamStatus {
+                    status: 400 | 404, ..
+                },
+            ) if model_id.to_ascii_lowercase().contains("claude") => {
+                let runtime_response = aisix_gateway::response_tap::take_upstream_response();
+                match mantle_count_tokens(&body, model_id, ctx).await {
+                    Ok(count) => Ok(count),
+                    Err(mantle_error) if is_transient(&mantle_error) => Err(mantle_error),
+                    Err(mantle_error) => {
+                        tracing::warn!(
+                            model = model_id,
+                            error = %mantle_error,
+                            "Bedrock Mantle count_tokens failed; returning CountTokens' error"
+                        );
+                        if let Some(captured) = runtime_response {
+                            aisix_gateway::response_tap::restore_upstream_response(captured);
+                        }
+                        Err(runtime_error)
+                    }
+                }
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// `CountTokens` over Converse content, for the models Bedrock's
+    /// Anthropic routes do not serve. The answer, a refusal included, is
+    /// Bedrock's own.
+    pub(crate) async fn count_converse_tokens(
+        &self,
+        system: Vec<SystemContentBlock>,
+        messages: Vec<Message>,
+        tool_config: Option<ToolConfiguration>,
+        ctx: &BridgeContext,
+        upstream_id: &str,
+    ) -> Result<u64, BridgeError> {
+        // The base model, as in `native_count_tokens`, or the ARN when the
+        // model behind it is not known.
+        let capability = capability_id(upstream_id);
+        let model_id = match BedrockPublisher::from_model_id(&capability) {
+            Some(_) => strip_region_prefix(&capability),
+            None => upstream_id,
+        };
+        let input = CountTokensInput::Converse(
+            ConverseTokensRequest::builder()
+                .set_system((!system.is_empty()).then_some(system))
+                .set_messages(Some(messages))
+                .set_tool_config(tool_config)
+                .build(),
+        );
+        let client = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now();
+        let counted = client
+            .count_tokens()
+            .model_id(model_id)
+            .input(input)
+            .customize()
+            .interceptor(StableJsonBodyInterceptor::for_converse_count(ctx))
+            .send()
+            .await
+            .map_err(|e| crate::errors::sdk_error(e, started, ctx.deadline))?;
+        u64::try_from(counted.input_tokens()).map_err(|_| {
+            BridgeError::UpstreamDecode("CountTokens answered a negative count".into())
+        })
+    }
+}
+
+fn is_transient(error: &BridgeError) -> bool {
+    match error {
+        BridgeError::UpstreamStatus { status, .. } => *status == 429 || *status >= 500,
+        BridgeError::Timeout { .. }
+        | BridgeError::Transport(_)
+        | BridgeError::TransportWithDiagnostic { .. } => true,
+        _ => false,
     }
 }
 
@@ -246,6 +337,16 @@ async fn mantle_count_tokens(
             count.insert(key.to_string(), v.clone());
         }
     }
+    // The fields the provider key's body overrides name, as on InvokeModel,
+    // where the gateway keeps `stream` and `metadata` to itself.
+    for key in platform::override_fields(ctx.provider_key.request.as_ref()) {
+        if matches!(key, "stream" | "metadata") {
+            continue;
+        }
+        if let (false, Some(v)) = (count.contains_key(key), body.get(key)) {
+            count.insert(key.to_string(), v.clone());
+        }
+    }
     // A display cannot change the count, and Bedrock refuses some values.
     if let Some(thinking) = count.get_mut("thinking").and_then(Value::as_object_mut) {
         thinking.remove("display");
@@ -261,7 +362,8 @@ async fn mantle_count_tokens(
         ("anthropic-version".to_string(), "2023-06-01".to_string()),
     ];
     let auth = creds.request_auth(ctx.deadline).await?;
-    let signed = crate::bridge::auth_headers(&auth, creds.region(), &url, &unsigned, &bytes)?;
+    let signed =
+        crate::bridge::auth_headers(&auth, creds.region(), "POST", &url, &unsigned, &bytes)?;
 
     let client = aisix_gateway::upstream_tls::raw_client_for_provider_key(
         ctx.provider_key.upstream_connection().as_ref(),
@@ -409,11 +511,16 @@ mod tests {
 
         let cause = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "diagnostic marker");
         let error = SdkError::dispatch_failure(ConnectorError::io(Box::new(cause)));
-        let Err(BridgeError::Transport(detail)) = stream_error(&error) else {
+        let Err(BridgeError::TransportWithDiagnostic {
+            message,
+            diagnostic,
+        }) = stream_error(&error)
+        else {
             panic!("expected typed transport failure");
         };
-        assert!(detail.contains("native messages stream"));
-        assert!(detail.contains("diagnostic marker"));
+        assert_eq!(message, "connection reset");
+        assert!(diagnostic.contains("native messages stream"));
+        assert!(diagnostic.contains("diagnostic marker"));
     }
 
     #[test]
@@ -445,6 +552,7 @@ mod tests {
             "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
             "us.anthropic.claude-haiku-4-5-20251001-v1:0",
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-v1:0",
+            "arn:aws:bedrock:us-east-1:123456789012:custom-model/anthropic.claude-3-haiku-20240307-v1:0:200k/abc123",
         ] {
             assert!(serves_anthropic_messages(id), "{id}");
         }

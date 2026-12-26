@@ -60,6 +60,14 @@ const GEMINI_REPLY = {
   ],
   usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 1, totalTokenCount: 8 },
 };
+const CHAT_REPLY = {
+  id: "chatcmpl-media",
+  object: "chat.completion",
+  created: 0,
+  model: "gpt-4.1",
+  choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+  usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 },
+};
 const CONVERSE_REPLY = {
   output: { message: { role: "assistant", content: [{ text: "ok" }] } },
   stopReason: "end_turn",
@@ -100,6 +108,8 @@ async function startMediaServer(): Promise<MediaServer> {
       case "/pad-a.png":
       case "/pad-b.png":
         return send(200, "image/png", Buffer.concat([PNG, Buffer.alloc(PAD_BYTES - PNG.length, 7)]));
+      case "/pad.pdf":
+        return send(200, "application/pdf", Buffer.concat([PDF, Buffer.alloc(PAD_BYTES - PDF.length, 7)]));
       case "/big.png":
         return send(200, "image/png", Buffer.alloc(MAX_BYTES * 2, 1));
       case "/to-private.png":
@@ -118,6 +128,8 @@ async function startMediaServer(): Promise<MediaServer> {
         return send(404, "text/plain", "not found");
     }
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -152,12 +164,16 @@ async function startUpstream(): Promise<RecordingUpstream> {
         ? GEMINI_REPLY
         : path.endsWith("/converse")
           ? CONVERSE_REPLY
-          : ANTHROPIC_REPLY;
+          : path.endsWith("/chat/completions")
+            ? CHAT_REPLY
+            : ANTHROPIC_REPLY;
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(reply));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -412,19 +428,6 @@ describe("chat media content parts → native provider media shapes", () => {
     // Bare base64 where a URL belongs is quoted back cut short, not whole.
     const echoed = await refused("media-gemini", user(image("A".repeat(100_000))));
     expect(echoed.length).toBeLessThan(400);
-    expect(
-      await refused("media-gemini", [
-        { role: "user", content: "look" },
-        {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            { id: "call_1", type: "function", function: { name: "snap", arguments: "{}" } },
-          ],
-        },
-        { role: "tool", tool_call_id: "call_1", content: [image(`data:image/png;base64,${PNG_B64}`)] },
-      ]),
-    ).toMatch(/^messages\[2\]\.content\[0\]: a tool result can carry only text/);
   });
 
   test("anthropic: images and PDFs become base64 or url sources", async (ctx) => {
@@ -713,9 +716,21 @@ describe("chat media URLs with upstream.media_fetch.enabled: false", () => {
       model_name: "amazon.nova-pro-v1:0",
       provider_key_id: pk.id,
     });
+    const chatPk = await seed.createProviderKey({
+      display_name: "media-off-openai-pk",
+      provider: "openai",
+      api_key: "sk-media-off",
+      api_base: "http://127.0.0.1:9",
+    });
+    await seed.createModel({
+      display_name: "media-off-chat",
+      provider: "openai",
+      model_name: "gpt-4.1",
+      provider_key_id: chatPk.id,
+    });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["media-off-nova"],
+      allowed_models: ["media-off-nova", "media-off-chat"],
     });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -750,6 +765,33 @@ describe("chat media URLs with upstream.media_fetch.enabled: false", () => {
     expect(res.status, body).toBe(400);
     expect(JSON.parse(body).error.message).toContain("Amazon Bedrock does not read media from a URL");
     expect(media.hits.get("/cat.png") ?? 0).toBe(0);
+  });
+
+  test("a URL document converted for a Chat Completions upstream is refused, from a user turn and from a tool", async (ctx) => {
+    if (!etcdReachable || !app || !media) return ctx.skip();
+    const doc = { type: "document", source: { type: "url", url: `http://localhost:${media.port}/r.pdf` } };
+    const inUserTurn = [{ role: "user", content: [text("Summarise this."), doc] }];
+    const inToolResult = [
+      { role: "user", content: "Read the report." },
+      { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "fetch", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: [doc] }] },
+    ];
+    for (const messages of [inUserTurn, inToolResult]) {
+      const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": CALLER, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "media-off-chat",
+          max_tokens: 16,
+          tools: [{ name: "fetch", input_schema: { type: "object", properties: {} } }],
+          messages,
+        }),
+      });
+      const body = await res.text();
+      expect(res.status, body).toBe(400);
+      expect(JSON.parse(body).error.message).toContain("a Chat Completions file part cannot reference a URL");
+    }
+    expect(media.hits.get("/r.pdf") ?? 0).toBe(0);
   });
 });
 
@@ -791,9 +833,27 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
       model_name: "amazon.nova-pro-v1:0",
       provider_key_id: pk.id,
     });
+    const chatPk = await seed.createProviderKey({
+      display_name: "media-total-openai-pk",
+      provider: "openai",
+      api_key: "sk-media-total",
+      api_base: upstream.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "media-total-chat",
+      provider: "openai",
+      model_name: "gpt-4.1",
+      provider_key_id: chatPk.id,
+    });
+    await seed.createModel({
+      display_name: "media-total-bedrock-claude",
+      provider: "bedrock",
+      model_name: "anthropic.claude-3-5-haiku-20241022-v1:0",
+      provider_key_id: pk.id,
+    });
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
-      allowed_models: ["media-total-nova"],
+      allowed_models: ["media-total-nova", "media-total-chat", "media-total-bedrock-claude"],
     });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -827,7 +887,7 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
     const inbound = Buffer.byteLength(JSON.stringify(body));
     expect(inbound).toBeLessThan(LIMIT);
     const m = message.match(
-      /request body \((\d+) bytes\) plus downloaded media \((\d+) bytes\) exceeds the (\d+)-byte/,
+      /request body \((\d+) bytes\) plus media from URLs \((\d+) bytes, one copy for each part that references a URL\) exceeds the (\d+)-byte/,
     );
     expect(m, message).not.toBeNull();
     expect(Number(m![1])).toBe(inbound);
@@ -877,6 +937,108 @@ describe("chat media downloads count against proxy.request_body_limit_bytes", ()
     expect(JSON.parse(viaMessages.text).error.type).toBe("request_too_large");
     expectCountsTheDownload(JSON.parse(viaMessages.text).error.message, messagesBody);
   });
+
+  /** The downloaded-media count in a 413: every part that names a URL
+   * carries its own copy, so a repeated URL counts once per naming. */
+  function downloadedBytes(message: string): number {
+    const m = message.match(/plus media from URLs \((\d+) bytes/);
+    expect(m, message).not.toBeNull();
+    return Number(m![1]);
+  }
+
+  test("a URL named twice counts twice: an image to Bedrock Converse", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const before = upstream.received.length;
+    const body = {
+      model: "media-total-nova",
+      messages: [
+        { role: "user", content: [text("hi"), image(url("/pad-a.png")), image(url("/pad-a.png"))] },
+      ],
+    };
+    const res = await send("/v1/chat/completions", body);
+    expect(res.status, res.text).toBe(413);
+    const error = JSON.parse(res.text).error;
+    expect(error.type).toBe("invalid_request_error");
+    expectCountsTheDownload(error.message, body);
+    expect(downloadedBytes(error.message)).toBe(2 * PAD_BYTES);
+    expect(upstream.received.length).toBe(before);
+  });
+
+  test("a URL named twice counts twice: a document translated for a Chat Completions upstream", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const doc = { type: "document", source: { type: "url", url: url("/pad.pdf") } };
+    const once = await send("/v1/messages", {
+      model: "media-total-chat",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, doc] }],
+    });
+    expect(once.status, once.text).toBe(200);
+
+    const before = upstream.received.length;
+    const body = {
+      model: "media-total-chat",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, doc, doc] }],
+    };
+    const twice = await send("/v1/messages", body);
+    expect(twice.status, twice.text).toBe(413);
+    const error = JSON.parse(twice.text).error;
+    expect(error.type).toBe("request_too_large");
+    expectCountsTheDownload(error.message, body);
+    expect(downloadedBytes(error.message)).toBe(2 * PAD_BYTES);
+    expect(upstream.received.length).toBe(before);
+  });
+
+  test("a URL named twice counts twice: Claude on Bedrock through its own Messages route", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const img = { type: "image", source: { type: "url", url: url("/pad-a.png") } };
+    const once = await send("/v1/messages", {
+      model: "media-total-bedrock-claude",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, img] }],
+    });
+    expect(once.status, once.text).toBe(200);
+    expect(upstream.received.at(-1)!.path).toMatch(/\/invoke$/);
+
+    const before = upstream.received.length;
+    const body = {
+      model: "media-total-bedrock-claude",
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }, img, img] }],
+    };
+    const twice = await send("/v1/messages", body);
+    expect(twice.status, twice.text).toBe(413);
+    const error = JSON.parse(twice.text).error;
+    expect(error.type).toBe("request_too_large");
+    expectCountsTheDownload(error.message, body);
+    expect(downloadedBytes(error.message)).toBe(2 * PAD_BYTES);
+    expect(upstream.received.length).toBe(before);
+  });
+
+  // Converse takes only text from a system turn, so its media there is
+  // neither sent nor downloaded, and is not counted.
+  test("a URL in a system turn an upstream takes only text from is not counted", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !media) return ctx.skip();
+    const repeated = await send("/v1/chat/completions", {
+      model: "media-total-nova",
+      messages: [
+        { role: "system", content: [text("be brief"), image(url("/pad-a.png"))] },
+        { role: "user", content: [text("hi"), image(url("/pad-a.png"))] },
+      ],
+    });
+    expect(repeated.status, repeated.text).toBe(200);
+
+    const hits = media.hits.get("/pad-b.png") ?? 0;
+    const systemOnly = await send("/v1/chat/completions", {
+      model: "media-total-nova",
+      messages: [
+        { role: "system", content: [text("be brief"), image(url("/pad-b.png"))] },
+        { role: "user", content: [text("hi"), image(url("/pad-a.png"))] },
+      ],
+    });
+    expect(systemOnly.status, systemOnly.text).toBe(200);
+    expect(media.hits.get("/pad-b.png") ?? 0).toBe(hits);
+  });
 });
 
 /** A forward proxy on loopback: absolute-form `http://` requests are
@@ -906,6 +1068,8 @@ async function startForwardProxy(): Promise<{
     out.on("error", () => res.destroy());
     req.pipe(out);
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     seen.push(`CONNECT ${req.url}`);
     const [host, port] = (req.url ?? "").split(":");
@@ -962,6 +1126,8 @@ async function startHttpsMediaServer(): Promise<
       res.end(PNG);
     },
   );
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   let connections = 0;
   server.on("connection", () => {
     connections += 1;

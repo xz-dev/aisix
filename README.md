@@ -20,8 +20,7 @@ forever.
 [**Start free**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=ai-gateway) ·
 [**Documentation**](https://docs.api7.ai/ai-gateway/) ·
 [**Quickstart**](https://docs.api7.ai/ai-gateway/getting-started/gateway-quickstart) ·
-[**AISIX Enterprise and AISIX Cloud**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud) ·
-[**Roadmap**](ROADMAP.md)
+[**AISIX Enterprise and AISIX Cloud**](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud)
 
 <br>
 
@@ -225,7 +224,7 @@ OpenAI-shaped.
 | `azure-openai` | Azure OpenAI | Azure deployments · api-key / Entra ID |
 
 Plus specialized handling for vendor quirks (e.g. DeepSeek reasoning content) and dedicated
-**rerank / embeddings** vendors (Cohere, Jina). Details in
+**rerank / embeddings** vendors (Cohere, Jina, NVIDIA). Details in
 [adapter protocol families](https://docs.api7.ai/ai-gateway/providers/adapters).
 
 ## ☁️ Choose an AISIX Product
@@ -262,7 +261,7 @@ an API7-hosted commercial control plane.
 <p align="center">
   <em>The AISIX Enterprise and AISIX Cloud dashboard — overview metrics, multi-provider models, guardrails, budgets, and observability exporters across all your gateways.</em>
   <br><br>
-  <a href="https://aisix-demo.api7.ai/"><b>▶ Try the live dashboard demo — aisix-demo.api7.ai</b></a>
+  <a href="https://aisix.api7.cloud/signup"><b>Sign up for an AISIX Cloud trial</b></a>
 </p>
 
 | | AISIX OSS (this repo) | AISIX Enterprise | [AISIX Cloud](https://api7.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=cloud) |
@@ -278,7 +277,7 @@ an API7-hosted commercial control plane.
 
 → **Want centralized governance, budgets, and a dashboard?**
 **[Talk to API7](https://api7.ai/contact?utm_source=github&utm_medium=readme&utm_campaign=cloud)** about
-AISIX Enterprise or AISIX Cloud, or **[book a demo](https://api7.ai/contact?utm_source=github&utm_medium=readme&utm_campaign=demo)**.
+AISIX Enterprise or AISIX Cloud.
 
 ## 🏗️ Architecture
 
@@ -299,23 +298,10 @@ crates/
 ├── aisix-cache          memory + redis backends
 ├── aisix-redis          shared Redis connection for cache + rate limits
 ├── aisix-guardrails     pre/post content-policy hooks
+├── aisix-hooks          macros a program that embeds the gateway can replace
 ├── aisix-obs            tracing, metrics, access log, exporters
-└── aisix-server         the `aisix` binary — bootstrap + CLI
+└── aisix-server         the `aisix` library and binary — bootstrap + CLI
 ```
-
-## 🗺️ Roadmap
-
-Highlights on the [roadmap](ROADMAP.md); tracked live in
-[issues](https://github.com/api7/aisix/issues):
-
-- Semantic (embedding-similarity) response caching
-- More observability sinks — Langsmith, Helicone, Slack alerts
-- Prompt templates managed as gateway resources
-- Llama-Guard as a guardrail provider
-
-Shipped since this list was last written: the MCP gateway, the A2A agent gateway,
-OIDC/JWT inbound auth, Redis-backed distributed rate limiting, and the Lakera, Presidio,
-PII, and OpenAI Moderation guardrails — see **Features** above.
 
 ## 🛠️ Development
 

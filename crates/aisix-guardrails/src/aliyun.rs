@@ -49,15 +49,11 @@ use aisix_core::models::{AliyunTextModerationConfig, GuardrailHookPoint};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha1::Sha1;
 
 use crate::call_error::{CallClock, CallFailure};
 use crate::chunk::chunk_text;
 use crate::{Guardrail, GuardrailVerdict, StreamOutputPolicy};
-
-type HmacSha1 = Hmac<Sha1>;
 
 const ACTION: &str = "TextModerationPlus";
 const API_VERSION: &str = "2022-03-02";
@@ -106,18 +102,16 @@ impl AliyunTextModerationGuardrail {
         cfg: &AliyunTextModerationConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
+        let client = crate::http_client()?;
         let endpoint = cfg
             .endpoint
             .clone()
             .unwrap_or_else(|| format!("https://green-cip.{}.aliyuncs.com", cfg.region));
-        Self {
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             region: cfg.region.clone(),
@@ -134,7 +128,7 @@ impl AliyunTextModerationGuardrail {
             window_overlap_size: cfg.window_overlap_size,
             max_buffer_bytes: cfg.max_buffer_bytes,
             on_buffer_exceeded: cfg.on_buffer_exceeded.clone(),
-        }
+        })
     }
 
     /// Moderate one piece of text with the given service code. `session_id`
@@ -155,6 +149,9 @@ impl AliyunTextModerationGuardrail {
         fail_open: bool,
     ) -> GuardrailVerdict {
         for content in chunk_text(text, MAX_CONTENT_CHARS) {
+            if crate::chunk::is_blank(&content) {
+                continue;
+            }
             match self
                 .moderate_chunk(service, &content, session_id, fail_open)
                 .await
@@ -360,7 +357,8 @@ impl AliyunTextModerationGuardrail {
                 aliyun_request_id = %diag.request_id,
                 http_status = status.as_u16(),
                 aliyun_code = %diag.code,
-                "aliyun TextModerationPlus returned 4xx — check region/access keys configuration",
+                "aliyun TextModerationPlus returned {}",
+                http_4xx_meaning(status),
             );
             return (Err(clock.fail(AliyunFailure::ConfigError)), diag);
         }
@@ -385,13 +383,24 @@ impl AliyunTextModerationGuardrail {
             } else {
                 diag.risk_level.to_lowercase()
             }),
-            408 | 401 | 403 | 400 => {
+            408 | 401 | 403 => {
                 tracing::error!(
                     guardrail_name = %self.row_name,
                     aliyun_request_id = %diag.request_id,
                     aliyun_code = %diag.code,
                     aliyun_message = %diag.message_field(),
                     "aliyun TextModerationPlus auth/permission error — check access keys",
+                );
+                Err(AliyunFailure::ConfigError)
+            }
+            400 => {
+                tracing::error!(
+                    guardrail_name = %self.row_name,
+                    aliyun_request_id = %diag.request_id,
+                    aliyun_code = %diag.code,
+                    aliyun_message = %diag.message_field(),
+                    "aliyun TextModerationPlus {}",
+                    BODY_CODE_400_MEANING,
                 );
                 Err(AliyunFailure::ConfigError)
             }
@@ -548,10 +557,11 @@ pub(crate) fn sign(
 ) -> String {
     let sts = string_to_sign(params);
     let key = format!("{access_key_secret}&");
-    let mut mac =
-        HmacSha1::new_from_slice(key.as_bytes()).expect("HMAC accepts keys of any length");
-    mac.update(sts.as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    let key = aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        key.as_bytes(),
+    );
+    base64::engine::general_purpose::STANDARD.encode(aws_lc_rs::hmac::sign(&key, sts.as_bytes()))
 }
 
 /// Failure cause buckets. `bypass_tag()` maps to the strings stored in
@@ -579,6 +589,22 @@ impl AliyunFailure {
             Self::MalformedResponse => "aliyun_bad_response",
             Self::ConfigError => "aliyun_config_error",
         }
+    }
+}
+
+/// What a body `Code: 400` means: the call's parameters were refused (an
+/// invalid `service`, or content the service will not take), not its
+/// credentials. `aliyun_message` names which.
+pub(crate) const BODY_CODE_400_MEANING: &str =
+    "rejected the call's parameters (Code 400) — see aliyun_message; check the service and region";
+
+/// What an HTTP 4xx from an Aliyun RPC endpoint means, for the log: 401 and
+/// 403 are the credentials or the RAM policy, any other 4xx a request the
+/// endpoint refused.
+pub(crate) fn http_4xx_meaning(status: reqwest::StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 | 403 => "an auth/permission error (HTTP 4xx) — check the access keys and RAM policy",
+        _ => "a 4xx refusing the request — see aliyun_code; check the region and endpoint",
     }
 }
 
@@ -768,6 +794,7 @@ impl Guardrail for AliyunTextModerationGuardrail {
                 overlap_chars: self.window_overlap_size as usize,
                 max_buffer_bytes: self.max_buffer_bytes as usize,
                 on_exceeded_fail_open: self.on_buffer_exceeded == "fail_open",
+                hold_tail: false,
             },
         }
     }
@@ -780,7 +807,7 @@ impl Guardrail for AliyunTextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = collect_input_text(req);
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         self.moderate(SERVICE_INPUT, &text, None, self.fail_open)
@@ -795,7 +822,7 @@ impl Guardrail for AliyunTextModerationGuardrail {
             return GuardrailVerdict::Allow;
         }
         let text = resp.guardrail_output_text();
-        if text.is_empty() {
+        if crate::chunk::is_blank(&text) {
             return GuardrailVerdict::Allow;
         }
         // The upstream provider's request id is stable across all windows
@@ -858,6 +885,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -1654,6 +1682,7 @@ mod tests {
                 overlap_chars: 128,
                 max_buffer_bytes: 262_144,
                 on_exceeded_fail_open: false,
+                hold_tail: false,
             }
         );
         let mut g2 = build("http://unused", "high", true);
@@ -1701,7 +1730,8 @@ mod tests {
         }))
         .unwrap();
         let g =
-            AliyunTextModerationGuardrail::new("live-smoke", &cfg, GuardrailHookPoint::Both, false);
+            AliyunTextModerationGuardrail::new("live-smoke", &cfg, GuardrailHookPoint::Both, false)
+                .unwrap();
 
         // Benign prompt — expect RiskLevel "none".
         let (benign, benign_diag) = g.call(SERVICE_INPUT, "今天北京的天气怎么样？", None).await;

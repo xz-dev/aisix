@@ -20,14 +20,18 @@
 
 use std::borrow::Cow;
 
+use aisix_core::models::{MidConversationSystem, Model};
 use aisix_core::MappedEffort;
 use aisix_gateway::content_part::{
-    check_tool_result_parts, display_uri, parse_part, part_error, ContentPart, Media, MediaKind,
-    MediaSource,
+    display_uri, parse_part, part_error, ContentPart, Media, MediaKind, MediaSource,
+};
+use aisix_gateway::reasoning_envelope::{is_envelope, CarriedFields, EnvelopeKey, TurnState};
+use aisix_gateway::reasoning_state::{
+    Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
 };
 use aisix_gateway::structured_output::{
     apply_schema_limits, json_schema_from_response_format, seal_object_schemas,
-    ANTHROPIC_SCHEMA_LIMITS, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
+    ANTHROPIC_SCHEMA_LIMITS,
 };
 use aisix_gateway::{instructions, media_fetch::FetchedMedia};
 use aisix_gateway::{
@@ -154,7 +158,7 @@ impl<'a> AnthropicMessage<'a> {
     /// caller's tool-result reply 400s at the Anthropic upstream.
     pub(crate) fn tool_result(
         tool_use_id: &str,
-        content: &str,
+        content: serde_json::Value,
         cache_control: Option<&serde_json::Value>,
     ) -> Self {
         let mut block = serde_json::json!({
@@ -197,16 +201,21 @@ impl<'a> AnthropicMessage<'a> {
     /// flattened text. Empty content with no tool calls degrades to an
     /// empty text block so the message isn't dropped (Anthropic rejects
     /// an empty `content` array).
+    ///
+    /// `reasoning` is the turn's replayable Claude thinking, which leads
+    /// the turn as Claude produced it.
     pub(crate) fn assistant(
         text: &str,
         blocks: Option<&[serde_json::Value]>,
         tool_calls: Option<&[serde_json::Value]>,
+        reasoning: Vec<serde_json::Value>,
     ) -> Self {
-        let mut content: Vec<serde_json::Value> = match blocks {
-            Some(blocks) => anthropic_text_blocks(blocks),
-            None => Vec::new(),
-        };
-        if content.is_empty() && !text.is_empty() {
+        let mut content = reasoning;
+        let reasoning_len = content.len();
+        if let Some(blocks) = blocks {
+            content.extend(anthropic_text_blocks(blocks));
+        }
+        if content.len() == reasoning_len && !text.is_empty() {
             content.push(serde_json::json!({"type": "text", "text": text}));
         }
         if let Some(tcs) = tool_calls {
@@ -221,6 +230,28 @@ impl<'a> AnthropicMessage<'a> {
             _lifetime: std::marker::PhantomData,
         }
     }
+}
+
+/// The replayable reasoning state of an assistant turn, as Anthropic
+/// content blocks. `claude`: the target is an official Claude publisher,
+/// which takes back signed Claude thinking and nothing another publisher
+/// produced. Any other target takes back signed thinking and redacted
+/// thinking from the upstream that produced them. A raw Anthropic block
+/// goes back to its own kind of target. Items another provider key
+/// produced were already removed when the state was restored
+/// ([`aisix_gateway::reasoning_envelope`]).
+pub fn claude_reasoning_blocks(m: &ChatMessage, claude: bool) -> Vec<serde_json::Value> {
+    m.reasoning_blocks
+        .iter()
+        .filter(|item| (item.origin.publisher == Publisher::Claude) == claude)
+        .filter_map(|item| match &item.block {
+            ReasoningBlock::Raw {
+                wire: RawWire::Anthropic,
+                block,
+            } => Some(block.clone()),
+            _ => item.signed_block().map(|b| b.anthropic_json()),
+        })
+        .collect()
 }
 
 /// Forward the `{type:"text", …}` blocks of an OpenAI-shape content
@@ -475,17 +506,22 @@ pub fn split_system<'a>(
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
     split_system_with(
         req,
-        Some(&req.model),
+        true,
+        true,
         MediaUrls::Accepted,
         &FetchedMedia::default(),
     )
 }
 
-/// For Messages targets with mid-conversation system support, pass the
-/// resolved Claude model name. Custom compatible endpoints pass `None`.
+/// `keep_mid_system`: a mid-conversation instruction stays a `system` turn
+/// where the Messages API places one (see [`keeps_mid_system`]); otherwise
+/// it becomes an annotated user turn. `claude`: the target is an official
+/// Claude publisher, which takes back the Claude thinking a turn carries
+/// ([`claude_reasoning_blocks`]).
 pub fn split_system_with<'a>(
     req: &'a ChatFormat,
-    mid_system_model: Option<&str>,
+    claude: bool,
+    keep_mid_system: bool,
     urls: MediaUrls,
     fetched: &FetchedMedia,
 ) -> Result<(Option<AnthropicSystem>, Vec<AnthropicMessage<'a>>), TranslateError> {
@@ -521,6 +557,7 @@ pub fn split_system_with<'a>(
                         &m.content_str(),
                         m.content_blocks.as_deref(),
                         tool_calls,
+                        claude_reasoning_blocks(m, claude),
                     ),
                     m,
                 ));
@@ -530,27 +567,25 @@ pub fn split_system_with<'a>(
                     .tool_call_id
                     .as_deref()
                     .ok_or(TranslateError::MissingToolCallId)?;
-                check_tool_result_parts(m, index).map_err(TranslateError::InvalidContent)?;
                 messages.push(AnthropicMessage::tool_result(
                     tool_use_id,
-                    &m.content_str(),
+                    tool_result_content(m, index, urls, fetched)?,
                     tool_message_cache_control(m),
                 ));
             }
         }
     }
 
-    place_system_turns(&mut messages, mid_system_model);
+    place_system_turns(&mut messages, keep_mid_system);
     Ok((build_system(prefix), merge_consecutive_roles(messages)))
 }
 
 /// Text instructions can follow a user turn and precede an assistant turn or end the array.
 /// <https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages>
-fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: Option<&str>) {
+fn place_system_turns(messages: &mut [AnthropicMessage<'_>], keep: bool) {
     let Some(mut index) = messages.iter().position(|message| message.role == "system") else {
         return;
     };
-    let supported = mid_system_model.is_some_and(supports_mid_conversation_system);
     while index < messages.len() {
         if messages[index].role != "system" {
             index += 1;
@@ -560,7 +595,7 @@ fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: O
         while index < messages.len() && messages[index].role == "system" {
             index += 1;
         }
-        let can_keep = supported
+        let can_keep = keep
             && start > 0
             && messages[start - 1].role == "user"
             && messages
@@ -578,15 +613,18 @@ fn place_system_turns(messages: &mut [AnthropicMessage<'_>], mid_system_model: O
     }
 }
 
-fn supports_mid_conversation_system(model: &str) -> bool {
-    claude_family_version(model).is_some_and(|version| {
-        version >= (4, 8)
-            && !(version == (5, 0)
-                && model
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("claude-sonnet-"))
-    })
+/// Whether a translated body carries a mid-conversation `system` turn, for
+/// the operator hint on an upstream that rejects one
+/// ([`aisix_gateway::instructions::with_system_placement_hint`]).
+pub fn has_positional_system(messages: &[AnthropicMessage<'_>]) -> bool {
+    messages.iter().any(|m| m.role == "system")
+}
+
+/// Whether a target whose Messages API takes mid-conversation `system`
+/// turns gets them: unless the selected model's `mid_conversation_system`
+/// is `as_user`.
+pub fn keeps_mid_system(model: &Model) -> bool {
+    model.mid_conversation_system.unwrap_or_default() == MidConversationSystem::Preserve
 }
 
 /// A replayed assistant `tool_calls[]` entry needs the `id` its tool
@@ -651,6 +689,29 @@ pub fn tool_message_cache_control(m: &ChatMessage) -> Option<&serde_json::Value>
             .iter()
             .find_map(|part| part.get("cache_control"))
     })
+}
+
+/// A `tool_result` block's `content`: the result's text, or — when it
+/// carries media — its parts translated the way a user turn's are, so an
+/// image or PDF reaches Claude inside the result. The result's marker is
+/// set on the `tool_result` block itself, not repeated on its parts.
+fn tool_result_content(
+    m: &ChatMessage,
+    index: usize,
+    urls: MediaUrls,
+    fetched: &FetchedMedia,
+) -> Result<serde_json::Value, TranslateError> {
+    let blocks = match m.content_blocks.as_deref() {
+        Some(blocks) if blocks.iter().any(|b| b["type"] != "text") => blocks,
+        _ => return Ok(serde_json::Value::String(m.content_str().into_owned())),
+    };
+    let mut parts = anthropic_user_blocks(blocks, index, urls, fetched)?;
+    for part in &mut parts {
+        if let Some(obj) = part.as_object_mut() {
+            obj.remove("cache_control");
+        }
+    }
+    Ok(serde_json::Value::Array(parts))
 }
 
 /// A user-role turn: the caller's typed content blocks translated by
@@ -731,6 +792,10 @@ pub fn build_request<'a>(
     // no tool survives translation: upstream rejects the field without
     // an accompanying `tools` list (AISIX-Cloud#1614).
     let mut extras = req.extra.clone();
+    aisix_gateway::conversation_fields::drop_conversation_fields(
+        &mut extras,
+        aisix_gateway::conversation_fields::Wire::Anthropic,
+    );
     // `stream_options` is read by the gateway, which renders the usage
     // chunk itself; the Messages API has no such parameter and rejects it.
     extras.remove("stream_options");
@@ -757,7 +822,7 @@ pub fn build_request<'a>(
         extras.entry("top_k").or_insert(top_k.into());
     }
     let budget_max_tokens = write_thinking_budget(req, &mut extras);
-    let mut tools = extras
+    let tools = extras
         .remove("tools")
         .and_then(translate_openai_tools_to_anthropic);
     let requested_tool_choice = extras.remove("tool_choice");
@@ -773,7 +838,6 @@ pub fn build_request<'a>(
         .as_ref()
         .and_then(serde_json::Value::as_bool)
         == Some(false);
-    let client_set_tool_choice = tool_choice_states_a_preference(requested_tool_choice.as_ref());
     let translated_tool_choice = match requested_tool_choice {
         Some(choice) => translate_openai_tool_choice_to_anthropic(choice)?,
         None => None,
@@ -795,59 +859,33 @@ pub fn build_request<'a>(
             }
         }
     }
-    let thinking_max_tokens =
-        translate_reasoning_effort_to_anthropic(&mut extras, upstream_model, max_tokens)?
-            .or(budget_max_tokens);
+    translate_reasoning_effort_to_anthropic(&mut extras)?;
     // `response_format` is the OpenAI spelling of structured outputs. It
     // has no top-level Anthropic counterpart, so it is always consumed
     // here — riding `extra` onto the body would be rejected as an unknown
-    // parameter. What it becomes instead depends on the target model; see
-    // [`StructuredOutput`]. It reaches this bridge from a chat caller and
-    // from the `/v1/responses` translation of `text.format`.
-    let structured_output = structured_output_for(req, upstream_model);
+    // parameter. Its schema goes in `output_config.format`, for every
+    // model. It reaches this bridge from a chat caller and from the
+    // `/v1/responses` translation of `text.format`.
+    let structured_output = structured_output_schema(req);
     extras.remove("response_format");
-    match structured_output {
-        StructuredOutput::None => {}
-        StructuredOutput::Native(schema) => {
-            let format = serde_json::json!({"type": "json_schema", "schema": schema});
-            match extras.get_mut("output_config") {
-                // `output_config` is a carrier shared with `effort` and
-                // `task_budget`; merge beside whatever is already there.
-                // A `format` the caller sent natively is the more
-                // specific statement of the same setting and wins.
-                Some(serde_json::Value::Object(config)) => {
-                    config.entry("format").or_insert(format);
-                }
-                // Not an object: Anthropic rejects the shape either way,
-                // and replacing it would lose what the caller meant.
-                Some(_) => {}
-                None => {
-                    extras.insert(
-                        "output_config".to_string(),
-                        serde_json::json!({"format": format}),
-                    );
-                }
+    if let Some(schema) = structured_output {
+        let format = serde_json::json!({"type": "json_schema", "schema": schema});
+        match extras.get_mut("output_config") {
+            // `output_config` is a carrier shared with `effort` and
+            // `task_budget`; merge beside whatever is already there.
+            // A `format` the caller sent natively is the more
+            // specific statement of the same setting and wins.
+            Some(serde_json::Value::Object(config)) => {
+                config.entry("format").or_insert(format);
             }
-        }
-        StructuredOutput::Tool(schema) => {
-            tools.get_or_insert_with(Vec::new).push(serde_json::json!({
-                "name": JSON_TOOL_NAME,
-                "description": JSON_TOOL_DESCRIPTION,
-                "input_schema": schema,
-            }));
-            // Forcing the tool is what makes the reply JSON rather than a
-            // suggestion the model may ignore. Two things outrank it: a
-            // `tool_choice` the caller set themselves, and extended
-            // thinking, which Anthropic rejects outright beside a forced
-            // choice. Both leave the synthetic tool on offer under the
-            // model's own `auto`.
-            let thinking_enabled = extras
-                .get("thinking")
-                .and_then(|t| t.get("type"))
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| t != "disabled");
-            if !client_set_tool_choice && !thinking_enabled {
-                tool_choice = Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}));
+            // Not an object: Anthropic rejects the shape either way,
+            // and replacing it would lose what the caller meant.
+            Some(_) => {}
+            None => {
+                extras.insert(
+                    "output_config".to_string(),
+                    serde_json::json!({"format": format}),
+                );
             }
         }
     }
@@ -855,7 +893,7 @@ pub fn build_request<'a>(
         model: upstream_model,
         messages,
         max_tokens: max_tokens
-            .or(thinking_max_tokens)
+            .or(budget_max_tokens)
             .unwrap_or(DEFAULT_MAX_TOKENS),
         system,
         temperature: req.temperature,
@@ -973,67 +1011,14 @@ fn translate_stop_to_anthropic(
     Ok(())
 }
 
-/// Whether the client stated a `tool_choice` of their own, which the
-/// structured-output tool route must yield to.
-///
-/// Any value counts, `"auto"` included. `auto` is not an absence of
-/// intent: it is the client saying the model decides, and a client
-/// running an agent loop sends it alongside its own tools on every
-/// turn. Forcing the synthetic tool there would mean those tools could
-/// never be called for as long as `response_format` is set — the loop
-/// would simply stop working. The gateway forces only when the client
-/// left the choice unstated entirely.
-///
-/// An explicit JSON `null` counts as unstated: it is the wire spelling
-/// of "unset" that SDKs emit for an absent optional, and nothing
-/// downstream makes a choice out of it either — the translation maps it
-/// to no `tool_choice` at all. Reading it as a preference would leave a
-/// request that asks for JSON, forces nothing and states nothing, so
-/// the model answers in prose.
-pub fn tool_choice_states_a_preference(tool_choice: Option<&serde_json::Value>) -> bool {
-    tool_choice.is_some_and(|choice| !choice.is_null())
-}
-
-/// Where a request's OpenAI `response_format` lands on the Anthropic wire.
-///
-/// Anthropic has two ways to get JSON out of a model and they are not
-/// interchangeable: `output_config.format` constrains decoding but only
-/// the newest Claude families accept it, while a forced tool call works
-/// on every model that supports tools at all — including the non-Claude
-/// models served behind Anthropic-compatible endpoints. The target
-/// model's name picks between them; see
-/// [`supports_native_structured_output`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StructuredOutput {
-    /// Nothing goes on the wire: the caller sent no `response_format`, or
-    /// sent one carrying no schema (`{"type":"json_object"}`, which has
-    /// no Anthropic counterpart on either path — Anthropic's JSON
-    /// controls are schema-driven).
-    None,
-    /// `output_config.format` — the model's own structured-output field.
-    Native(serde_json::Value),
-    /// A synthetic [`JSON_TOOL_NAME`] tool whose input *is* the answer;
-    /// the reply is translated back into content by
-    /// [`unwrap_json_tool_call`].
-    Tool(serde_json::Value),
-}
-
-/// Decide what the request's `response_format` becomes for
-/// `upstream_model`. Pure, so the bridge can ask the same question again
-/// on the streaming path without rebuilding the body.
-pub fn structured_output_for(req: &ChatFormat, upstream_model: &str) -> StructuredOutput {
-    let Some(schema) = req
-        .extra
+/// The JSON schema of the request's OpenAI `response_format`, as
+/// Anthropic's `output_config.format` takes it; `None` when the caller sent
+/// none or sent one carrying no schema (`{"type":"json_object"}`, which has
+/// no Anthropic counterpart — Anthropic's JSON control is schema-driven).
+pub fn structured_output_schema(req: &ChatFormat) -> Option<serde_json::Value> {
+    req.extra
         .get("response_format")
         .and_then(response_format_schema)
-    else {
-        return StructuredOutput::None;
-    };
-    if supports_native_structured_output(upstream_model) {
-        StructuredOutput::Native(schema)
-    } else {
-        StructuredOutput::Tool(schema)
-    }
 }
 
 /// Pull the JSON schema out of an OpenAI `response_format`, sealed over
@@ -1061,109 +1046,44 @@ fn response_format_schema(response_format: &serde_json::Value) -> Option<serde_j
     Some(schema)
 }
 
-/// Whether `model` names a Claude family that accepts Anthropic's native
-/// structured-output control, `output_config.format`. That is Claude 4.5
-/// and later: `claude-{sonnet,opus,haiku}-4-5`, every `claude-*-4-6` and
-/// above, and every `claude-*-5*`.
-///
-/// The gateway holds only the operator-supplied upstream model name — it
-/// has no capability map — so the family version is read off the name.
-/// Anthropic has used two orderings (`claude-3-5-haiku-…` and
-/// `claude-sonnet-4-5-…`), so the version is the first one- or two-digit
-/// segment rather than a fixed position; the trailing release date is
-/// eight digits and so can never be mistaken for a minor, which is what
-/// keeps `claude-sonnet-4-20250514` at 4.0. `@` splits alongside `-` for
-/// the `claude-sonnet-4-5@20250929` spelling.
-///
-/// Everything this returns `false` for — older Claude families, unparsable
-/// names, and every non-Claude name reached through an
-/// Anthropic-compatible endpoint — takes the tool path, which needs no
-/// capability beyond tool calling.
-pub fn supports_native_structured_output(model: &str) -> bool {
-    claude_family_version(model).is_some_and(|version| version >= (4, 5))
-}
-
-/// The `(major, minor)` family version a Claude model name carries
-/// (`claude-sonnet-4-5-20250929` is `(4, 5)`), `None` for a name that is
-/// not one.
-pub fn claude_family(model: &str) -> Option<(u32, u32)> {
-    claude_family_version(model)
-}
-
-fn claude_family_version(model: &str) -> Option<(u32, u32)> {
-    let lowered = model.trim().to_ascii_lowercase();
-    let segments: Vec<&str> = lowered.split(['-', '@']).collect();
-    if segments.first()? != &"claude" {
-        return None;
-    }
-    // A version segment is one or two digits; anything longer is a
-    // release date (`20250514`) or a build id, never a family number.
-    fn is_version(s: &str) -> bool {
-        (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-    }
-    let major_at = segments.iter().position(|s| is_version(s))?;
-    let major: u32 = segments[major_at].parse().ok()?;
-    let minor = segments
-        .get(major_at + 1)
-        .filter(|s| is_version(s))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    Some((major, minor))
-}
-
 /// Rewrite an OpenAI-shape `reasoning_effort` into Anthropic's thinking
 /// controls, the mirror of [`reasoning_effort_for`]. The field is always
 /// consumed: forwarding it verbatim reaches `/v1/messages` as an unknown
 /// top-level parameter (AISIX-Cloud#1474).
 ///
-/// The target is `output_config.effort`, except on the Claude families
-/// that reject it with a 400 — Haiku 4.5, Sonnet 4.5 and every family
-/// before 4.5 (see [`rejects_effort_parameter`]). Those take a
-/// `thinking.budget_tokens` block instead, sized per tier. Anthropic
-/// requires `max_tokens` above the budget, so the return value is the
-/// `max_tokens` such a request must carry when the caller sent none: the
-/// budget plus [`DEFAULT_MAX_TOKENS`]. A caller's own `max_tokens` is
-/// never changed; the budget is capped below it instead, and a
-/// `max_tokens` too small for Anthropic's minimum budget leaves thinking
-/// off.
-///
-/// On the effort path `thinking` is left alone: a caller asking for a
-/// depth tier has said nothing about which thinking mode it wants.
+/// The target is `output_config.effort`, whatever the model; a model that
+/// does not take it answers with the upstream's own error. `thinking` is
+/// left alone: a caller asking for a depth tier has said nothing about
+/// which thinking mode it wants.
 ///
 /// An effort the caller expressed natively always wins, being the more
 /// specific statement of the same setting. That means `output_config.effort`
 /// specifically, not the presence of an `output_config`: the object also
 /// carries `format` and `task_budget`, and treating it as an effort
 /// declaration would drop the tier of any request that sent one of those.
-/// On the budget path a native `thinking` block wins the same way.
 pub fn translate_reasoning_effort_to_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Result<Option<u32>, BridgeError> {
+) -> Result<(), BridgeError> {
     let Some(effort) = extras.remove("reasoning_effort") else {
-        return Ok(None);
+        return Ok(());
     };
     let effort = match &effort {
         serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Null => return Ok(()),
         _ => {
             return Err(BridgeError::InvalidRequest(
                 "reasoning_effort must be a string".into(),
             ))
         }
     };
-    Ok(reasoning_effort_into_anthropic(
-        extras, effort, model, max_tokens,
-    ))
+    reasoning_effort_into_anthropic(extras, effort);
+    Ok(())
 }
 
 fn reasoning_effort_into_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
     effort: &str,
-    model: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
+) {
     // A caller who natively turned thinking off has already stated the
     // depth, so the alias adds nothing — and pairing a tier with it
     // would build a request Anthropic rejects above `high`, naming an
@@ -1175,7 +1095,7 @@ fn reasoning_effort_into_anthropic(
         .and_then(|t| t.as_str())
         == Some("disabled")
     {
-        return None;
+        return;
     }
     let has_native_effort = extras
         .get("output_config")
@@ -1193,13 +1113,7 @@ fn reasoning_effort_into_anthropic(
                 serde_json::json!({"type": "disabled"}),
             );
         }
-        return None;
-    }
-    if rejects_effort_parameter(model) {
-        if has_native_effort || extras.contains_key("thinking") {
-            return None;
-        }
-        return insert_thinking_budget(extras, effort, max_tokens);
+        return;
     }
     // Anthropic's vocabulary has no `minimal`; `low` is its floor.
     let tier = match effort {
@@ -1213,7 +1127,7 @@ fn reasoning_effort_into_anthropic(
                 reasoning_effort = %other,
                 "dropping unrecognised reasoning_effort on Anthropic dispatch"
             );
-            return None;
+            return;
         }
     };
     match extras.get_mut("output_config") {
@@ -1234,83 +1148,7 @@ fn reasoning_effort_into_anthropic(
             );
         }
     }
-    None
 }
-
-/// Whether `model` names a Claude family that rejects
-/// `output_config.effort`: Anthropic documents effort support from
-/// Opus 4.5 and Sonnet 4.6 on, so Haiku 4.5, Sonnet 4.5 and every
-/// earlier family answer it with a 400. A name with no readable Claude
-/// version is not one of them.
-pub fn rejects_effort_parameter(model: &str) -> bool {
-    match claude_family_version(model) {
-        Some(version) if version < (4, 5) => true,
-        Some((4, 5)) => !model.to_ascii_lowercase().contains("opus"),
-        _ => false,
-    }
-}
-
-/// Add the `thinking.budget_tokens` block for an effort tier, returning
-/// the `max_tokens` the request needs when the caller sent none.
-fn insert_thinking_budget(
-    extras: &mut serde_json::Map<String, serde_json::Value>,
-    effort: &str,
-    max_tokens: Option<u32>,
-) -> Option<u32> {
-    let Some(budget) = thinking_budget_for(effort, max_tokens) else {
-        tracing::debug!(
-            reasoning_effort = %effort,
-            "dropping reasoning_effort on Anthropic dispatch: no thinking budget for it"
-        );
-        return None;
-    };
-    extras.insert(
-        "thinking".to_string(),
-        serde_json::json!({"type": "enabled", "budget_tokens": budget.budget_tokens}),
-    );
-    budget.required_max_tokens
-}
-
-/// The thinking budget an effort tier asks for on a Claude family that
-/// rejects `output_config.effort` (see [`rejects_effort_parameter`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThinkingBudget {
-    pub budget_tokens: u32,
-    /// The `max_tokens` the request must carry: `Some` only when the
-    /// caller sent none, since Anthropic requires it above the budget.
-    pub required_max_tokens: Option<u32>,
-}
-
-/// Size the thinking budget for an effort tier: minimal/low 1024,
-/// medium 2048, high 4096, xhigh 8192, max 16384. Without a caller
-/// `max_tokens` the request needs the budget plus [`DEFAULT_MAX_TOKENS`];
-/// a caller's own `max_tokens` is kept and the budget capped below it.
-/// `None` for an unrecognised tier, or when `max_tokens` is too small for
-/// Anthropic's minimum budget, in which case thinking stays off.
-pub fn thinking_budget_for(effort: &str, max_tokens: Option<u32>) -> Option<ThinkingBudget> {
-    let budget = match effort {
-        "minimal" | "low" => 1024,
-        "medium" => 2048,
-        "high" => 4096,
-        "xhigh" => 8192,
-        "max" => 16384,
-        _ => return None,
-    };
-    Some(match max_tokens {
-        None => ThinkingBudget {
-            budget_tokens: budget,
-            required_max_tokens: Some(budget + DEFAULT_MAX_TOKENS),
-        },
-        Some(max) if max <= MIN_THINKING_BUDGET_TOKENS => return None,
-        Some(max) => ThinkingBudget {
-            budget_tokens: budget.min(max - 1),
-            required_max_tokens: None,
-        },
-    })
-}
-
-/// The smallest `thinking.budget_tokens` Anthropic accepts.
-const MIN_THINKING_BUDGET_TOKENS: u32 = 1024;
 
 /// Inject a pair of prompt-cache breakpoints into a request that carries
 /// none of its own — one on the last system block, one on the last
@@ -1935,9 +1773,35 @@ fn usage_service_tier(
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
-pub enum AnthropicResponseBlock {
+enum KnownResponseBlock {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
+    #[serde(rename = "thinking")]
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+        #[serde(default)]
+        signature: Option<String>,
+    },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum AnthropicResponseBlock {
+    Text {
+        text: String,
+    },
     /// Anthropic's `tool_use` content block. The model is asking to
     /// invoke a tool: `id` is the call id, `name` is the tool name,
     /// and `input` is a JSON object with the tool's arguments. Per
@@ -1947,27 +1811,56 @@ pub enum AnthropicResponseBlock {
     /// built on that shape) work transparently against Anthropic
     /// upstreams.
     /// <https://docs.anthropic.com/en/api/messages#example-of-tool-use>
-    #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
         name: String,
-        #[serde(default)]
         input: serde_json::Value,
     },
     /// Extended-thinking output. Its readable text surfaces as the
-    /// OpenAI-shape `message.reasoning_content`; the `signature` has no
-    /// slot on that wire and is not read.
+    /// OpenAI-shape `message.reasoning_content`; text and signature are
+    /// kept as the turn's reasoning state.
     /// <https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking>
-    #[serde(rename = "thinking")]
     Thinking {
-        #[serde(default)]
         thinking: String,
+        signature: Option<String>,
     },
-    /// Other content-block types (`redacted_thinking`, server-tool
-    /// blocks, future additions). Not surfaced; accepted so unknown
-    /// block types don't fail the whole response parse.
-    #[serde(other)]
-    Other,
+    /// Encrypted thinking, kept as reasoning state.
+    RedactedThinking {
+        data: String,
+    },
+    /// Any other content-block type (server-tool blocks, future
+    /// additions), kept verbatim as reasoning state so an unknown block
+    /// neither fails the parse nor is lost.
+    Other(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for AnthropicResponseBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let known = matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("text" | "tool_use" | "thinking" | "redacted_thinking")
+        );
+        if !known {
+            return Ok(Self::Other(value));
+        }
+        Ok(
+            match serde_json::from_value(value).map_err(serde::de::Error::custom)? {
+                KnownResponseBlock::Text { text } => Self::Text { text },
+                KnownResponseBlock::ToolUse { id, name, input } => {
+                    Self::ToolUse { id, name, input }
+                }
+                KnownResponseBlock::Thinking {
+                    thinking,
+                    signature,
+                } => Self::Thinking {
+                    thinking,
+                    signature,
+                },
+                KnownResponseBlock::RedactedThinking { data } => Self::RedactedThinking { data },
+            },
+        )
+    }
 }
 
 // `#[serde(default)]` at the container level so a response missing any
@@ -1996,7 +1889,19 @@ pub struct AnthropicUsage {
     pub service_tier: Option<serde_json::Value>,
 }
 
+/// [`response_into_chat_response_from`] for an upstream that is not an
+/// official Claude publisher and names no provider key.
 pub fn response_into_chat_response(raw: AnthropicResponse) -> ChatResponse {
+    response_into_chat_response_from(raw, &ReasoningOrigin::new(Publisher::Other, ""))
+}
+
+/// The gateway response for an Anthropic Messages reply, with its thinking,
+/// redacted thinking and unmodelled blocks kept in order as reasoning state
+/// stamped with `origin`.
+pub fn response_into_chat_response_from(
+    raw: AnthropicResponse,
+    origin: &ReasoningOrigin,
+) -> ChatResponse {
     let mut saw_text_block = false;
     let text = raw
         .content
@@ -2067,7 +1972,7 @@ pub fn response_into_chat_response(raw: AnthropicResponse) -> ChatResponse {
         .content
         .iter()
         .filter_map(|b| match b {
-            AnthropicResponseBlock::Thinking { thinking } if !thinking.is_empty() => {
+            AnthropicResponseBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
                 Some(thinking.as_str())
             }
             _ => None,
@@ -2080,6 +1985,29 @@ pub fn response_into_chat_response(raw: AnthropicResponse) -> ChatResponse {
             serde_json::Value::String(reasoning),
         );
     }
+    let reasoning_blocks = raw
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            AnthropicResponseBlock::Thinking {
+                thinking,
+                signature,
+            } => Some(ReasoningItem::thinking(
+                origin.clone(),
+                thinking.clone(),
+                signature.clone(),
+            )),
+            AnthropicResponseBlock::RedactedThinking { data } => {
+                Some(ReasoningItem::redacted(origin.clone(), data.clone()))
+            }
+            AnthropicResponseBlock::Other(block) => Some(ReasoningItem::raw(
+                origin.clone(),
+                RawWire::Anthropic,
+                block.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
 
     let service_tier = raw
         .usage
@@ -2115,6 +2043,7 @@ pub fn response_into_chat_response(raw: AnthropicResponse) -> ChatResponse {
         id: raw.id,
         model: raw.model,
         message: ChatMessage {
+            reasoning_blocks,
             role: Role::Assistant,
             content,
             content_blocks: None,
@@ -2369,11 +2298,16 @@ pub struct AnthropicStreamStartUsage {
 pub enum AnthropicStreamDelta {
     #[serde(rename = "text_delta")]
     TextDelta { text: String },
-    /// Extended-thinking text, surfaced as `delta.reasoning_content`.
-    /// `signature_delta` stays in [`Self::Other`]: the OpenAI wire has no
-    /// slot for it.
+    /// Extended-thinking text, surfaced as `delta.reasoning_content` and
+    /// kept as reasoning state.
     #[serde(rename = "thinking_delta")]
     ThinkingDelta { thinking: String },
+    /// The signature closing a thinking block, kept as reasoning state.
+    #[serde(rename = "signature_delta")]
+    SignatureDelta {
+        #[serde(default)]
+        signature: String,
+    },
     /// A fragment of a `tool_use` block's JSON input.
     #[serde(rename = "input_json_delta")]
     InputJsonDelta {
@@ -2451,15 +2385,40 @@ pub struct StreamState {
     /// The input and cache counts `message_start` reported, until a chunk
     /// carries them to the accounting (see [`Self::next_chunk`]).
     start_usage: Option<UsageStats>,
+    /// Who the stream's reasoning state comes from; `None` reads as a
+    /// publisher other than Claude with no provider key.
+    origin: Option<ReasoningOrigin>,
+    /// The content-block index of each reasoning item (thinking, redacted
+    /// thinking, unmodelled block) in arrival order; a position here is the
+    /// item's [`ReasoningDelta::index`].
+    reasoning_items: Vec<Option<u64>>,
+}
+
+/// Whether a `content_block_start` block is reasoning state: thinking,
+/// redacted thinking, or a block type this decoder does not model.
+fn is_reasoning_block_start(block: &serde_json::Value) -> bool {
+    block
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| !matches!(t, "text" | "tool_use"))
 }
 
 impl StreamState {
+    /// A stream whose reasoning state is stamped with `origin`.
+    pub fn from_origin(origin: ReasoningOrigin) -> Self {
+        Self {
+            origin: Some(origin),
+            ..Self::default()
+        }
+    }
+
     pub fn update(&mut self, event: &AnthropicStreamEvent) {
         self.event_tool = None;
         match event {
             AnthropicStreamEvent::MessageStart { message } => {
                 self.tool_blocks.clear();
                 self.open_tool = None;
+                self.reasoning_items.clear();
                 self.id = message.id.clone();
                 self.model = message.model.clone();
                 // Reset on every message_start so a later message_start without
@@ -2513,11 +2472,19 @@ impl StreamState {
                 self.thinking_block_changed =
                     self.last_thinking_block.is_some() && self.last_thinking_block != *index;
                 self.last_thinking_block = *index;
+                self.register_reasoning(*index);
             }
+            AnthropicStreamEvent::ContentBlockDelta {
+                index,
+                delta: AnthropicStreamDelta::SignatureDelta { signature },
+            } if !signature.is_empty() => self.register_reasoning(*index),
             AnthropicStreamEvent::ContentBlockStart {
                 index,
                 content_block,
             } => {
+                if is_reasoning_block_start(content_block) {
+                    self.reasoning_items.push(*index);
+                }
                 self.open_tool = stream_tool_use(content_block).map(|(_, _, input)| {
                     self.tool_blocks.push((*index, input.is_some()));
                     self.tool_blocks.len() - 1
@@ -2573,6 +2540,40 @@ impl StreamState {
         }
     }
 
+    /// A thinking delta whose block opened with no `content_block_start`.
+    fn register_reasoning(&mut self, index: Option<u64>) {
+        if !self.reasoning_items.contains(&index) {
+            self.reasoning_items.push(index);
+        }
+    }
+
+    /// The reasoning-item index of the block at content index `index`.
+    fn reasoning_position(&self, index: Option<u64>) -> u32 {
+        self.reasoning_items
+            .iter()
+            .rposition(|i| *i == index)
+            .unwrap_or(self.reasoning_items.len().saturating_sub(1)) as u32
+    }
+
+    fn reasoning_origin(&self) -> ReasoningOrigin {
+        self.origin
+            .clone()
+            .unwrap_or_else(|| ReasoningOrigin::new(Publisher::Other, ""))
+    }
+
+    fn reasoning_chunk(&self, index: Option<u64>, block: ReasoningBlock) -> ChatChunk {
+        let mut chunk = self.tool_call_chunk(serde_json::Value::Null);
+        chunk.delta.tool_calls = None;
+        chunk.delta.reasoning_blocks = vec![ReasoningDelta {
+            index: self.reasoning_position(index),
+            item: ReasoningItem {
+                origin: self.reasoning_origin(),
+                block,
+            },
+        }];
+        chunk
+    }
+
     fn tool_position(&self, index: Option<u64>) -> Option<usize> {
         match index {
             Some(_) => self.tool_blocks.iter().rposition(|(i, _)| *i == index),
@@ -2618,6 +2619,40 @@ impl StreamState {
     /// [`Self::update`] must have seen the event first.
     pub fn to_chunk(&self, event: &AnthropicStreamEvent) -> Option<ChatChunk> {
         match event {
+            AnthropicStreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            } if is_reasoning_block_start(content_block) => {
+                let block = match content_block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    // Its text and signature arrive as deltas.
+                    Some("thinking") => return None,
+                    Some("redacted_thinking") => ReasoningBlock::Redacted {
+                        data: content_block
+                            .get("data")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    },
+                    _ => ReasoningBlock::Raw {
+                        wire: RawWire::Anthropic,
+                        block: content_block.clone(),
+                    },
+                };
+                Some(self.reasoning_chunk(*index, block))
+            }
+            AnthropicStreamEvent::ContentBlockDelta {
+                index,
+                delta: AnthropicStreamDelta::SignatureDelta { signature },
+            } if !signature.is_empty() => Some(self.reasoning_chunk(
+                *index,
+                ReasoningBlock::Thinking {
+                    text: String::new(),
+                    signature: Some(signature.clone()),
+                },
+            )),
             AnthropicStreamEvent::ContentBlockStart { content_block, .. } => {
                 let (id, name, input) = stream_tool_use(content_block)?;
                 Some(self.tool_call_chunk(serde_json::json!({
@@ -2649,6 +2684,7 @@ impl StreamState {
                 id: self.id.clone(),
                 model: self.model.clone(),
                 delta: ChatDelta {
+                    reasoning_blocks: Vec::new(),
                     extra: Default::default(),
                     role: None,
                     content: Some(text.clone()),
@@ -2662,14 +2698,24 @@ impl StreamState {
                 accounting_usage: None,
             }),
             AnthropicStreamEvent::ContentBlockDelta {
+                index,
                 delta: AnthropicStreamDelta::ThinkingDelta { thinking },
-                ..
             } if !thinking.is_empty() => Some(ChatChunk {
                 choice_index: 0,
                 logprobs: None,
                 id: self.id.clone(),
                 model: self.model.clone(),
                 delta: ChatDelta {
+                    reasoning_blocks: self
+                        .reasoning_chunk(
+                            *index,
+                            ReasoningBlock::Thinking {
+                                text: thinking.clone(),
+                                signature: None,
+                            },
+                        )
+                        .delta
+                        .reasoning_blocks,
                     extra: Default::default(),
                     role: None,
                     content: None,
@@ -2894,6 +2940,202 @@ pub fn strip_unsigned_thinking_blocks(body: &serde_json::Value) -> Cow<'_, serde
     Cow::Owned(body)
 }
 
+/// Where a native `/v1/messages` body is forwarded, for the reasoning-state
+/// envelopes its history carries ([`replay_envelopes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum EnvelopeTarget<'a> {
+    /// An official Claude publisher, which refuses any signature or
+    /// redacted data it did not issue.
+    Claude,
+    /// Any other endpoint that speaks the Messages wire, served by this
+    /// provider key.
+    Other { provider_key: &'a str },
+}
+
+/// Prepare the reasoning-state envelopes in a replayed Messages history for
+/// a natively forwarded body. An envelope never reaches an upstream:
+///
+/// - for a Claude target every `thinking` block signed with one and every
+///   `redacted_thinking` block carrying one is removed;
+/// - for another endpoint, a block whose envelope opens under `key` to a
+///   signature or redacted data that endpoint's provider key produced
+///   ([`seal_reasoning_blocks`]) gets it back in place. Anything else
+///   degrades to what that endpoint accepts today: a `thinking` block
+///   loses its signature (the empty one the block shape requires), and a
+///   `redacted_thinking` block is removed.
+///
+/// An assistant message left with no blocks is removed.
+pub fn replay_envelopes<'a>(
+    body: &'a serde_json::Value,
+    key: Option<&EnvelopeKey>,
+    target: EnvelopeTarget<'_>,
+) -> Cow<'a, serde_json::Value> {
+    use serde_json::Value;
+    let sealed = |b: &Value| {
+        match b.get("type").and_then(Value::as_str) {
+            Some("thinking") => b.get("signature"),
+            Some("redacted_thinking") => b.get("data"),
+            _ => None,
+        }
+        .and_then(Value::as_str)
+        .is_some_and(is_envelope)
+    };
+    let carries_one = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(sealed))
+            })
+        });
+    if !carries_one {
+        return Cow::Borrowed(body);
+    }
+    let restored = |block: &Value| -> Option<String> {
+        let EnvelopeTarget::Other { provider_key } = target else {
+            return None;
+        };
+        let field = if block.get("type").and_then(Value::as_str) == Some("thinking") {
+            "signature"
+        } else {
+            "data"
+        };
+        let state = TurnState::open(block.get(field)?.as_str()?, key?)?;
+        state
+            .items
+            .into_iter()
+            .filter(|item| {
+                !provider_key.is_empty()
+                    && item.origin.provider_key.as_deref() == Some(provider_key)
+            })
+            .find_map(|item| match (field, item.block) {
+                ("signature", ReasoningBlock::Thinking { signature, .. }) => {
+                    signature.filter(|s| !s.is_empty())
+                }
+                ("data", ReasoningBlock::Redacted { data }) => Some(data),
+                _ => None,
+            })
+    };
+    let mut body = body.clone();
+    if let Some(msgs) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        msgs.retain_mut(
+            |m| match m.get_mut("content").and_then(Value::as_array_mut) {
+                Some(blocks) if blocks.iter().any(sealed) => {
+                    blocks.retain_mut(|b| {
+                        if !sealed(b) {
+                            return true;
+                        }
+                        let is_thinking = b.get("type").and_then(Value::as_str) == Some("thinking");
+                        match (restored(b), target) {
+                            (_, EnvelopeTarget::Claude) => false,
+                            (Some(original), _) => {
+                                b[if is_thinking { "signature" } else { "data" }] = original.into();
+                                true
+                            }
+                            (None, _) if is_thinking => {
+                                b["signature"] = "".into();
+                                true
+                            }
+                            (None, _) => false,
+                        }
+                    });
+                    !blocks.is_empty()
+                }
+                _ => true,
+            },
+        );
+    }
+    Cow::Owned(body)
+}
+
+/// Seal the signature or redacted data of one Anthropic content block (a
+/// response block, or a streamed `content_block_start` block) that a
+/// non-Claude Messages endpoint returned, so the client holds an envelope
+/// only `provider_key` gets back ([`replay_envelopes`]). Only the signature
+/// or data is carried; the readable text stays the client's. Returns
+/// whether the block changed.
+pub fn seal_reasoning_block(
+    block: &mut serde_json::Value,
+    key: &EnvelopeKey,
+    provider_key: &str,
+) -> bool {
+    use serde_json::Value;
+    let origin = ReasoningOrigin::new(Publisher::Other, provider_key);
+    let (field, item) = match block.get("type").and_then(Value::as_str) {
+        Some("thinking") => match block.get("signature").and_then(Value::as_str) {
+            Some(sig) if !sig.is_empty() && !is_envelope(sig) => (
+                "signature",
+                ReasoningItem::thinking(origin, String::new(), Some(sig.to_owned())),
+            ),
+            _ => return false,
+        },
+        Some("redacted_thinking") => match block.get("data").and_then(Value::as_str) {
+            Some(data) if !data.is_empty() && !is_envelope(data) => {
+                ("data", ReasoningItem::redacted(origin, data.to_owned()))
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(envelope) = (TurnState {
+        items: vec![item],
+        fields: None,
+    })
+    .seal(key) else {
+        return false;
+    };
+    block[field] = envelope.into();
+    true
+}
+
+/// [`seal_reasoning_block`] over every block of a Messages response body.
+pub fn seal_reasoning_blocks(body: &mut serde_json::Value, key: &EnvelopeKey, provider_key: &str) {
+    if let Some(blocks) = body
+        .get_mut("content")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for block in blocks {
+            seal_reasoning_block(block, key, provider_key);
+        }
+    }
+}
+
+/// Seal a streamed event of a non-Claude Messages endpoint in place: the
+/// signature of a `signature_delta`, and the block a `content_block_start`
+/// opens ([`seal_reasoning_block`]). Returns whether the event changed.
+pub fn seal_reasoning_event(
+    event: &mut serde_json::Value,
+    key: &EnvelopeKey,
+    provider_key: &str,
+) -> bool {
+    use serde_json::Value;
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => event
+            .get_mut("content_block")
+            .is_some_and(|block| seal_reasoning_block(block, key, provider_key)),
+        Some("content_block_delta") => {
+            let Some(delta) = event
+                .get_mut("delta")
+                .filter(|d| d.get("type").and_then(Value::as_str) == Some("signature_delta"))
+            else {
+                return false;
+            };
+            let mut block = serde_json::json!({
+                "type": "thinking",
+                "signature": delta.get("signature").cloned().unwrap_or(Value::Null),
+            });
+            if !seal_reasoning_block(&mut block, key, provider_key) {
+                return false;
+            }
+            delta["signature"] = block["signature"].take();
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Drop the client's billing-header attribution line from an Anthropic
 /// `/v1/messages` body's `system` field, returning the body unchanged
 /// (borrowed) when there is nothing to drop.
@@ -2993,7 +3235,12 @@ pub fn strip_billing_header_attribution(body: &serde_json::Value) -> Cow<'_, ser
 pub fn parse_inbound_request(
     body: &serde_json::Value,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Dispatch, CacheMarkers::Drop)
+    parse_inbound(
+        body,
+        InboundUse::Dispatch,
+        CacheMarkers::Drop,
+        EnvelopeReplay::NONE,
+    )
 }
 
 /// What a translation does with the caller's `cache_control` prompt-cache
@@ -3030,7 +3277,36 @@ pub fn parse_inbound_request_with(
     body: &serde_json::Value,
     markers: CacheMarkers,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Dispatch, markers)
+    parse_inbound(body, InboundUse::Dispatch, markers, EnvelopeReplay::NONE)
+}
+
+/// Where a replayed reasoning-state envelope
+/// ([`aisix_gateway::reasoning_envelope`]) is opened, and the provider key
+/// of the attempt it is restored for.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvelopeReplay<'a> {
+    pub key: Option<&'a EnvelopeKey>,
+    pub provider_key: &'a str,
+}
+
+impl EnvelopeReplay<'_> {
+    pub const NONE: EnvelopeReplay<'static> = EnvelopeReplay {
+        key: None,
+        provider_key: "",
+    };
+}
+
+/// [`parse_inbound_request_with`] that also opens each envelope a replayed
+/// `thinking` signature or `redacted_thinking` data carries and gives the
+/// assistant turn the part of it the attempt's provider key can read
+/// ([`TurnState::restore_onto`]). An envelope that does not open carries
+/// nothing; the block's readable text is replayed as before.
+pub fn parse_inbound_request_replaying(
+    body: &serde_json::Value,
+    markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
+) -> Result<ChatFormat, AnthropicInboundError> {
+    parse_inbound(body, InboundUse::Dispatch, markers, replay)
 }
 
 /// The same parse, for the **input guardrail scan**: an assistant turn's
@@ -3039,7 +3315,10 @@ pub fn parse_inbound_request_with(
 /// Reasoning replayed by the caller is text entering the model like any
 /// other, so the scan has to see it; the dispatch parse carries it in
 /// `reasoning_content` instead, which the upstream body needs and the
-/// scan text does not double-count. `redacted_thinking`
+/// scan text does not double-count. The same goes for what a conversion
+/// has no place for but Anthropic itself reads: a `document`'s inline text,
+/// `title` and `context`, and replayed `mcp_tool_use` / `mcp_tool_result`
+/// blocks. `redacted_thinking`
 /// carries only the provider's encrypted `data` blob — there is no
 /// plaintext in it for a scan to read, so it contributes nothing here (a
 /// mask-action hit inside either block is forwarded unchanged — see
@@ -3047,13 +3326,19 @@ pub fn parse_inbound_request_with(
 pub fn parse_inbound_request_for_scan(
     body: &serde_json::Value,
 ) -> Result<ChatFormat, AnthropicInboundError> {
-    parse_inbound(body, InboundUse::Scan, CacheMarkers::Drop)
+    parse_inbound(
+        body,
+        InboundUse::Scan,
+        CacheMarkers::Drop,
+        EnvelopeReplay::NONE,
+    )
 }
 
 fn parse_inbound(
     body: &serde_json::Value,
     purpose: InboundUse,
     markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
 ) -> Result<ChatFormat, AnthropicInboundError> {
     use serde_json::Value;
     let obj = body.as_object().ok_or(AnthropicInboundError::NotAnObject)?;
@@ -3110,10 +3395,10 @@ fn parse_inbound(
             }
             ("system", Some(Value::String(s))) => messages.push(ChatMessage::system(s.clone())),
             ("user", Some(Value::Array(blocks))) => {
-                translate_user_blocks(blocks, markers, &mut messages);
+                translate_user_blocks(blocks, purpose, markers, &mut messages);
             }
             ("assistant", Some(Value::Array(blocks))) => {
-                messages.push(translate_assistant_blocks(blocks, purpose, markers));
+                messages.push(translate_assistant_blocks(blocks, purpose, markers, replay));
             }
             ("system", Some(Value::Array(blocks))) => {
                 let content = m.get("content").unwrap_or(&Value::Null);
@@ -3278,38 +3563,122 @@ fn concat_text_blocks(blocks: &[serde_json::Value]) -> String {
     out
 }
 
-/// Translate one Anthropic `image` or `document` block into the OpenAI
-/// `image_url` content part. Base64 sources become `data:` URLs; URL
-/// sources pass through. Documents map to `image_url` as well — the
-/// LiteLLM `_translate_anthropic_image_to_openai` behavior.
+/// Translate one Anthropic `image` or `document` block into an OpenAI
+/// content part. A document becomes a `file` part, the only Chat part that
+/// carries a PDF: its bytes in `file_data`, or its URL in `file_id` for the
+/// bridge to resolve. An image becomes an `image_url` part.
 fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
     let source = block.get("source")?;
-    let url = match source.get("type").and_then(serde_json::Value::as_str) {
+    let document = block.get("type").and_then(Value::as_str) == Some("document");
+    let filename = || {
+        block
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("document.pdf")
+    };
+    let url = match source.get("type").and_then(Value::as_str) {
         Some("base64") => {
-            let media_type = source
-                .get("media_type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("application/octet-stream");
-            let data = source.get("data").and_then(serde_json::Value::as_str)?;
+            let data = source.get("data").and_then(Value::as_str)?;
+            let media_type = source.get("media_type").and_then(Value::as_str);
+            if document {
+                let media_type = media_type.unwrap_or("application/pdf");
+                return Some(serde_json::json!({
+                    "type": "file",
+                    "file": {
+                        "file_data": format!("data:{media_type};base64,{data}"),
+                        "filename": filename(),
+                    },
+                }));
+            }
+            let media_type = media_type.unwrap_or("application/octet-stream");
             format!("data:{media_type};base64,{data}")
         }
-        Some("url") => source
-            .get("url")
-            .and_then(serde_json::Value::as_str)?
-            .to_string(),
+        Some("url") => {
+            let url = source.get("url").and_then(Value::as_str)?;
+            if document {
+                return Some(serde_json::json!({
+                    "type": "file",
+                    "file": {"file_id": url, "filename": filename()},
+                }));
+            }
+            url.to_string()
+        }
         _ => return None,
     };
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
 }
 
+/// The text of a `document` block, for the scan: its `title` and `context`,
+/// then what a `text` or `content` source holds inline.
+fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    use serde_json::Value;
+    fn string(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str)
+    }
+    let mut texts: Vec<&str> = [block.get("title"), block.get("context")]
+        .into_iter()
+        .filter_map(string)
+        .collect();
+    if let Some(source) = block.get("source") {
+        match string(source.get("type")) {
+            Some("text") => texts.extend(string(source.get("data"))),
+            Some("content") => texts.extend(content_scan_texts(source.get("content"))),
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// The text of a `search_result` block, for the scan: its `title` and its
+/// content's.
+fn search_result_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+    let title = block.get("title").and_then(serde_json::Value::as_str);
+    let mut texts: Vec<&str> = title.into_iter().collect();
+    texts.extend(content_scan_texts(block.get("content")));
+    texts
+}
+
+/// The texts of a content value the scan reads: a bare string, or its
+/// `text`, `document` and `search_result` blocks.
+fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
+    use serde_json::Value;
+    match content {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .flat_map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect(),
+                Some("document") => document_scan_texts(block),
+                Some("search_result") => search_result_scan_texts(block),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
-/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input).
+/// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input). The scan
+/// reads a block no upstream could be sent, and a name in full.
 fn tool_call_from_tool_use(
     block: &serde_json::Value,
+    purpose: InboundUse,
     markers: CacheMarkers,
 ) -> Option<serde_json::Value> {
-    let id = block.get("id").and_then(serde_json::Value::as_str)?;
-    let name = block.get("name").and_then(serde_json::Value::as_str)?;
+    let scan = purpose == InboundUse::Scan;
+    let field = |key| {
+        let value = block.get(key).and_then(serde_json::Value::as_str);
+        value.or(scan.then_some(""))
+    };
+    let id = field("id")?;
+    let name = field("name")?;
+    let name = if scan { name } else { truncate_tool_name(name) };
     let input = block
         .get("input")
         .cloned()
@@ -3319,7 +3688,7 @@ fn tool_call_from_tool_use(
             "id": id,
             "type": "function",
             "function": {
-                "name": truncate_tool_name(name),
+                "name": name,
                 "arguments": input.to_string(),
             }
         }),
@@ -3329,10 +3698,15 @@ fn tool_call_from_tool_use(
 }
 
 /// Translate one Anthropic `tool_result` block into the OpenAI
-/// `role:"tool"` message. Content forms (LiteLLM parity): absent → "",
-/// string → string, single-text array → collapsed string, multi-block
-/// array → combined text+image content parts on ONE tool message.
-fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarkers) -> ChatMessage {
+/// `role:"tool"` message. Content forms: absent → "", string → string,
+/// text-only array → its concatenated text; an array carrying images or
+/// documents keeps them as content parts — mapped the way a user turn's
+/// are — beside its text parts, for each provider bridge to place.
+fn tool_message_from_tool_result(
+    block: &serde_json::Value,
+    purpose: InboundUse,
+    markers: CacheMarkers,
+) -> ChatMessage {
     use serde_json::Value;
     let tool_use_id = block
         .get("tool_use_id")
@@ -3344,11 +3718,39 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
         Some(Value::String(s)) => (Some(s.clone()), None),
         Some(Value::Array(items)) => {
             let mut text = String::new();
+            let mut parts: Vec<Value> = Vec::new();
+            let mut has_media = false;
             for item in items {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
                             text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                        }
+                    }
+                    Some("document") if purpose == InboundUse::Scan => {
+                        for t in document_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
+                        }
+                    }
+                    Some("search_result") if purpose == InboundUse::Scan => {
+                        for t in search_result_scan_texts(item) {
+                            text.push_str(t);
+                            parts.push(serde_json::json!({"type": "text", "text": t}));
+                            has_media = true;
+                        }
+                    }
+                    Some("image") | Some("document") => {
+                        if let Some(p) = openai_media_part_from_anthropic(item) {
+                            parts.push(p);
+                            has_media = true;
+                        } else {
+                            tracing::debug!(
+                                "dropping image/document block with unsupported source on \
+                                 cross-provider dispatch",
+                            );
                         }
                     }
                     other => {
@@ -3359,14 +3761,7 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
                     }
                 }
             }
-            // Text only, always. OpenAI rejects a `tool` message carrying
-            // an image part outright ("Image URLs are only allowed for
-            // messages with role 'user'"), and no bridge reads blocks off
-            // a tool message — an Anthropic target filters a tool result
-            // back down to its text blocks — so forwarding the image
-            // turned a tool result that used to answer into a 400 without
-            // any upstream gaining the image.
-            (Some(text), None)
+            (Some(text), has_media.then_some(parts))
         }
         _ => (Some(String::new()), None),
     };
@@ -3384,14 +3779,18 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
     if let (CacheMarkers::Keep, Some(marker)) = (markers, marker) {
         extra.insert("cache_control".into(), marker.clone());
     }
-    ChatMessage {
+    let mut message = ChatMessage {
+        reasoning_blocks: Vec::new(),
         role: Role::Tool,
         content,
         content_blocks,
         name: None,
         tool_call_id: (!tool_use_id.is_empty()).then_some(tool_use_id),
         extra,
-    }
+    };
+    // The text is the text parts' own; hold it once.
+    message.drop_derived_content();
+    message
 }
 
 /// Expand one Anthropic user message's content blocks. `tool_result`
@@ -3401,6 +3800,7 @@ fn tool_message_from_tool_result(block: &serde_json::Value, markers: CacheMarker
 /// blocks form the user message itself.
 fn translate_user_blocks(
     blocks: &[serde_json::Value],
+    purpose: InboundUse,
     markers: CacheMarkers,
     out: &mut Vec<ChatMessage>,
 ) {
@@ -3425,6 +3825,20 @@ fn translate_user_blocks(
                     non_text |= marked;
                 }
             }
+            Some("document") if purpose == InboundUse::Scan => {
+                for t in document_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
+            Some("search_result") if purpose == InboundUse::Scan => {
+                for t in search_result_scan_texts(block) {
+                    text.push_str(t);
+                    parts.push(serde_json::json!({"type": "text", "text": t}));
+                    non_text = true;
+                }
+            }
             Some("image") | Some("document") => {
                 if let Some(p) = openai_media_part_from_anthropic(block) {
                     parts.push(with_marker_of(p, block, markers));
@@ -3437,7 +3851,10 @@ fn translate_user_blocks(
                 }
             }
             Some("tool_result") => {
-                tool_messages.push(tool_message_from_tool_result(block, markers))
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
+            }
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
             }
             other => {
                 tracing::debug!(
@@ -3474,11 +3891,14 @@ fn translate_user_blocks(
 /// ChatMessage: text concatenates, `tool_use` becomes OpenAI
 /// `tool_calls`. `thinking` blocks become the turn's `reasoning_content`
 /// for [`InboundUse::Dispatch`] and contribute to its text for
-/// [`InboundUse::Scan`]; `redacted_thinking` drops for both.
+/// [`InboundUse::Scan`]. For dispatch, a signed `thinking` block and a
+/// `redacted_thinking` block are also kept as the turn's Claude reasoning
+/// state, which a Claude target takes back as sent.
 fn translate_assistant_blocks(
     blocks: &[serde_json::Value],
     purpose: InboundUse,
     markers: CacheMarkers,
+    replay: EnvelopeReplay<'_>,
 ) -> ChatMessage {
     use serde_json::Value;
     let mut text = String::new();
@@ -3486,6 +3906,15 @@ fn translate_assistant_blocks(
     let mut marked_text = false;
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut reasoning: Vec<&str> = Vec::new();
+    let mut reasoning_blocks: Vec<ReasoningItem> = Vec::new();
+    let mut carried: Vec<TurnState> = Vec::new();
+    let mut open_envelope = |value: &str| {
+        carried.extend(replay.key.and_then(|key| TurnState::open(value, key)));
+    };
+    let replayed = ReasoningOrigin {
+        publisher: Publisher::Claude,
+        provider_key: None,
+    };
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
@@ -3501,7 +3930,7 @@ fn translate_assistant_blocks(
                 }
             }
             Some("tool_use") => {
-                if let Some(tc) = tool_call_from_tool_use(block, markers) {
+                if let Some(tc) = tool_call_from_tool_use(block, purpose, markers) {
                     tool_calls.push(tc);
                 } else {
                     tracing::debug!(
@@ -3510,20 +3939,58 @@ fn translate_assistant_blocks(
                     );
                 }
             }
+            Some("mcp_tool_use") if purpose == InboundUse::Scan => {
+                tool_calls.extend(tool_call_from_tool_use(block, purpose, markers));
+            }
+            // Its own line of the scanned text, so it neither joins nor
+            // splits the turn's.
+            Some("mcp_tool_result") if purpose == InboundUse::Scan => {
+                for t in content_scan_texts(block.get("content")) {
+                    text.push('\n');
+                    text.push_str(t);
+                    text.push('\n');
+                }
+            }
             Some("thinking") => {
                 if let Some(t) = block.get("thinking").and_then(Value::as_str) {
                     match purpose {
                         InboundUse::Scan => text.push_str(t),
-                        InboundUse::Dispatch if !t.is_empty() => reasoning.push(t),
-                        InboundUse::Dispatch => {}
+                        InboundUse::Dispatch => {
+                            if !t.is_empty() {
+                                reasoning.push(t);
+                            }
+                            let signature = block
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            if let Some(envelope) = signature.filter(|s| is_envelope(s)) {
+                                open_envelope(envelope);
+                            } else if let Some(signature) = signature {
+                                reasoning_blocks.push(ReasoningItem::thinking(
+                                    replayed.clone(),
+                                    t.to_owned(),
+                                    Some(signature.to_owned()),
+                                ));
+                            }
+                        }
                     }
                 }
             }
             Some("redacted_thinking") => {
-                tracing::debug!(
-                    "dropping redacted_thinking block on cross-provider dispatch (provider \
-                     ciphertext, no readable reasoning)",
-                );
+                if let (InboundUse::Dispatch, Some(data)) = (
+                    purpose,
+                    block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty()),
+                ) {
+                    if is_envelope(data) {
+                        open_envelope(data);
+                    } else {
+                        reasoning_blocks
+                            .push(ReasoningItem::redacted(replayed.clone(), data.to_owned()));
+                    }
+                }
             }
             other => {
                 tracing::debug!(
@@ -3557,6 +4024,10 @@ fn translate_assistant_blocks(
             "reasoning_content".to_string(),
             Value::String(reasoning.join("\n")),
         );
+    }
+    msg.reasoning_blocks = reasoning_blocks;
+    for state in carried {
+        state.restore_onto(&mut msg, replay.provider_key);
     }
     msg
 }
@@ -3626,6 +4097,56 @@ pub fn chat_response_into_anthropic_json(
     resp: &ChatResponse,
     model_display_name: &str,
 ) -> serde_json::Value {
+    chat_response_into_anthropic_json_with(resp, model_display_name, None)
+}
+
+/// The fields of a chat message a Messages response renders itself (the
+/// readable reasoning under each name an upstream gives it, rendered as the
+/// thinking text), and the generated media (`images`, `audio`) it discards;
+/// whatever else an upstream put on the message travels in the turn's
+/// envelope.
+const MESSAGES_RENDERED_FIELDS: &[&str] = &[
+    "tool_calls",
+    "reasoning_content",
+    "reasoning",
+    "reasoning_text",
+    "refusal",
+    "images",
+    "audio",
+];
+
+/// The reasoning state of a translated turn a Messages client cannot be
+/// shown, sealed for it to hand back
+/// ([`aisix_gateway::reasoning_envelope`]): every reasoning item another
+/// publisher produced and the message fields Messages does not render, as
+/// returned by `provider_key`'s upstream. Claude's own thinking is rendered
+/// as its own blocks instead. `None` when there is none, or no key.
+pub fn messages_turn_envelope(
+    message: &ChatMessage,
+    provider_key: &str,
+    key: Option<&EnvelopeKey>,
+) -> Option<String> {
+    TurnState {
+        items: message
+            .reasoning_blocks
+            .iter()
+            .filter(|item| item.origin.publisher != Publisher::Claude)
+            .cloned()
+            .collect(),
+        fields: CarriedFields::unrendered(&message.extra, MESSAGES_RENDERED_FIELDS, provider_key),
+    }
+    .seal(key?)
+}
+
+/// [`chat_response_into_anthropic_json`] carrying the turn's sealed
+/// reasoning state (`envelope`, from [`messages_turn_envelope`]): as the
+/// `signature` of the thinking block holding the readable reasoning, or,
+/// when there is none, as the `data` of a `redacted_thinking` block.
+pub fn chat_response_into_anthropic_json_with(
+    resp: &ChatResponse,
+    model_display_name: &str,
+    envelope: Option<&str>,
+) -> serde_json::Value {
     let refusal = resp
         .message
         .extra
@@ -3637,15 +4158,31 @@ pub fn chat_response_into_anthropic_json(
     let mut content: Vec<serde_json::Value> = Vec::new();
 
     // The upstream's reasoning leads, as Anthropic orders a thinking block
-    // ahead of the text and tool_use it produced. It carries no signature
-    // — the upstream issued none — so `signature` is the empty string the
-    // block shape still requires.
-    if let Some(reasoning) = resp.message.reasoning_text() {
+    // ahead of the text and tool_use it produced. Claude's own thinking
+    // comes back as it was issued, signature and redacted blocks included,
+    // so the client can replay it. Reasoning from anyone else carries no
+    // signature the client could replay to Claude: its block is signed with
+    // the turn's envelope, or with the empty string the block shape still
+    // requires when there is none.
+    let claude_blocks: Vec<serde_json::Value> = resp
+        .message
+        .reasoning_blocks
+        .iter()
+        .filter_map(ReasoningItem::claude_block)
+        .map(|b| b.anthropic_json())
+        .collect();
+    let mut envelope = envelope;
+    if !claude_blocks.is_empty() {
+        content.extend(claude_blocks);
+    } else if let Some(reasoning) = resp.message.reasoning_text() {
         content.push(serde_json::json!({
             "type": "thinking",
             "thinking": reasoning,
-            "signature": "",
+            "signature": envelope.take().unwrap_or_default(),
         }));
+    }
+    if let Some(data) = envelope {
+        content.push(serde_json::json!({"type": "redacted_thinking", "data": data}));
     }
 
     if let Some(text) = resp.message.text().filter(|s| !s.is_empty()) {
@@ -3736,6 +4273,7 @@ struct ToolCallState {
     name: String,
     content_block_index: usize,
     started: bool,
+    stopped: bool,
 }
 
 /// State machine for re-encoding a stream of internal `ChatChunk`s as
@@ -3748,8 +4286,14 @@ pub struct AnthropicSseEncoder {
     sent_message_start: bool,
     /// Index of the open thinking content block (if any).
     thinking_block_index: Option<usize>,
+    /// The reasoning item a Claude thinking block that is open belongs to,
+    /// so the next item opens a block of its own and its signature lands
+    /// on the right one.
+    thinking_item: Option<u32>,
     /// Index of the open text content block (if any).
     text_block_index: Option<usize>,
+    /// A text or tool_use block has been opened.
+    content_started: bool,
     finished: bool,
     /// Next content-block index to assign (shared across thinking, text
     /// and tool_use blocks).
@@ -3759,14 +4303,18 @@ pub struct AnthropicSseEncoder {
     /// Reasoning that arrived while a tool_use block was open, written as
     /// its own thinking block once the tool_use blocks close.
     held_reasoning: String,
+    /// Claude's signature for the held reasoning, and redacted thinking that
+    /// arrived while a tool_use block was open, written with it.
+    held_signature: Option<String>,
+    held_redacted: Vec<String>,
     /// The upstream streamed a `refusal`, so the answer ends as one.
     refused: bool,
     /// Stop reason captured at the `finish_reason` chunk while the
-    /// closing `message_delta`/`message_stop` pair is withheld. With
-    /// `stream_options.include_usage` (AISIX-Cloud#790) an OpenAI
-    /// upstream sends its only `usage` frame AFTER the stop chunk;
-    /// emitting the pair at the stop chunk would hand the client
-    /// `output_tokens: 0` and drop the usage frame unread.
+    /// closing `message_delta`/`message_stop` pair is withheld for the
+    /// usage-only frame an OpenAI-compatible upstream sends after it, or
+    /// the end of the stream. Usage reported up to the stop chunk is
+    /// provisional: vLLM with `--enable-force-include-usage` reports a
+    /// running count on every chunk and the cache hit only on the last.
     pending_stop_reason: Option<&'static str>,
     /// Best-known cumulative usage across all chunks. Max semantics —
     /// robust to providers that double-emit usage.
@@ -3781,7 +4329,107 @@ pub struct AnthropicSseEncoder {
     seen_cached_prompt_tokens: u32,
     seen_cache_creation_tokens: u32,
     seen_cache_read_tokens: u32,
-    usage_seen: bool,
+    /// The turn's reasoning state another publisher produced, sealed into
+    /// the stream for the client to hand back. `None` without a key.
+    carrier: Option<StateCarrier>,
+}
+
+/// Collects a translated stream's reasoning state and seals what has not
+/// been sent yet ([`messages_turn_envelope`] for a stream).
+#[derive(Debug)]
+struct StateCarrier {
+    key: EnvelopeKey,
+    provider_key: String,
+    items: Vec<ReasoningItem>,
+    items_sent: usize,
+    /// Positions in `items` that are never sealed.
+    dropped: Vec<usize>,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl StateCarrier {
+    /// `content_started`: a text or tool_use block has been written. A
+    /// Gemini answer signature or an annotation arriving after that is
+    /// dropped: it could only be sealed after the answer, and a client reads
+    /// the turn's last block as its answer. Gemini accepts the answer
+    /// replayed without its signature.
+    fn fold(&mut self, delta: &ChatDelta, content_started: bool) {
+        for item in &delta.reasoning_blocks {
+            let position = (item.index as usize).min(self.items.len());
+            aisix_gateway::reasoning_state::fold_delta(&mut self.items, item);
+            if content_started && item.item.is_gemini_answer_signature() {
+                self.dropped.push(position);
+            }
+        }
+        for (key, value) in &delta.extra {
+            if MESSAGES_RENDERED_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            if content_started {
+                let value = without_late_answer_state(key, value);
+                CarriedFields::merge_streamed(&mut self.fields, key, &value);
+            } else {
+                CarriedFields::merge_streamed(&mut self.fields, key, value);
+            }
+        }
+    }
+
+    fn unsent_items(&self) -> impl Iterator<Item = &ReasoningItem> {
+        self.items
+            .iter()
+            .enumerate()
+            .skip(self.items_sent)
+            .filter(|(position, item)| {
+                item.origin.publisher != Publisher::Claude && !self.dropped.contains(position)
+            })
+            .map(|(_, item)| item)
+    }
+
+    fn has_unsent_state(&self) -> bool {
+        self.unsent_items().next().is_some() || !self.fields.is_empty()
+    }
+
+    /// The envelope for the state not sealed yet, marking it sent.
+    fn take(&mut self) -> Option<String> {
+        let items = self.unsent_items().cloned().collect();
+        self.items_sent = self.items.len();
+        let fields = std::mem::take(&mut self.fields);
+        TurnState {
+            items,
+            fields: CarriedFields::unrendered(&fields, &[], &self.provider_key),
+        }
+        .seal(&self.key)
+    }
+}
+
+/// A message field arriving after the answer started, without the Gemini
+/// answer signature it carries — in Google's `extra_content`, or as an
+/// OpenRouter `reasoning_details` entry in Gemini's format that names no
+/// tool call — and without annotations.
+fn without_late_answer_state(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let mut value = value.clone();
+    match key {
+        "annotations" => return serde_json::Value::Null,
+        "extra_content" => {
+            if let Some(google) = value.get_mut("google").and_then(|g| g.as_object_mut()) {
+                google.remove("thought_signature");
+                if google.is_empty() {
+                    value.as_object_mut().map(|v| v.remove("google"));
+                }
+            }
+        }
+        "reasoning_details" => {
+            if let Some(details) = value.as_array_mut() {
+                details.retain(|detail| {
+                    !(detail["type"] == "reasoning.encrypted"
+                        && detail["format"] == "google-gemini-v1"
+                        && detail.get("id").is_none_or(serde_json::Value::is_null))
+                });
+            }
+        }
+        _ => {}
+    }
+    value
 }
 
 impl AnthropicSseEncoder {
@@ -3801,11 +4449,15 @@ impl AnthropicSseEncoder {
             initial_input_tokens,
             sent_message_start: false,
             thinking_block_index: None,
+            thinking_item: None,
             text_block_index: None,
+            content_started: false,
             finished: false,
             next_block_index: 0,
             tool_calls: std::collections::BTreeMap::new(),
             held_reasoning: String::new(),
+            held_signature: None,
+            held_redacted: Vec::new(),
             refused: false,
             pending_stop_reason: None,
             seen_input_tokens: 0,
@@ -3814,8 +4466,24 @@ impl AnthropicSseEncoder {
             seen_cached_prompt_tokens: 0,
             seen_cache_creation_tokens: 0,
             seen_cache_read_tokens: 0,
-            usage_seen: false,
+            carrier: None,
         }
+    }
+
+    /// Carry the reasoning state another publisher returns, sealed under
+    /// `key` for `provider_key`: on the signature of the thinking block
+    /// holding the readable reasoning before it stops, and what remains
+    /// at the end of the turn as a `redacted_thinking` block.
+    pub fn with_state_carrier(mut self, key: Option<EnvelopeKey>, provider_key: &str) -> Self {
+        self.carrier = key.map(|key| StateCarrier {
+            key,
+            provider_key: provider_key.to_owned(),
+            items: Vec::new(),
+            items_sent: 0,
+            dropped: Vec::new(),
+            fields: serde_json::Map::new(),
+        });
+        self
     }
 
     /// Translate one chunk into the Anthropic SSE events to emit.
@@ -3824,11 +4492,11 @@ impl AnthropicSseEncoder {
         if self.finished {
             return Vec::new();
         }
+        let trailing_usage = chunk.is_usage_only();
         // A Messages response is one answer.
         let chunk = &*chunk.first_choice_only();
 
         if let Some(u) = chunk.usage.as_ref() {
-            self.usage_seen = true;
             self.seen_input_tokens = self.seen_input_tokens.max(u.prompt_tokens);
             self.input_tokens_reported |= u.reported.prompt;
             self.seen_output_tokens = self.seen_output_tokens.max(u.completion_tokens);
@@ -3844,7 +4512,7 @@ impl AnthropicSseEncoder {
         // `force_finish`). Post-stop chunks carry no renderable
         // content, so nothing else is emitted from here.
         if let Some(reason) = self.pending_stop_reason {
-            if self.usage_seen {
+            if trailing_usage {
                 self.pending_stop_reason = None;
                 return self.closing_pair(reason);
             }
@@ -3852,12 +4520,34 @@ impl AnthropicSseEncoder {
         }
 
         let mut events = Vec::new();
+        if let Some(carrier) = self.carrier.as_mut() {
+            carrier.fold(&chunk.delta, self.content_started);
+        }
 
-        let has_reasoning = chunk
+        // Claude's own thinking streams from its reasoning state, whose
+        // text is exactly what the signature covers; any other reasoning
+        // from `reasoning_content`.
+        let claude_state: Vec<&ReasoningDelta> = chunk
             .delta
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
+            .reasoning_blocks
+            .iter()
+            .filter(|d| d.item.origin.publisher == Publisher::Claude)
+            .collect();
+        let claude_text = claude_state.iter().find_map(|d| match &d.item.block {
+            ReasoningBlock::Thinking { text, .. } if !text.is_empty() => {
+                Some((d.index, text.as_str()))
+            }
+            _ => None,
+        });
+        let reasoning_text: Option<&str> = match claude_text {
+            Some((_, text)) => Some(text),
+            None => chunk
+                .delta
+                .reasoning_content
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+        };
+        let has_reasoning = reasoning_text.is_some();
         // A refusal streams in its own delta field; Claude writes it as
         // text.
         let refusal = chunk
@@ -3887,7 +4577,11 @@ impl AnthropicSseEncoder {
         let has_finish = chunk.finish_reason.is_some();
 
         if !self.sent_message_start
-            && (has_reasoning || has_content || has_tool_calls || has_finish)
+            && (has_reasoning
+                || !claude_state.is_empty()
+                || has_content
+                || has_tool_calls
+                || has_finish)
         {
             events.push(self.message_start_event());
             self.sent_message_start = true;
@@ -3899,25 +4593,19 @@ impl AnthropicSseEncoder {
         // call's remaining argument fragments would then have nowhere to go.
         // It is written as its own thinking block once the tool_use blocks
         // close.
-        let tool_block_open = self.tool_calls.values().any(|t| t.started);
+        let tool_block_open = self.tool_calls.values().any(|t| t.started && !t.stopped);
         if has_reasoning && tool_block_open {
             self.held_reasoning
-                .push_str(chunk.delta.reasoning_content.as_deref().unwrap_or_default());
+                .push_str(reasoning_text.unwrap_or_default());
         }
         if has_reasoning && !tool_block_open {
+            let item = claude_text.map(|(index, _)| index);
+            if item.is_some() && self.thinking_item != item {
+                self.close_thinking_block(&mut events);
+            }
             if self.thinking_block_index.is_none() {
                 self.close_open_blocks(&mut events);
-                let idx = self.next_block_index;
-                self.next_block_index += 1;
-                self.thinking_block_index = Some(idx);
-                events.push(AnthropicSseEvent {
-                    event: "content_block_start",
-                    data: serde_json::json!({
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": {"type": "thinking", "thinking": "", "signature": ""},
-                    }),
-                });
+                self.open_thinking_block(&mut events, item);
             }
             events.push(AnthropicSseEvent {
                 event: "content_block_delta",
@@ -3926,13 +4614,62 @@ impl AnthropicSseEncoder {
                     "index": self.thinking_block_index,
                     "delta": {
                         "type": "thinking_delta",
-                        "thinking": chunk.delta.reasoning_content.as_deref().unwrap_or_default(),
+                        "thinking": reasoning_text.unwrap_or_default(),
                     },
                 }),
             });
         }
+        for delta in &claude_state {
+            match &delta.item.block {
+                ReasoningBlock::Thinking {
+                    signature: Some(signature),
+                    ..
+                } if !signature.is_empty() && tool_block_open => {
+                    self.held_signature = Some(signature.clone());
+                }
+                ReasoningBlock::Redacted { data } if tool_block_open => {
+                    self.held_redacted.push(data.clone());
+                }
+                ReasoningBlock::Thinking {
+                    signature: Some(signature),
+                    ..
+                } if !signature.is_empty() => {
+                    if self.thinking_block_index.is_none()
+                        || self.thinking_item != Some(delta.index)
+                    {
+                        self.close_open_blocks(&mut events);
+                        self.open_thinking_block(&mut events, Some(delta.index));
+                    }
+                    events.push(AnthropicSseEvent {
+                        event: "content_block_delta",
+                        data: serde_json::json!({
+                            "type": "content_block_delta",
+                            "index": self.thinking_block_index,
+                            "delta": {"type": "signature_delta", "signature": signature},
+                        }),
+                    });
+                }
+                ReasoningBlock::Redacted { data } => {
+                    self.close_open_blocks(&mut events);
+                    self.redacted_block(&mut events, data);
+                }
+                _ => {}
+            }
+        }
         if has_content || has_tool_calls {
             self.close_thinking_block(&mut events);
+            // State that came without readable reasoning goes ahead of the
+            // content block it preceded, where Claude puts thinking: a
+            // client reads the turn's last block as its answer.
+            if self.text_block_index.is_none()
+                && !tool_block_open
+                && self
+                    .carrier
+                    .as_ref()
+                    .is_some_and(StateCarrier::has_unsent_state)
+            {
+                self.flush_carrier(&mut events);
+            }
         }
 
         // ── Text content block ──
@@ -3940,6 +4677,7 @@ impl AnthropicSseEncoder {
             let idx = self.next_block_index;
             self.next_block_index += 1;
             self.text_block_index = Some(idx);
+            self.content_started = true;
             events.push(content_block_start_event(idx));
         }
 
@@ -3983,6 +4721,7 @@ impl AnthropicSseEncoder {
                         name: String::new(),
                         content_block_index: 0,
                         started: false,
+                        stopped: false,
                     });
 
                 if !id.is_empty() {
@@ -3997,6 +4736,7 @@ impl AnthropicSseEncoder {
                 // so a thinking block opening in between keeps them in order.
                 if !state.started && !state.id.is_empty() && !state.name.is_empty() {
                     state.started = true;
+                    self.content_started = true;
                     state.content_block_index = self.next_block_index;
                     self.next_block_index += 1;
                     events.push(AnthropicSseEvent {
@@ -4033,18 +4773,9 @@ impl AnthropicSseEncoder {
         // ── Finish ──
         if let Some(fr) = &chunk.finish_reason {
             self.close_open_blocks(&mut events);
+            self.flush_carrier(&mut events);
 
-            let stop_reason = anthropic_stop_reason(fr, self.refused);
-            if self.usage_seen {
-                // Usage already known (provider attached it to the stop
-                // chunk or earlier) — close out immediately.
-                events.extend(self.closing_pair(stop_reason));
-            } else {
-                // OpenAI's `stream_options.include_usage` frame arrives
-                // AFTER the stop chunk — withhold the closing pair so
-                // it can carry real token counts.
-                self.pending_stop_reason = Some(stop_reason);
-            }
+            self.pending_stop_reason = Some(anthropic_stop_reason(fr, self.refused));
         }
 
         events
@@ -4155,9 +4886,8 @@ impl AnthropicSseEncoder {
         if self.finished {
             return Vec::new();
         }
-        // A withheld closing pair (stop seen, but the upstream ignored
-        // `stream_options` and never sent a usage frame): flush it with
-        // the real stop reason. Content blocks were already closed at
+        // A withheld closing pair (stop seen, but no usage-only frame
+        // followed): flush it with the real stop reason. Content blocks were already closed at
         // the stop chunk.
         if let Some(reason) = self.pending_stop_reason.take() {
             return self.closing_pair(reason);
@@ -4168,14 +4898,57 @@ impl AnthropicSseEncoder {
             self.sent_message_start = true;
         }
         self.close_open_blocks(&mut events);
+        self.flush_carrier(&mut events);
         events.extend(self.closing_pair("end_turn"));
         events
     }
 
     fn close_thinking_block(&mut self, events: &mut Vec<AnthropicSseEvent>) {
+        let claude_item = self.thinking_item.take().is_some();
         if let Some(idx) = self.thinking_block_index.take() {
+            if !claude_item {
+                self.sign_with_envelope(events, idx);
+            }
             events.push(content_block_stop_event(idx));
         }
+    }
+
+    /// A `signature_delta` carrying the state sealed so far, for the
+    /// thinking block `idx` that holds another publisher's reasoning.
+    fn sign_with_envelope(&mut self, events: &mut Vec<AnthropicSseEvent>, idx: usize) {
+        if let Some(signature) = self.carrier.as_mut().and_then(StateCarrier::take) {
+            events.push(AnthropicSseEvent {
+                event: "content_block_delta",
+                data: serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "signature_delta", "signature": signature},
+                }),
+            });
+        }
+    }
+
+    /// The state left unsealed at the end of the turn, as a
+    /// `redacted_thinking` block.
+    fn flush_carrier(&mut self, events: &mut Vec<AnthropicSseEvent>) {
+        if let Some(data) = self.carrier.as_mut().and_then(StateCarrier::take) {
+            self.redacted_block(events, &data);
+        }
+    }
+
+    fn open_thinking_block(&mut self, events: &mut Vec<AnthropicSseEvent>, item: Option<u32>) {
+        let idx = self.next_block_index;
+        self.next_block_index += 1;
+        self.thinking_block_index = Some(idx);
+        self.thinking_item = item;
+        events.push(AnthropicSseEvent {
+            event: "content_block_start",
+            data: serde_json::json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            }),
+        });
     }
 
     /// Close every open content block, in index order, then write the
@@ -4183,13 +4956,22 @@ impl AnthropicSseEncoder {
     /// of its own.
     fn close_open_blocks(&mut self, events: &mut Vec<AnthropicSseEvent>) {
         let mut open: Vec<usize> = Vec::new();
-        open.extend(self.thinking_block_index.take());
+        let claude_item = self.thinking_item.take().is_some();
+        if let Some(idx) = self.thinking_block_index.take() {
+            if !claude_item {
+                self.sign_with_envelope(events, idx);
+            }
+            open.push(idx);
+        }
         open.extend(self.text_block_index.take());
         open.extend(
             self.tool_calls
-                .values()
-                .filter(|t| t.started)
-                .map(|t| t.content_block_index),
+                .values_mut()
+                .filter(|t| t.started && !t.stopped)
+                .map(|t| {
+                    t.stopped = true;
+                    t.content_block_index
+                }),
         );
         open.sort_unstable();
         events.extend(open.into_iter().map(content_block_stop_event));
@@ -4215,8 +4997,37 @@ impl AnthropicSseEncoder {
                     },
                 }),
             });
+            if let Some(signature) = self.held_signature.take() {
+                events.push(AnthropicSseEvent {
+                    event: "content_block_delta",
+                    data: serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "signature_delta", "signature": signature},
+                    }),
+                });
+            } else {
+                self.sign_with_envelope(events, idx);
+            }
             events.push(content_block_stop_event(idx));
         }
+        for data in std::mem::take(&mut self.held_redacted) {
+            self.redacted_block(events, &data);
+        }
+    }
+
+    fn redacted_block(&mut self, events: &mut Vec<AnthropicSseEvent>, data: &str) {
+        let idx = self.next_block_index;
+        self.next_block_index += 1;
+        events.push(AnthropicSseEvent {
+            event: "content_block_start",
+            data: serde_json::json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {"type": "redacted_thinking", "data": data},
+            }),
+        });
+        events.push(content_block_stop_event(idx));
     }
 
     fn message_start_event(&self) -> AnthropicSseEvent {
@@ -4262,10 +5073,6 @@ fn content_block_stop_event(index: usize) -> AnthropicSseEvent {
 
 #[cfg(test)]
 mod tests {
-    use aisix_gateway::structured_output::{
-        response_into_fake_stream_chunks, unwrap_json_tool_call,
-    };
-
     use super::*;
 
     const BILLING_LINE: &str =
@@ -4588,7 +5395,7 @@ mod tests {
     }
 
     #[test]
-    fn split_system_mid_conversation_becomes_user_turn() {
+    fn split_system_mid_conversation_becomes_user_turn_when_not_kept() {
         let req = ChatFormat::new(
             "claude",
             vec![
@@ -4597,7 +5404,14 @@ mod tests {
                 ChatMessage::assistant("ok"),
             ],
         );
-        let (system, msgs) = split_system(&req).unwrap();
+        let (system, msgs) = split_system_with(
+            &req,
+            true,
+            false,
+            MediaUrls::Accepted,
+            &FetchedMedia::default(),
+        )
+        .unwrap();
         assert!(system.is_none());
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
@@ -4614,7 +5428,7 @@ mod tests {
     #[test]
     fn split_system_mid_conversation_developer_stays_system_in_a_supported_position() {
         let req = ChatFormat::new(
-            "claude-opus-4-8",
+            "claude-haiku-4-5",
             vec![
                 ChatMessage::user("hi"),
                 ChatMessage::developer("follow application instructions"),
@@ -4670,6 +5484,7 @@ mod tests {
         let req = ChatFormat::new(
             "claude",
             vec![ChatMessage {
+                reasoning_blocks: Vec::new(),
                 role: Role::Tool,
                 content: Some("x".into()),
                 content_blocks: None,
@@ -4696,6 +5511,7 @@ mod tests {
                 ChatMessage::user("What's the weather in SF?"),
                 tool_call_assistant("toolu_abc", "get_weather", "{\"city\":\"SF\"}"),
                 ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some("72F, sunny".into()),
                     content_blocks: None,
@@ -4797,6 +5613,7 @@ mod tests {
             }]),
         );
         ChatMessage {
+            reasoning_blocks: Vec::new(),
             role: Role::Assistant,
             content: None,
             content_blocks: None,
@@ -4818,6 +5635,7 @@ mod tests {
                 ChatMessage::user("weather in SF?"),
                 tool_call_assistant("toolu_1", "get_weather", "{\"city\":\"SF\"}"),
                 ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some("72F".into()),
                     content_blocks: None,
@@ -4858,6 +5676,7 @@ mod tests {
             vec![
                 ChatMessage::user("go"),
                 ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Assistant,
                     content: None,
                     content_blocks: None,
@@ -4866,6 +5685,7 @@ mod tests {
                     extra: assistant_extra,
                 },
                 ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some("r1".into()),
                     content_blocks: None,
@@ -4874,6 +5694,7 @@ mod tests {
                     extra: serde_json::Map::new(),
                 },
                 ChatMessage {
+                    reasoning_blocks: Vec::new(),
                     role: Role::Tool,
                     content: Some("r2".into()),
                     content_blocks: None,
@@ -5115,7 +5936,7 @@ mod tests {
                     serde_json::json!([{"type": "text", "text": "hi"}, part]),
                 )],
             );
-            let err = split_system_with(&req, Some(&req.model), urls, &FetchedMedia::default())
+            let err = split_system_with(&req, true, true, urls, &FetchedMedia::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.starts_with("messages[0].content[1]: "), "{err}");
@@ -5124,17 +5945,47 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_with_a_non_text_part_is_refused() {
+    fn tool_result_media_rides_inside_the_tool_result() {
         let mut tool = block_message(
             Role::Tool,
-            serde_json::json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,xyz"}}]),
+            serde_json::json!([
+                {"type": "text", "text": "shot:", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,xyz"}},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE"}},
+            ]),
+        );
+        tool.tool_call_id = Some("call_1".into());
+        let req = ChatFormat::new("claude", vec![ChatMessage::user("hi"), tool]);
+        let (_system, msgs) = split_system(&req).unwrap();
+        assert_eq!(
+            msgs[0].content[1],
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "shot:"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "xyz"}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}},
+                ],
+                "cache_control": {"type": "ephemeral"},
+            })
+        );
+    }
+
+    /// Media Claude cannot take is refused in a tool result exactly as it
+    /// is in a user turn.
+    #[test]
+    fn tool_result_audio_is_refused_as_in_a_user_turn() {
+        let mut tool = block_message(
+            Role::Tool,
+            serde_json::json!([{"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}}]),
         );
         tool.tool_call_id = Some("call_1".into());
         let req = ChatFormat::new("claude", vec![ChatMessage::user("hi"), tool]);
         let err = split_system(&req).unwrap_err().to_string();
-        assert!(
-            err.contains("messages[1].content[0]") && err.contains("tool result"),
-            "{err}"
+        assert_eq!(
+            err,
+            "messages[1].content[0]: Claude models do not accept audio input"
         );
     }
 
@@ -6016,15 +6867,6 @@ mod tests {
                 "{extra}: {err:?}"
             );
         }
-
-        // The thinking budget is sized against the caller's cap, whichever
-        // name it came under.
-        let body = build_with(
-            serde_json::json!({"max_completion_tokens": 8000, "reasoning_effort": "low"}),
-            None,
-        );
-        assert_eq!(body["max_tokens"], 8000);
-        assert!(body["thinking"]["budget_tokens"].as_u64().unwrap() < 8000);
     }
 
     #[test]
@@ -7099,28 +7941,27 @@ mod tests {
     // ─── reasoning_effort → Anthropic (AISIX-Cloud#1474) ──────────
 
     #[test]
-    fn effort_support_split_by_claude_family() {
+    fn every_claude_model_gets_the_effort_as_output_config() {
         for model in [
-            "claude-haiku-4-5",
             "claude-haiku-4-5-20251001",
             "claude-sonnet-4-5@20250929",
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
             "claude-3-7-sonnet-20250219",
-            "claude-3-5-haiku-latest",
-        ] {
-            assert!(rejects_effort_parameter(model), "{model}");
-        }
-        for model in [
-            "claude-opus-4-5",
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4-6",
             "claude-opus-4-7",
-            "claude-haiku-5",
-            "glm-4.6",
-            "kimi-k2",
+            "team-claude-alias",
         ] {
-            assert!(!rejects_effort_parameter(model), "{model}");
+            let req = ChatFormat {
+                extra: serde_json::Map::from_iter([("reasoning_effort".into(), "high".into())]),
+                ..ChatFormat::new("c", vec![ChatMessage::user("hi")])
+            };
+            let (_system, messages) = split_system(&req).unwrap();
+            let built = build_request(&req, model, None, messages, false).unwrap();
+            assert_eq!(
+                built.extra.get("output_config"),
+                Some(&serde_json::json!({"effort": "high"})),
+                "{model}"
+            );
+            assert!(!built.extra.contains_key("thinking"), "{model}");
+            assert_eq!(built.max_tokens, DEFAULT_MAX_TOKENS, "{model}");
         }
     }
 
@@ -7572,6 +8413,7 @@ mod tests {
             id: "cmpl-1".into(),
             model: "u".into(),
             delta: ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: Some(text.into()),
@@ -7584,6 +8426,14 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }
+    }
+
+    /// The events of the stop chunk and of the end of the stream after it.
+    fn finish(enc: &mut AnthropicSseEncoder, stop: &ChatChunk) -> Vec<AnthropicSseEvent> {
+        let mut events = enc.next_events(stop);
+        assert!(!enc.is_finished());
+        events.extend(enc.force_finish());
+        events
     }
 
     fn finish_chunk(out_tokens: u32) -> ChatChunk {
@@ -7635,7 +8485,7 @@ mod tests {
     fn sse_encoder_finish_chunk_after_content_emits_stop_trio() {
         let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
         let _ = enc.next_events(&delta_chunk("hi"));
-        let events = enc.next_events(&finish_chunk(2));
+        let events = finish(&mut enc, &finish_chunk(2));
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(
             kinds,
@@ -7693,6 +8543,42 @@ mod tests {
         assert_eq!(events[0].data["usage"]["input_tokens"], 17);
         assert_eq!(events[0].data["usage"]["output_tokens"], 23);
         assert!(enc.is_finished());
+    }
+
+    /// vLLM with `--enable-force-include-usage`: every chunk carries a
+    /// running usage without `prompt_tokens_details`, and only the final
+    /// usage-only chunk reports the cache hit.
+    #[test]
+    fn sse_encoder_usage_before_the_trailing_frame_does_not_release_the_close() {
+        let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
+        let mut content = delta_chunk("hi");
+        content.usage = Some(UsageStats::new(4823, 1));
+        let _ = enc.next_events(&content);
+        let mut stop = finish_chunk(8);
+        stop.usage = Some(UsageStats::new(4823, 8));
+        assert_eq!(event_summary(&enc.next_events(&stop)), ["stop 0"]);
+
+        // Usage beside another choice's finish is not the trailing frame.
+        stop.choice_index = 1;
+        assert!(enc.next_events(&stop).is_empty());
+
+        let mut trailing = finish_chunk(8);
+        trailing.finish_reason = None;
+        trailing.usage = Some(UsageStats {
+            cached_prompt_tokens: 4352,
+            ..UsageStats::new(4823, 8)
+        });
+        let events = enc.next_events(&trailing);
+        assert_eq!(event_summary(&events), ["message_delta", "message_stop"]);
+        assert_eq!(
+            events[0].data["usage"],
+            serde_json::json!({
+                "input_tokens": 471,
+                "output_tokens": 8,
+                "cache_read_input_tokens": 4352,
+            })
+        );
+        assert!(enc.force_finish().is_empty());
     }
 
     /// AISIX-Cloud#1074, streaming half of the bridged `/v1/messages`
@@ -7772,7 +8658,8 @@ mod tests {
         let mut stop = delta_chunk("");
         stop.finish_reason = Some(FinishReason::Stop);
         let _ = enc.next_events(&stop);
-        let mut usage_only = delta_chunk("");
+        let mut usage_only = finish_chunk(2);
+        usage_only.finish_reason = None;
         usage_only.usage = Some(UsageStats {
             reported: aisix_gateway::ReportedCounts {
                 prompt: false,
@@ -7854,7 +8741,7 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         };
-        let events = enc.next_events(&stop_with_usage);
+        let events = finish(&mut enc, &stop_with_usage);
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -7868,17 +8755,9 @@ mod tests {
     fn sse_encoder_closing_pair_omits_cache_fields_without_upstream_cache() {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         let _ = enc.next_events(&delta_chunk("ok"));
-        let events = enc.next_events(&ChatChunk {
-            choice_index: 0,
-            logprobs: None,
-            id: "c".into(),
-            model: "u".into(),
-            delta: ChatDelta::default(),
-            finish_reason: Some(FinishReason::Stop),
-            usage: Some(UsageStats::new(17, 23)),
-            service_tier: None,
-            accounting_usage: None,
-        });
+        let mut stop = finish_chunk(23);
+        stop.usage = Some(UsageStats::new(17, 23));
+        let events = finish(&mut enc, &stop);
         let delta = events
             .iter()
             .find(|e| e.event == "message_delta")
@@ -7925,7 +8804,7 @@ mod tests {
         // we still emit message_start + message_delta + message_stop
         // but NOT content_block_start/stop.
         let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
-        let events = enc.next_events(&finish_chunk(0));
+        let events = finish(&mut enc, &finish_chunk(0));
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(
             kinds,
@@ -7991,6 +8870,7 @@ mod tests {
             id: "cmpl-1".into(),
             model: "u".into(),
             delta: ChatDelta {
+                reasoning_blocks: Vec::new(),
                 extra: Default::default(),
                 role: None,
                 content: None,
@@ -8057,7 +8937,7 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         enc.next_events(&tool_call_chunk(0, "call_1", "fn_a", "{}"));
         enc.next_events(&tool_call_chunk(1, "call_2", "fn_b", "{}"));
-        let events = enc.next_events(&tool_finish_chunk());
+        let events = finish(&mut enc, &tool_finish_chunk());
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         // Should close both tool blocks, then message_delta + message_stop
         assert_eq!(
@@ -8084,7 +8964,7 @@ mod tests {
         // Tool block should be at index 1 (text was 0)
         assert_eq!(events[0].data["index"], 1);
         // Finish
-        let events = enc.next_events(&tool_finish_chunk());
+        let events = finish(&mut enc, &tool_finish_chunk());
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         // Close text block (0), tool block (1), then message_delta + stop
         assert_eq!(
@@ -8212,7 +9092,7 @@ mod tests {
         assert_eq!(events[2].data["delta"]["thinking"], "step 1");
         events.extend(enc.next_events(&reasoning_chunk(" step 2")));
         events.extend(enc.next_events(&delta_chunk("answer")));
-        events.extend(enc.next_events(&finish_chunk(3)));
+        events.extend(finish(&mut enc, &finish_chunk(3)));
         assert_eq!(
             event_summary(&events),
             [
@@ -8239,7 +9119,7 @@ mod tests {
         let mut events = enc.next_events(&delta_chunk("hm"));
         events.extend(enc.next_events(&reasoning_chunk("think")));
         events.extend(enc.next_events(&tool_call_chunk(0, "c1", "f", "{}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         assert_eq!(
             event_summary(&events),
             [
@@ -8267,7 +9147,7 @@ mod tests {
         let mut events = enc.next_events(&tool_call_chunk(0, "c1", "f", "{\"tz\":"));
         events.extend(enc.next_events(&reasoning_chunk("hmm")));
         events.extend(enc.next_events(&tool_call_chunk(0, "", "", "\"UTC\"}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         // The reasoning is held until the tool_use block closes, then
         // written as a thinking block of its own rather than lost.
         assert_eq!(
@@ -8306,7 +9186,7 @@ mod tests {
         let mut events = enc.next_events(&tool_call_chunk(0, "c1", "", ""));
         events.extend(enc.next_events(&reasoning_chunk("think")));
         events.extend(enc.next_events(&tool_call_chunk(0, "", "f", "{}")));
-        events.extend(enc.next_events(&tool_finish_chunk()));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
         assert_eq!(
             event_summary(&events),
             [
@@ -8347,6 +9227,327 @@ mod tests {
         let out = response_into_chat_response(serde_json::from_str(body).unwrap());
         assert_eq!(out.message.content_str(), "done");
         assert_eq!(out.message.extra["reasoning_content"], "one\ntwo");
+    }
+
+    #[test]
+    fn a_restored_raw_block_keeps_the_turn_text() {
+        let reasoning = vec![
+            serde_json::json!({"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}}),
+        ];
+        let turn = AnthropicMessage::assistant("the answer", None, None, reasoning);
+        assert_eq!(
+            turn.content.last().unwrap(),
+            &serde_json::json!({"type": "text", "text": "the answer"})
+        );
+    }
+
+    #[test]
+    fn claude_reasoning_state_is_kept_in_order_with_its_origin() {
+        let body = r#"{
+            "id": "msg_t", "type": "message", "role": "assistant", "model": "claude",
+            "content": [
+                {"type": "thinking", "thinking": "one", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "server_tool_use", "id": "srv", "name": "web_search", "input": {}},
+                {"type": "text", "text": "done"}
+            ]
+        }"#;
+        let origin = ReasoningOrigin::new(Publisher::Claude, "pk-1");
+        let out = response_into_chat_response_from(serde_json::from_str(body).unwrap(), &origin);
+        assert_eq!(
+            out.message.reasoning_blocks,
+            vec![
+                ReasoningItem::thinking(origin.clone(), "one".into(), Some("sig".into())),
+                ReasoningItem::redacted(origin.clone(), "opaque".into()),
+                ReasoningItem::raw(
+                    origin.clone(),
+                    RawWire::Anthropic,
+                    serde_json::json!({"type": "server_tool_use", "id": "srv",
+                        "name": "web_search", "input": {}}),
+                ),
+            ]
+        );
+    }
+
+    /// A translated `/v1/messages` reply renders Claude's own thinking as
+    /// issued and anyone else's with the empty signature.
+    #[test]
+    fn messages_render_claude_thinking_with_its_signature() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let mut message = ChatMessage::assistant("done");
+        message
+            .extra
+            .insert("reasoning_content".into(), "why".into());
+        message.reasoning_blocks = vec![
+            ReasoningItem::thinking(claude.clone(), "why".into(), Some("sig".into())),
+            ReasoningItem::redacted(claude, "opaque".into()),
+        ];
+        let resp = |message: ChatMessage| ChatResponse {
+            id: "r".into(),
+            model: "m".into(),
+            message,
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: Vec::new(),
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        let out = chat_response_into_anthropic_json(&resp(message.clone()), "m");
+        assert_eq!(
+            out["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "why", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "done"},
+            ])
+        );
+        for item in &mut message.reasoning_blocks {
+            item.origin.publisher = Publisher::Other;
+        }
+        let out = chat_response_into_anthropic_json(&resp(message), "m");
+        assert_eq!(
+            out["content"][0],
+            serde_json::json!({"type": "thinking", "thinking": "why", "signature": ""})
+        );
+        assert_eq!(out["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn messages_stream_claude_thinking_with_signature_and_redacted_blocks() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let chunk = |reasoning: Option<&str>, block: ReasoningBlock, index: u32| ChatChunk {
+            id: "c".into(),
+            model: "m".into(),
+            choice_index: 0,
+            delta: ChatDelta {
+                reasoning_content: reasoning.map(str::to_owned),
+                reasoning_blocks: vec![ReasoningDelta {
+                    index,
+                    item: ReasoningItem {
+                        origin: claude.clone(),
+                        block,
+                    },
+                }],
+                ..Default::default()
+            },
+            finish_reason: None,
+            logprobs: None,
+            usage: None,
+            service_tier: None,
+            accounting_usage: None,
+        };
+        let thinking = |text: &str, signature: Option<&str>| ReasoningBlock::Thinking {
+            text: text.into(),
+            signature: signature.map(Into::into),
+        };
+        let mut encoder = AnthropicSseEncoder::new("id", "m", 0);
+        let events: Vec<serde_json::Value> = [
+            chunk(Some("a"), thinking("a", None), 0),
+            chunk(None, thinking("", Some("sig-a")), 0),
+            // A second block's reasoning text carries the joining newline;
+            // the block itself must keep the text its signature covers.
+            chunk(Some("\nb"), thinking("b", None), 1),
+            chunk(None, thinking("", Some("sig-b")), 1),
+            chunk(
+                None,
+                ReasoningBlock::Redacted {
+                    data: "opaque".into(),
+                },
+                2,
+            ),
+        ]
+        .iter()
+        .flat_map(|c| encoder.next_events(c))
+        .map(|e| e.data)
+        .collect();
+        let shapes: Vec<serde_json::Value> = events
+            .iter()
+            .filter(|e| e["type"] != "message_start")
+            .map(|e| {
+                serde_json::json!([
+                    e["type"],
+                    e["index"],
+                    e.get("delta").or(e.get("content_block"))
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                serde_json::json!(["content_block_start", 0, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "thinking_delta", "thinking": "a"}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "signature_delta", "signature": "sig-a"}]),
+                serde_json::json!(["content_block_stop", 0, null]),
+                serde_json::json!(["content_block_start", 1, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "thinking_delta", "thinking": "b"}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "signature_delta", "signature": "sig-b"}]),
+                serde_json::json!(["content_block_stop", 1, null]),
+                serde_json::json!(["content_block_start", 2, {"type": "redacted_thinking", "data": "opaque"}]),
+                serde_json::json!(["content_block_stop", 2, null]),
+            ]
+        );
+    }
+
+    /// Claude thinking that arrives while a tool_use block is open is held
+    /// with its signature and redacted blocks, and every block stops once.
+    #[test]
+    fn messages_stream_holds_claude_thinking_behind_an_open_tool_block() {
+        let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
+        let base = |delta: ChatDelta, finish: Option<FinishReason>| ChatChunk {
+            id: "c".into(),
+            model: "m".into(),
+            choice_index: 0,
+            delta,
+            finish_reason: finish,
+            logprobs: None,
+            usage: Some(UsageStats::default()),
+            service_tier: None,
+            accounting_usage: None,
+        };
+        let state = |block: ReasoningBlock, text: Option<&str>| ChatDelta {
+            reasoning_content: text.map(str::to_owned),
+            reasoning_blocks: vec![ReasoningDelta {
+                index: 0,
+                item: ReasoningItem {
+                    origin: claude.clone(),
+                    block,
+                },
+            }],
+            ..Default::default()
+        };
+        let mut encoder = AnthropicSseEncoder::new("id", "m", 0);
+        let chunks = [
+            base(
+                ChatDelta {
+                    tool_calls: Some(vec![serde_json::json!({"index": 0, "id": "t",
+                        "function": {"name": "f", "arguments": "{}"}})]),
+                    ..Default::default()
+                },
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Thinking {
+                        text: "late".into(),
+                        signature: None,
+                    },
+                    Some("late"),
+                ),
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Thinking {
+                        text: String::new(),
+                        signature: Some("sig".into()),
+                    },
+                    None,
+                ),
+                None,
+            ),
+            base(
+                state(
+                    ReasoningBlock::Redacted {
+                        data: "opaque".into(),
+                    },
+                    None,
+                ),
+                None,
+            ),
+            base(ChatDelta::default(), Some(FinishReason::ToolCalls)),
+        ];
+        let events: Vec<serde_json::Value> = chunks
+            .iter()
+            .flat_map(|c| encoder.next_events(c))
+            .map(|e| e.data)
+            .filter(|e| {
+                e["type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("content_block"))
+            })
+            .collect();
+        let shapes: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                serde_json::json!([
+                    e["type"],
+                    e["index"],
+                    e.get("delta").or(e.get("content_block"))
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                serde_json::json!(["content_block_start", 0, {"type": "tool_use", "id": "t", "name": "f", "input": {}}]),
+                serde_json::json!(["content_block_delta", 0, {"type": "input_json_delta", "partial_json": "{}"}]),
+                serde_json::json!(["content_block_stop", 0, null]),
+                serde_json::json!(["content_block_start", 1, {"type": "thinking", "thinking": "", "signature": ""}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "thinking_delta", "thinking": "late"}]),
+                serde_json::json!(["content_block_delta", 1, {"type": "signature_delta", "signature": "sig"}]),
+                serde_json::json!(["content_block_stop", 1, null]),
+                serde_json::json!(["content_block_start", 2, {"type": "redacted_thinking", "data": "opaque"}]),
+                serde_json::json!(["content_block_stop", 2, null]),
+            ]
+        );
+    }
+
+    /// A replayed signed `thinking` and a `redacted_thinking` block become
+    /// Claude reasoning state, which a Claude target takes back ahead of the
+    /// turn's text and tool use; an unsigned block does not.
+    #[test]
+    fn messages_replay_keeps_signed_thinking_for_claude_targets() {
+        let body = serde_json::json!({
+            "model": "m",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "unsigned", "signature": ""},
+                    {"type": "thinking", "thinking": "signed", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "a"},
+                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+                ]},
+            ],
+        });
+        let req = parse_inbound_request(&body).unwrap();
+        let assistant = req
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Assistant)
+            .unwrap();
+        assert_eq!(assistant.reasoning_blocks.len(), 2);
+        let (_, messages) = split_system_with(
+            &req,
+            true,
+            true,
+            MediaUrls::Accepted,
+            &FetchedMedia::default(),
+        )
+        .unwrap();
+        let types: Vec<&str> = messages[1]
+            .content
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["thinking", "redacted_thinking", "text", "tool_use"]);
+        assert_eq!(messages[1].content[0]["signature"], "sig");
+        let (_, messages) = split_system_with(
+            &req,
+            false,
+            true,
+            MediaUrls::Accepted,
+            &FetchedMedia::default(),
+        )
+        .unwrap();
+        assert!(messages[1]
+            .content
+            .iter()
+            .all(|b| b["type"] != "thinking" && b["type"] != "redacted_thinking"));
     }
 
     #[test]
@@ -8524,7 +9725,16 @@ mod tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s"}}"#,
         )
         .unwrap();
-        assert!(state.to_chunk(&sig).is_none());
+        let chunk = state
+            .to_chunk(&sig)
+            .expect("signature_delta yields a chunk");
+        assert!(chunk.delta.reasoning_content.is_none());
+        assert!(matches!(
+            &chunk.delta.reasoning_blocks[..],
+            [ReasoningDelta { index: 0, item: ReasoningItem {
+                block: ReasoningBlock::Thinking { text, signature: Some(s) }, ..
+            }}] if text.is_empty() && s == "s"
+        ));
     }
 
     // ─── #722: cross-provider content-block translation ─────────────
@@ -8558,7 +9768,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_image_url_and_document_become_image_parts() {
+    fn inbound_image_url_becomes_image_part_and_a_document_a_file_part() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{
@@ -8568,6 +9778,10 @@ mod tests {
                     {"type": "document", "source": {
                         "type": "base64", "media_type": "application/pdf", "data": "cGRm"
                     }},
+                    {"type": "document", "title": "q3.pdf", "source": {
+                        "type": "base64", "media_type": "application/pdf", "data": "cGRm"
+                    }},
+                    {"type": "document", "source": {"type": "url", "url": "https://x.example/r.pdf"}},
                 ],
             }],
         });
@@ -8575,8 +9789,17 @@ mod tests {
         let blocks = chat.messages[0].content_blocks.as_ref().unwrap();
         assert_eq!(blocks[0]["image_url"]["url"], "https://x.example/cat.png");
         assert_eq!(
-            blocks[1]["image_url"]["url"],
-            "data:application/pdf;base64,cGRm"
+            blocks[1],
+            serde_json::json!({"type": "file", "file": {
+                "file_data": "data:application/pdf;base64,cGRm", "filename": "document.pdf"
+            }})
+        );
+        assert_eq!(blocks[2]["file"]["filename"], "q3.pdf");
+        assert_eq!(
+            blocks[3],
+            serde_json::json!({"type": "file", "file": {
+                "file_id": "https://x.example/r.pdf", "filename": "document.pdf"
+            }})
         );
     }
 
@@ -8849,7 +10072,7 @@ mod tests {
     }
 
     #[test]
-    fn inbound_tool_result_with_image_keeps_its_text_and_drops_the_image() {
+    fn inbound_tool_result_with_media_keeps_it_beside_its_text() {
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{"role": "user", "content": [
@@ -8858,19 +10081,29 @@ mod tests {
                     {"type": "image", "source": {
                         "type": "base64", "media_type": "image/png", "data": "aWc="
                     }},
+                    {"type": "document", "source": {
+                        "type": "url", "url": "https://example.com/a.pdf"
+                    }},
                 ]},
             ]}],
         });
         let chat = parse_inbound_request(&body).unwrap();
         let tool_msg = &chat.messages[0];
         assert_eq!(tool_msg.role, Role::Tool);
-        // OpenAI answers 400 "Image URLs are only allowed for messages
-        // with role 'user'" to a `tool` message carrying an image part,
-        // and an Anthropic target filters a tool result back down to its
-        // text blocks — so the image goes nowhere either way and must
-        // not cost the request.
         assert_eq!(tool_msg.content_str(), "screenshot:");
-        assert!(tool_msg.content_blocks.is_none());
+        assert_eq!(
+            tool_msg.content_blocks.as_deref(),
+            Some(
+                [
+                    serde_json::json!({"type": "text", "text": "screenshot:"}),
+                    serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aWc="}}),
+                    serde_json::json!({"type": "file", "file": {
+                        "file_id": "https://example.com/a.pdf", "filename": "document.pdf"
+                    }}),
+                ]
+                .as_slice()
+            )
+        );
     }
 
     #[test]
@@ -9008,53 +10241,22 @@ mod tests {
     }
 
     #[test]
-    fn native_structured_output_gate_admits_4_5_and_later_only() {
-        // Anthropic has used two name orderings and appends a release
-        // date; the gate reads the family version out of both without a
-        // capability map. Everything it rejects takes the tool path.
-        for name in [
+    fn every_model_takes_the_native_structured_output_field() {
+        let req = request_with_response_format(json_schema_format(person_schema()));
+        for model in [
             "claude-sonnet-4-5",
-            "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-5@20250929",
-            "claude-opus-4-5",
-            "claude-haiku-4-5",
-            "claude-opus-4-6",
-            "claude-opus-4-7",
-            "claude-opus-4-8-20260101",
-            "claude-fable-5-1",
-            "claude-mythos-5",
-            "claude-opus-5",
-            "claude-sonnet-5",
-            "CLAUDE-SONNET-4-5",
-        ] {
-            assert!(
-                supports_native_structured_output(name),
-                "{name} should take the native path"
-            );
-        }
-        for name in [
-            // The bare "4" family: the trailing eight-digit release date
-            // is not a minor version.
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
-            "claude-opus-4-1-20250805",
-            "claude-3-7-sonnet-20250219",
             "claude-3-5-haiku-20241022",
-            "claude-3-opus-20240229",
-            "claude-2.1",
-            "claude-instant-1.2",
-            "claude",
-            // Non-Claude names reached through an Anthropic-compatible
-            // endpoint, and Bedrock/Vertex-prefixed spellings.
+            "claude-sonnet-4-20250514",
             "glm-4.5",
             "deepseek-chat",
-            "anthropic.claude-sonnet-4-5-v1:0",
-            "",
         ] {
-            assert!(
-                !supports_native_structured_output(name),
-                "{name} should take the tool path"
+            let built = build(&req, model);
+            assert_eq!(
+                built.extra["output_config"]["format"]["type"], "json_schema",
+                "{model}"
             );
+            assert!(built.tools.is_none(), "{model}");
+            assert!(built.tool_choice.is_none(), "{model}");
         }
     }
 
@@ -9079,7 +10281,7 @@ mod tests {
     }
 
     #[test]
-    fn an_optional_property_stays_optional_on_both_paths() {
+    fn an_optional_property_stays_optional() {
         // Anthropic lists `required` as an ordinary JSON Schema keyword
         // and documents optional properties explicitly, so a caller's
         // optional field must not be promoted to mandatory the way
@@ -9100,15 +10302,10 @@ mod tests {
             native.extra["output_config"]["format"]["schema"]["additionalProperties"],
             false
         );
-
-        let tool = build(&req, "claude-3-5-haiku-20241022");
-        let input_schema = &tool.tools.as_ref().unwrap()[0]["input_schema"];
-        assert_eq!(input_schema["required"], serde_json::json!(["name"]));
-        assert_eq!(input_schema["additionalProperties"], false);
     }
 
     #[test]
-    fn constraints_anthropic_rejects_move_into_the_description_on_both_paths() {
+    fn constraints_anthropic_rejects_move_into_the_description() {
         // Anthropic compiles the schema into a decoding grammar and 400s
         // on any keyword outside its documented subset, so a schema a
         // generator produced from typed models would fail outright. The
@@ -9122,15 +10319,9 @@ mod tests {
         });
         let req = request_with_response_format(json_schema_format(schema));
 
-        for (model, on_the_wire) in [
-            ("claude-sonnet-4-5", None),
-            ("claude-3-5-haiku-20241022", Some(JSON_TOOL_NAME)),
-        ] {
+        for model in ["claude-sonnet-4-5", "claude-3-5-haiku-20241022"] {
             let built = build(&req, model);
-            let sent = match on_the_wire {
-                None => built.extra["output_config"]["format"]["schema"].clone(),
-                Some(_) => built.tools.as_ref().unwrap()[0]["input_schema"].clone(),
-            };
+            let sent = built.extra["output_config"]["format"]["schema"].clone();
             assert!(
                 sent["properties"]["name"].get("maxLength").is_none(),
                 "{model}: maxLength must not reach the wire"
@@ -9177,9 +10368,8 @@ mod tests {
     }
 
     #[test]
-    fn json_object_without_a_schema_emits_nothing_on_either_path() {
-        // Anthropic's JSON controls are schema-driven on both paths, so
-        // a schemaless `json_object` has nothing to translate into. It
+    fn json_object_without_a_schema_emits_nothing() {
+        // Anthropic's JSON control is schema-driven, so a schemaless `json_object` has nothing to translate into. It
         // is still consumed — forwarding it would 400 upstream.
         for model in ["claude-sonnet-4-5", "claude-3-5-haiku-20241022"] {
             let req = request_with_response_format(serde_json::json!({"type": "json_object"}));
@@ -9189,328 +10379,5 @@ mod tests {
             assert!(built.tools.is_none());
             assert!(built.tool_choice.is_none());
         }
-    }
-
-    #[test]
-    fn tool_path_appends_the_synthetic_tool_and_forces_it() {
-        let req = request_with_response_format(json_schema_format(person_schema()));
-        let built = build(&req, "claude-3-5-haiku-20241022");
-        let tools = built.tools.as_ref().expect("synthetic tool on the wire");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], JSON_TOOL_NAME);
-        assert!(tools[0]["description"].as_str().unwrap().contains("JSON"));
-        assert_eq!(tools[0]["input_schema"]["additionalProperties"], false);
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}))
-        );
-        assert!(!built.extra.contains_key("response_format"));
-        assert!(!built.extra.contains_key("output_config"));
-    }
-
-    #[test]
-    fn tool_path_keeps_the_callers_own_tools() {
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        let built = build(&req, "glm-4.5");
-        let tools = built.tools.as_ref().unwrap();
-        assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0]["name"], "get_weather");
-        assert_eq!(tools[1]["name"], JSON_TOOL_NAME);
-    }
-
-    #[test]
-    fn a_tool_choice_the_caller_sent_outranks_the_forced_json_tool() {
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        req.extra.insert(
-            "tool_choice".into(),
-            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
-        );
-        let built = build(&req, "glm-4.5");
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": "get_weather"}))
-        );
-    }
-
-    #[test]
-    fn any_tool_choice_the_client_sent_outranks_forcing_the_json_tool() {
-        // `auto` included. A client running an agent loop sends it
-        // beside its own tools every turn; forcing the synthetic tool
-        // there would mean those tools could never be called for as long
-        // as `response_format` is set. The tool is still offered, so the
-        // model can reach the JSON on its own.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "tools".into(),
-            serde_json::json!([{
-                "type": "function",
-                "function": {"name": "get_weather", "parameters": {"type": "object"}},
-            }]),
-        );
-        for stated in [
-            serde_json::json!("auto"),
-            serde_json::json!("required"),
-            serde_json::json!("none"),
-            serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
-        ] {
-            req.extra.insert("tool_choice".into(), stated.clone());
-            let built = build(&req, "glm-4.5");
-            assert_ne!(
-                built.tool_choice,
-                Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME})),
-                "tool_choice {stated} must not be overridden"
-            );
-            assert!(
-                built
-                    .tools
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == JSON_TOOL_NAME),
-                "the synthetic tool is still on offer for {stated}"
-            );
-        }
-
-        // With no choice stated at all, the gateway forces — and an
-        // explicit JSON `null` is the wire spelling of unstated, which
-        // SDKs emit for an absent optional.
-        for unstated in [None, Some(serde_json::Value::Null)] {
-            match unstated {
-                Some(v) => req.extra.insert("tool_choice".into(), v),
-                None => req.extra.remove("tool_choice"),
-            };
-            let built = build(&req, "glm-4.5");
-            assert_eq!(
-                built.tool_choice,
-                Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME})),
-                "an unstated tool_choice must not suppress the forcing"
-            );
-        }
-    }
-
-    #[test]
-    fn extended_thinking_leaves_the_synthetic_tool_on_auto() {
-        // Anthropic rejects a forced tool choice beside extended
-        // thinking, so the tool is offered rather than forced.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra.insert(
-            "thinking".into(),
-            serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
-        );
-        let built = build(&req, "claude-3-7-sonnet-20250219");
-        assert_eq!(built.tools.as_ref().unwrap()[0]["name"], JSON_TOOL_NAME);
-        assert!(built.tool_choice.is_none());
-
-        // Thinking the caller switched off is no obstacle.
-        let mut req = request_with_response_format(json_schema_format(person_schema()));
-        req.extra
-            .insert("thinking".into(), serde_json::json!({"type": "disabled"}));
-        let built = build(&req, "claude-3-7-sonnet-20250219");
-        assert_eq!(
-            built.tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": JSON_TOOL_NAME}))
-        );
-    }
-
-    /// The bridge's own decode of an upstream reply that called the
-    /// synthetic tool, plus any real tool calls the model made too.
-    fn synthetic_tool_reply(extra_blocks: serde_json::Value) -> ChatResponse {
-        let mut content = vec![serde_json::json!({
-            "type": "tool_use",
-            "id": "toolu_json",
-            "name": JSON_TOOL_NAME,
-            "input": {"name": "Ada"},
-        })];
-        content.extend(extra_blocks.as_array().unwrap().iter().cloned());
-        let body = serde_json::json!({
-            "id": "msg_json_01",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": content,
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 9, "output_tokens": 4},
-        });
-        response_into_chat_response(serde_json::from_value(body).unwrap())
-    }
-
-    #[test]
-    fn unwrapping_the_only_synthetic_call_yields_a_plain_json_completion() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([]));
-        unwrap_json_tool_call(&mut resp);
-        assert_eq!(resp.message.content.as_deref(), Some(r#"{"name":"Ada"}"#));
-        assert!(!resp.message.extra.contains_key("tool_calls"));
-        // A client that never offered a tool must not be told the model
-        // stopped to call one.
-        assert_eq!(resp.finish_reason, FinishReason::Stop);
-    }
-
-    #[test]
-    fn a_prose_preamble_never_survives_into_the_json_answer() {
-        // The tool is often offered rather than forced (a caller's own
-        // `tool_choice`, extended thinking, a family with no forced
-        // choice), and a model that narrates before calling it would
-        // otherwise hand the caller a string that is not JSON.
-        let body = serde_json::json!({
-            "id": "msg_preamble",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": [
-                {"type": "text", "text": "Sure, here you go:"},
-                {"type": "tool_use", "id": "toolu_json", "name": JSON_TOOL_NAME,
-                 "input": {"name": "Ada"}},
-            ],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 9, "output_tokens": 4},
-        });
-        let mut resp = response_into_chat_response(serde_json::from_value(body).unwrap());
-        unwrap_json_tool_call(&mut resp);
-        let content = resp.message.content.as_deref().unwrap();
-        assert_eq!(content, r#"{"name":"Ada"}"#);
-        serde_json::from_str::<serde_json::Value>(content).expect("content parses as JSON");
-    }
-
-    #[test]
-    fn fake_streamed_tool_calls_carry_a_dense_index() {
-        // The streaming shape needs `index`; the non-streaming decode
-        // this is built from does not emit one, and the SSE re-encoder
-        // folds every index-less call onto content block 0.
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "tool_use", "id": "toolu_a", "name": "get_weather", "input": {"city": "SF"}},
-            {"type": "tool_use", "id": "toolu_b", "name": "get_time", "input": {"tz": "UTC"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        let calls = chunks[1].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0]["index"], 0);
-        assert_eq!(calls[1]["index"], 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(calls[1]["function"]["name"], "get_time");
-    }
-
-    #[test]
-    fn unwrapping_beside_a_real_call_keeps_the_real_call_and_its_finish_reason() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "text", "text": "checking"},
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let calls = resp.message.extra["tool_calls"].as_array().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(
-            resp.message.content.as_deref(),
-            Some("checking\n{\"name\":\"Ada\"}")
-        );
-        assert_eq!(resp.finish_reason, FinishReason::ToolCalls);
-    }
-
-    #[test]
-    fn unwrapping_leaves_a_response_without_the_synthetic_call_alone() {
-        let body = serde_json::json!({
-            "id": "msg_plain",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-3-5-haiku-20241022",
-            "content": [
-                {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {}},
-            ],
-            "stop_reason": "tool_use",
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-        });
-        let mut resp = response_into_chat_response(serde_json::from_value(body).unwrap());
-        let before = serde_json::to_value(&resp).unwrap();
-        unwrap_json_tool_call(&mut resp);
-        assert_eq!(serde_json::to_value(&resp).unwrap(), before);
-    }
-
-    #[test]
-    fn fake_stream_emits_role_content_finish_and_usage_in_order() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([]));
-        unwrap_json_tool_call(&mut resp);
-        let usage = resp.usage.clone();
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(chunks.len(), 4);
-        assert!(chunks.iter().all(|c| c.id == "msg_json_01"));
-        assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
-        assert!(chunks[0].delta.content.is_none());
-        assert_eq!(
-            chunks[1].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-        assert!(chunks[1].delta.tool_calls.is_none());
-        assert_eq!(chunks[2].finish_reason, Some(FinishReason::Stop));
-        assert!(chunks[0..3].iter().all(|c| c.usage.is_none()));
-        assert_eq!(chunks[3].usage, Some(usage));
-        assert!(chunks[3].finish_reason.is_none());
-    }
-
-    #[test]
-    fn fake_stream_emits_reasoning_ahead_of_the_content() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "thinking", "thinking": "the user is Ada", "signature": "sig"},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(chunks.len(), 5);
-        assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
-        assert_eq!(
-            chunks[1].delta.reasoning_content.as_deref(),
-            Some("the user is Ada")
-        );
-        assert!(chunks[1].delta.content.is_none());
-        assert_eq!(
-            chunks[2].delta.content.as_deref(),
-            Some(r#"{"name":"Ada"}"#)
-        );
-        assert_eq!(chunks[3].finish_reason, Some(FinishReason::Stop));
-        assert!(chunks[4].usage.is_some());
-    }
-
-    #[test]
-    fn fake_stream_emits_reasoning_ahead_of_real_tool_calls() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "thinking", "thinking": "need the weather", "signature": "sig"},
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        assert_eq!(
-            chunks[1].delta.reasoning_content.as_deref(),
-            Some("need the weather")
-        );
-        assert!(chunks[1].delta.tool_calls.is_none());
-        let calls = chunks[2].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(chunks[3].finish_reason, Some(FinishReason::ToolCalls));
-    }
-
-    #[test]
-    fn fake_stream_carries_real_tool_calls_through() {
-        let mut resp = synthetic_tool_reply(serde_json::json!([
-            {"type": "tool_use", "id": "toolu_w", "name": "get_weather", "input": {"city": "SF"}},
-        ]));
-        unwrap_json_tool_call(&mut resp);
-        let chunks = response_into_fake_stream_chunks(resp);
-        let calls = chunks[1].delta.tool_calls.as_ref().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "get_weather");
-        assert_eq!(chunks[2].finish_reason, Some(FinishReason::ToolCalls));
     }
 }

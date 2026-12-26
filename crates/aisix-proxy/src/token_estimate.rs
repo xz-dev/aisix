@@ -31,11 +31,12 @@
 //! since that is how the upstream bills it.
 //!
 //! Encoding selection mirrors tiktoken's model map (`gpt-4o`/`o1`/... →
-//! `o200k_base`, `gpt-4`/`gpt-3.5` → `cl100k_base`) and falls back to
-//! `cl100k_base` for unknown/non-OpenAI models. Counts for models with
-//! proprietary tokenizers (Claude, Gemini, ...) are therefore
-//! approximations — the `usage_estimated` flag exists so consumers can
-//! tell these numbers from upstream-reported ones.
+//! `o200k_base`, `gpt-4`/`gpt-3.5` → `cl100k_base`), a vendor-prefixed name
+//! (`openai/gpt-4`) included, and falls back to `o200k_base` for
+//! unknown/non-OpenAI models. Counts for models with proprietary tokenizers
+//! (Claude, Gemini, ...) are therefore approximations — the
+//! `usage_estimated` flag exists so consumers can tell these numbers from
+//! upstream-reported ones.
 
 use serde_json::Value;
 use tiktoken_rs::tokenizer::{get_tokenizer, Tokenizer};
@@ -46,6 +47,19 @@ use tiktoken_rs::CoreBPE;
 /// (128K tokens ≈ 0.5 MiB of English text); past the cap the estimate
 /// becomes a lower bound instead of the buffer growing without limit.
 pub const OUTPUT_ACCUMULATION_CAP: usize = 1 << 20;
+
+/// The generated text of one Chat tool call or tool-call delta, in order: a
+/// function call's name and arguments, a custom tool call's name and input.
+pub(crate) fn tool_call_texts(tc: &Value) -> impl Iterator<Item = &str> {
+    [
+        ("function", "name"),
+        ("function", "arguments"),
+        ("custom", "name"),
+        ("custom", "input"),
+    ]
+    .into_iter()
+    .filter_map(|(obj, key)| tc.get(obj)?.get(key)?.as_str())
+}
 
 /// Append `s` to an estimation accumulator, hard-capped at
 /// [`OUTPUT_ACCUMULATION_CAP`]: the final fragment is truncated at a
@@ -114,6 +128,10 @@ pub enum PromptInput {
     AnthropicWire(bytes::Bytes),
     /// Outbound Chat Completions bytes with the same deferred parsing.
     ChatWire(bytes::Bytes),
+    /// The `prompt` of a `/v1/completions` request.
+    Completions(Option<Value>),
+    /// Outbound `/v1/completions` bytes with the same deferred parsing.
+    CompletionsWire(bytes::Bytes),
 }
 
 /// Prompt shape + the model name that selects the tokenizer encoding.
@@ -161,7 +179,20 @@ impl Estimator {
             PromptInput::ChatWire(wire) => serde_json::from_slice(wire)
                 .map(|req| count_chat_prompt(bpe, &req))
                 .unwrap_or(0),
+            PromptInput::Completions(prompt) => {
+                crate::completions::count_completion_prompt(&self.model, prompt.as_ref())
+            }
+            PromptInput::CompletionsWire(wire) => crate::completions::count_completion_prompt(
+                &self.model,
+                crate::util::outbound_value(wire).get("prompt"),
+            ),
         }
+    }
+
+    /// [`Self::count_prompt`], on the estimation pool when the prompt is
+    /// large.
+    pub(crate) async fn count_prompt_pooled(self) -> u32 {
+        crate::estimate_pool::run(self.prompt_bytes_bound(), move || self.count_prompt()).await
     }
 
     pub fn count_output(&self, text: &str) -> u32 {
@@ -180,9 +211,11 @@ impl Estimator {
             PromptInput::Anthropic(body) | PromptInput::Responses(body) => {
                 serialized_bytes_bound(body)
             }
+            PromptInput::Completions(prompt) => serialized_bytes_bound(prompt),
             PromptInput::ResponsesWire(wire)
             | PromptInput::AnthropicWire(wire)
-            | PromptInput::ChatWire(wire) => wire.len(),
+            | PromptInput::ChatWire(wire)
+            | PromptInput::CompletionsWire(wire) => wire.len(),
         }
     }
 }
@@ -526,6 +559,83 @@ pub(crate) async fn fill_missing_recorded(
     .await
 }
 
+/// What a typed endpoint records off an upstream answer, for a passthrough
+/// route that relays the same protocol: the route hands the answer to the
+/// endpoint's own code and records what comes back.
+#[derive(Debug, Default)]
+pub(crate) struct AnswerRecord {
+    pub usage: aisix_gateway::chat::UsageStats,
+    /// The tokens the endpoint charges its token limits for this answer.
+    pub charged_tokens: u64,
+    pub usage_estimated: bool,
+    pub estimated_counts: aisix_obs::EstimatedCounts,
+    pub provider_request_id: String,
+    pub provider_model_version: String,
+    pub finish_reason: String,
+    pub service_tier: Option<String>,
+}
+
+impl AnswerRecord {
+    /// `usage` with what the estimate filled in place.
+    pub(crate) fn filled(
+        usage: aisix_gateway::chat::UsageStats,
+        filled: &Filled,
+        charged_tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Self {
+        let usage = aisix_gateway::chat::UsageStats {
+            prompt_tokens: filled.prompt_tokens,
+            completion_tokens: filled.completion_tokens,
+            ..usage
+        };
+        Self {
+            charged_tokens: charged_tokens(&usage),
+            usage,
+            usage_estimated: filled.estimated,
+            estimated_counts: filled.counts,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a relayed buffered answer's missing counts are estimated from, and
+/// the reservation they are charged to if the caller leaves during the count.
+#[derive(Clone, Copy)]
+pub(crate) struct RelayedCall<'a> {
+    pub model: &'a str,
+    pub request: &'a bytes::Bytes,
+    pub limiter: &'a std::sync::Arc<aisix_ratelimit::Limiter>,
+    pub reservation: &'a aisix_ratelimit::MultiReservation,
+    pub attempt_started: std::time::Instant,
+}
+
+impl RelayedCall<'_> {
+    pub(crate) fn rate(
+        &self,
+        tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Option<RateCommit> {
+        RateCommit::new(self.limiter, [Some(self.reservation)], tokens)
+    }
+}
+
+/// A typed streaming endpoint's own reading of its upstream's events, for a
+/// passthrough route that relays the same protocol.
+#[async_trait::async_trait]
+pub(crate) trait StreamReader: Send {
+    /// Fold one event in; `false` when it is not one of the protocol's.
+    fn observe(&mut self, event: &Value) -> bool;
+
+    /// Whether the events so far reported a token count.
+    fn reported(&self) -> bool;
+
+    /// Count the estimate ahead (see [`CountedAhead`]). `delivered` as in
+    /// [`Self::settle`].
+    async fn count_ahead(&mut self, delivered: bool);
+
+    /// The stream's record. `delivered` is whether the client was sent
+    /// anything; `estimate` whether missing counts may be estimated.
+    fn settle(self: Box<Self>, delivered: bool, estimate: bool) -> AnswerRecord;
+}
+
 /// A count made ahead of the moment it is needed, keyed by the inputs it
 /// was made from. A stream counts before it releases its terminal frame: a
 /// client that closes as soon as it reads that frame drops the stream there,
@@ -607,6 +717,11 @@ pub struct StreamEstimate {
 }
 
 impl StreamEstimate {
+    /// Leave every missing count missing.
+    pub fn disable(&mut self) {
+        self.estimator = None;
+    }
+
     pub fn new(estimator: Option<Estimator>) -> Self {
         Self {
             estimator,
@@ -663,6 +778,12 @@ impl StreamEstimate {
     }
 }
 
+/// tiktoken's encoding for the model, also under a vendor-prefixed name
+/// (`openai/text-embedding-3-small`).
+fn known_encoding(model: &str) -> Option<Tokenizer> {
+    get_tokenizer(model).or_else(|| get_tokenizer(model.rsplit_once('/')?.1))
+}
+
 /// The model's encoding. Each estimate-pool thread counts with instances of
 /// its own, apart from the singletons every other thread uses: a
 /// `CoreBPE`'s per-thread regex clones share one regex cache pool, and only
@@ -680,13 +801,16 @@ fn bpe_for(model: &str) -> &'static CoreBPE {
             const { [const { std::cell::OnceCell::new() }; 6] };
     }
     let (slot, singleton, build): (usize, Singleton, fn() -> Result<CoreBPE, _>) =
-        match get_tokenizer(model) {
+        match known_encoding(model) {
             Some(Tokenizer::O200kHarmony) => (
                 0,
                 tiktoken_rs::o200k_harmony_singleton,
                 tiktoken_rs::o200k_harmony,
             ),
-            Some(Tokenizer::O200kBase) => (
+            // The newest encoding splits non-Latin text much as current
+            // open-weight tokenizers do; `cl100k_base` counts Chinese
+            // 13-18% too high against them.
+            Some(Tokenizer::O200kBase) | None => (
                 1,
                 tiktoken_rs::o200k_base_singleton,
                 tiktoken_rs::o200k_base,
@@ -700,7 +824,7 @@ fn bpe_for(model: &str) -> &'static CoreBPE {
             Some(Tokenizer::R50kBase | Tokenizer::Gpt2) => {
                 (4, tiktoken_rs::r50k_base_singleton, tiktoken_rs::r50k_base)
             }
-            Some(Tokenizer::Cl100kBase) | None => (
+            Some(Tokenizer::Cl100kBase) => (
                 5,
                 tiktoken_rs::cl100k_base_singleton,
                 tiktoken_rs::cl100k_base,
@@ -1512,6 +1636,7 @@ mod tests {
 
     fn msg(role: Role, content: &str) -> ChatMessage {
         ChatMessage {
+            reasoning_blocks: Vec::new(),
             role,
             content: Some(content.to_string()),
             content_blocks: None,
@@ -1615,15 +1740,22 @@ mod tests {
             bpe_for("gpt-4"),
             tiktoken_rs::cl100k_base_singleton(),
         ));
-        // Unknown / non-OpenAI models fall back to cl100k_base.
+        // A vendor prefix hides no known name.
         assert!(std::ptr::eq(
-            bpe_for("claude-sonnet-4-5"),
+            bpe_for("openai/text-embedding-3-small"),
             tiktoken_rs::cl100k_base_singleton(),
         ));
         assert!(std::ptr::eq(
-            bpe_for(""),
+            bpe_for("azure/openai/gpt-4"),
             tiktoken_rs::cl100k_base_singleton(),
         ));
+        // Unknown / non-OpenAI models fall back to o200k_base.
+        for model in ["claude-sonnet-4-5", "deepseek-ai/DeepSeek-V3", "org/", ""] {
+            assert!(
+                std::ptr::eq(bpe_for(model), tiktoken_rs::o200k_base_singleton()),
+                "{model}"
+            );
+        }
     }
 
     /// Each pool thread counts with instances of its own, which it keeps:
@@ -1698,7 +1830,7 @@ mod tests {
     #[test]
     fn count_text_plain() {
         assert_eq!(count_text("gpt-4", ""), 0);
-        // cl100k_base: "Hello" + " world" = 2 tokens.
+        // "Hello" + " world" = 2 tokens.
         assert_eq!(count_text("gpt-4", "Hello world"), 2);
         // Unknown model uses the same fallback encoding.
         assert_eq!(count_text("some-proxy-model", "Hello world"), 2);
@@ -1715,6 +1847,25 @@ mod tests {
         let evil = " ".repeat(1 << 20) + "x";
         let n = count_text("gpt-4", &evil);
         assert!(n > 0, "a 1 MiB run must still produce a count, got {n}");
+    }
+
+    #[test]
+    fn tool_call_texts_read_function_and_custom_calls() {
+        let function = json!({"index": 0, "function": {"name": "lookup", "arguments": "{\"q\""}});
+        let custom = json!({"index": 1, "type": "custom", "custom": {"name": "apply_patch", "input": "*** Begin"}});
+        let input_delta = json!({"index": 1, "custom": {"input": " Patch"}});
+        assert_eq!(
+            tool_call_texts(&function).collect::<Vec<_>>(),
+            ["lookup", "{\"q\""]
+        );
+        assert_eq!(
+            tool_call_texts(&custom).collect::<Vec<_>>(),
+            ["apply_patch", "*** Begin"]
+        );
+        assert_eq!(
+            tool_call_texts(&input_delta).collect::<Vec<_>>(),
+            [" Patch"]
+        );
     }
 
     /// The estimation accumulator is a hard cap: a single oversized

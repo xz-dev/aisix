@@ -20,10 +20,13 @@
 //! depth excess returns an error rather than a partially rewritten document.
 //! Callers decide the failure policy (the MCP output hook fails closed).
 
+use std::collections::HashMap;
 use std::ops::Range;
 
+use serde_json::Value;
+
 /// One step of the path from the document root to a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathSeg {
     /// Object member, key decoded (escapes resolved).
     Key(String),
@@ -159,8 +162,108 @@ pub(crate) fn is_json_number(token: &[u8]) -> bool {
 /// the spliced document otherwise.
 pub fn rewrite_string_values(
     input: &[u8],
+    should_rewrite: impl FnMut(&[PathSeg]) -> bool,
+    rewrite: impl FnMut(&str) -> Option<String>,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, should_rewrite, rewrite, |_| None, |_| false)
+}
+
+/// Replace each whole value of `input` — of any type — whose path `replace`
+/// answers with the JSON text it returns (which must itself be valid JSON),
+/// leaving every other byte untouched. `Ok(None)` when nothing changed.
+pub(crate) fn replace_values(
+    input: &[u8],
+    replace: impl FnMut(&[PathSeg]) -> Option<String>,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, |_| false, |_| None, replace, |_| false)
+}
+
+/// Remove each object member of `input` whose path (ending in its key)
+/// `remove` selects, with the comma that separated it, leaving every other
+/// byte untouched. `Ok(None)` when nothing was removed.
+pub(crate) fn remove_members(
+    input: &[u8],
+    remove: impl FnMut(&[PathSeg]) -> bool,
+) -> Result<Option<Vec<u8>>, SpliceError> {
+    splice_values(input, |_| false, |_| None, |_| None, remove)
+}
+
+/// `input` with `new` — `input` parsed, then edited in place — written into
+/// it: only the values that differ are replaced, so everything else keeps
+/// its bytes (an integer wider than 64 bits too, which `Value` holds as a
+/// float). A document that repeats a key is written out from `new` instead:
+/// the edit saw one of the values only.
+pub(crate) fn apply_edits(input: &[u8], new: &Value) -> Vec<u8> {
+    serde_json::from_slice::<Value>(input)
+        .ok()
+        .filter(|old| !repeats_a_key(input, old))
+        .and_then(|old| {
+            let edits: HashMap<Vec<PathSeg>, String> =
+                edits(Vec::new(), &old, new).into_iter().collect();
+            replace_values(input, |p| edits.get(p).cloned()).ok()?
+        })
+        .unwrap_or_else(|| new.to_string().into_bytes())
+}
+
+/// The replacements that turn `old`, the value at `path`, into `new`: the
+/// path and JSON text of each value that differs, the smallest ones that do.
+pub(crate) fn edits(path: Vec<PathSeg>, old: &Value, new: &Value) -> Vec<(Vec<PathSeg>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(path, old, new)];
+    while let Some((path, old, new)) = stack.pop() {
+        let child = |seg: PathSeg| {
+            let mut path = path.clone();
+            path.push(seg);
+            path
+        };
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) if a.keys().eq(b.keys()) => stack.extend(
+                a.iter()
+                    .zip(b.values())
+                    .filter(|((_, a), b)| a != b)
+                    .map(|((k, a), b)| (child(PathSeg::Key(k.clone())), a, b)),
+            ),
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => stack.extend(
+                a.iter()
+                    .zip(b)
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, (a, b))| (child(PathSeg::Index(i)), a, b)),
+            ),
+            _ if old != new => out.push((path, new.to_string())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether an object of the document `input` has a key twice; `parsed` is
+/// `input` as a `Value`, which keeps one of the two.
+pub(crate) fn repeats_a_key(input: &[u8], parsed: &Value) -> bool {
+    let mut written = 0usize;
+    let walked = replace_values(input, |_| {
+        written += 1;
+        None
+    });
+    let mut kept = 0usize;
+    let mut stack = vec![parsed];
+    while let Some(v) = stack.pop() {
+        kept += 1;
+        match v {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    walked.is_err() || written != kept
+}
+
+fn splice_values(
+    input: &[u8],
     mut should_rewrite: impl FnMut(&[PathSeg]) -> bool,
     mut rewrite: impl FnMut(&str) -> Option<String>,
+    mut replace: impl FnMut(&[PathSeg]) -> Option<String>,
+    mut remove: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<Option<Vec<u8>>, SpliceError> {
     enum Frame {
         Object,
@@ -176,6 +279,15 @@ pub fn rewrite_string_values(
     let mut path: Vec<PathSeg> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut pos = 0usize;
+    // A value being replaced whole: its start, the container depth it sits
+    // at, and its replacement.
+    let mut replacing: Option<(usize, usize, String)> = None;
+    // A member being removed: where its cut starts (its key, or the comma
+    // before it), whether it is its object's first remaining member, and
+    // the container depth it sits at.
+    let mut removing: Option<(usize, bool, usize)> = None;
+    // The member after a removed first member is the first one left.
+    let mut next_first = false;
 
     let skip_ws = |pos: &mut usize| {
         while *pos < input.len() && matches!(input[*pos], b' ' | b'\t' | b'\n' | b'\r') {
@@ -221,6 +333,11 @@ pub fn rewrite_string_values(
     'value: loop {
         skip_ws(&mut pos);
         let b = *input.get(pos).ok_or_else(|| err(pos))?;
+        if replacing.is_none() {
+            if let Some(new) = replace(&path) {
+                replacing = Some((pos, frames.len(), new));
+            }
+        }
         match b {
             b'{' => {
                 frames.push(Frame::Object);
@@ -241,6 +358,9 @@ pub fn rewrite_string_values(
                     Some(b'"') => {
                         let end = scan_string(pos)?;
                         path.push(PathSeg::Key(decode_str(pos..end)?));
+                        if removing.is_none() && remove(&path) {
+                            removing = Some((pos, true, frames.len()));
+                        }
                         pos = end;
                         skip_ws(&mut pos);
                         if input.get(pos) != Some(&b':') {
@@ -273,7 +393,7 @@ pub fn rewrite_string_values(
             }
             b'"' => {
                 let end = scan_string(pos)?;
-                if should_rewrite(&path) {
+                if replacing.is_none() && should_rewrite(&path) {
                     let decoded = decode_str(pos..end)?;
                     if let Some(new) = rewrite(&decoded) {
                         // to_string of a String is infallible.
@@ -307,6 +427,33 @@ pub fn rewrite_string_values(
         // A value just ended: unwind closers, then either continue with
         // the next member/element or finish.
         loop {
+            if replacing
+                .as_ref()
+                .is_some_and(|(_, depth, _)| *depth == frames.len())
+            {
+                let (start, _, new) = replacing.take().expect("checked above");
+                splices.push((start..pos, new));
+            }
+            if let Some((from, first, _)) = removing.filter(|(_, _, depth)| *depth == frames.len())
+            {
+                removing = None;
+                let mut to = pos;
+                skip_ws(&mut to);
+                let to = if first && input.get(to) == Some(&b',') {
+                    // A first member takes the comma after it, up to the
+                    // next member, which becomes the first.
+                    to += 1;
+                    skip_ws(&mut to);
+                    next_first = true;
+                    to
+                } else {
+                    pos
+                };
+                while splices.last().is_some_and(|(r, _)| r.start >= from) {
+                    splices.pop();
+                }
+                splices.push((from..to, String::new()));
+            }
             skip_ws(&mut pos);
             let Some(frame) = frames.last() else {
                 // Root value complete: only trailing whitespace may follow.
@@ -317,6 +464,7 @@ pub fn rewrite_string_values(
             };
             match (frame, input.get(pos)) {
                 (Frame::Object, Some(b',')) => {
+                    let comma = pos;
                     pos += 1;
                     path.pop();
                     skip_ws(&mut pos);
@@ -325,6 +473,10 @@ pub fn rewrite_string_values(
                     }
                     let end = scan_string(pos)?;
                     path.push(PathSeg::Key(decode_str(pos..end)?));
+                    let first = std::mem::take(&mut next_first);
+                    if removing.is_none() && remove(&path) {
+                        removing = Some((if first { pos } else { comma }, first, frames.len()));
+                    }
                     pos = end;
                     skip_ws(&mut pos);
                     if input.get(pos) != Some(&b':') {
@@ -337,6 +489,7 @@ pub fn rewrite_string_values(
                     pos += 1;
                     path.pop();
                     frames.pop();
+                    next_first = false;
                 }
                 (Frame::Array, Some(b',')) => {
                     pos += 1;
@@ -397,12 +550,35 @@ pub fn collect_string_values_where(
     input: &[u8],
     mut include: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<String, SpliceError> {
+    collect_scan_values_where(input, |path| include(path).then_some(false))
+}
+
+/// [`collect_string_values_where`], `select` saying for each selected
+/// value whether it is a tool call's JSON-encoded arguments (`Some(true)`),
+/// read by `aisix_gateway::tool_calls::arguments_scan_text`, or a value read
+/// as it is (`Some(false)`).
+pub fn collect_scan_values_where(
+    input: &[u8],
+    mut select: impl FnMut(&[PathSeg]) -> Option<bool>,
+) -> Result<String, SpliceError> {
     let mut out = String::new();
     let mut collect_error = None;
+    let arguments = std::cell::Cell::new(false);
     rewrite_string_values(
         input,
-        |path| include(path),
+        |path| match select(path) {
+            Some(args) => {
+                arguments.set(args);
+                true
+            }
+            None => false,
+        },
         |value| {
+            let value = if arguments.get() {
+                aisix_gateway::tool_calls::arguments_scan_text(value)
+            } else {
+                value.into()
+            };
             if collect_error.is_none() {
                 let separator = if out.is_empty() { 0 } else { 1 };
                 let Some(next_len) = out
@@ -422,7 +598,7 @@ pub fn collect_string_values_where(
                 if separator != 0 {
                     out.push('\n');
                 }
-                out.push_str(value);
+                out.push_str(&value);
             }
             None
         },
@@ -481,6 +657,60 @@ mod tests {
         rewrite_string_values(input.as_bytes(), |_| true, f)
             .unwrap()
             .map(|b| String::from_utf8(b).unwrap())
+    }
+
+    #[test]
+    fn replaces_whole_values_of_any_type_in_place() {
+        let doc = "{\"t\": \"x\", \"logprobs\" : [ {\"token\":\"a\",\"top\":[1, {\"logprobs\":2}]} ] ,\"n\":{\"logprobs\": null}, \"e\":{\"logprobs\":{}}, \"z\": 1e3 }";
+        let out = replace_values(doc.as_bytes(), |p| {
+            p.last()
+                .is_some_and(|s| s.is_key("logprobs"))
+                .then(|| "[]".to_owned())
+        })
+        .unwrap()
+        .map(|b| String::from_utf8(b).unwrap())
+        .unwrap();
+        assert_eq!(
+            out,
+            "{\"t\": \"x\", \"logprobs\" : [] ,\"n\":{\"logprobs\": []}, \"e\":{\"logprobs\":[]}, \"z\": 1e3 }"
+        );
+        assert_eq!(replace_values(b"{\"a\":[1]}", |_| None).unwrap(), None);
+    }
+
+    #[test]
+    fn removes_members_with_their_comma_and_nothing_else() {
+        let remove = |doc: &str, keys: &[&str]| {
+            remove_members(doc.as_bytes(), |p| {
+                p.last().is_some_and(|s| keys.iter().any(|k| s.is_key(k)))
+            })
+            .unwrap()
+            .map(|b| String::from_utf8(b).unwrap())
+        };
+        let doc = "{\"a\": 1, \"lp\": {\"x\": [1]}, \"b\" : 2e0 }";
+        assert_eq!(remove(doc, &["lp"]).unwrap(), "{\"a\": 1, \"b\" : 2e0 }");
+        assert_eq!(
+            remove(doc, &["a"]).unwrap(),
+            "{\"lp\": {\"x\": [1]}, \"b\" : 2e0 }"
+        );
+        assert_eq!(remove(doc, &["a", "lp"]).unwrap(), "{\"b\" : 2e0 }");
+        assert_eq!(
+            remove(doc, &["b"]).unwrap(),
+            "{\"a\": 1, \"lp\": {\"x\": [1]} }"
+        );
+        assert_eq!(remove(doc, &["a", "lp", "b"]).unwrap(), "{ }");
+        assert_eq!(
+            remove(doc, &["x"]).unwrap(),
+            "{\"a\": 1, \"lp\": {}, \"b\" : 2e0 }"
+        );
+        assert_eq!(
+            remove(doc, &["lp", "x"]).unwrap(),
+            "{\"a\": 1, \"b\" : 2e0 }"
+        );
+        assert_eq!(
+            remove("[{\"a\":1,\"b\":2},{\"b\":3,\"c\":4}]", &["b"]).unwrap(),
+            "[{\"a\":1},{\"c\":4}]"
+        );
+        assert_eq!(remove(doc, &["z"]), None);
     }
 
     #[test]

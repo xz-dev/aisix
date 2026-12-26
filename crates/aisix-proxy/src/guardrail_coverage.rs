@@ -190,6 +190,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
         ),
     ),
     ("/v1/responses", Posture::Enforced),
+    ("/v1/responses/input_tokens", Posture::Enforced),
     ("/v1/audio/transcriptions", Posture::Enforced),
     ("/v1/audio/translations", Posture::Enforced),
     ("/v1/audio/speech", Posture::Enforced),
@@ -197,6 +198,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
     ("/mcp", Posture::Enforced),
     ("/mcp/", Posture::Enforced),
     ("/mcp/:server", Posture::Enforced),
+    // The output hook runs over the agent's answer too: `a2a_output`'s tests.
     ("/a2a/:agent", Posture::Enforced),
     (
         "/api-ws/v1/inference",
@@ -321,6 +323,21 @@ fn posture_covers_every_mounted_surface() {
 // ---------------------------------------------------------------------------
 
 const CALLER: &str = "sk-census-caller";
+const CENSUS_SIGNING_SECRET: &str = "census-signing-secret-0123456789abcdef";
+
+/// A file id the census caller uploaded, as the gateway would have handed
+/// it out.
+fn census_file_id() -> String {
+    crate::job_ids::IdSigner::new(CENSUS_SIGNING_SECRET.as_bytes()).sign_id(
+        "file-census",
+        "census-openai",
+        &crate::job_ids::Owner {
+            key_id: "ak-census".into(),
+            team_id: None,
+            jwt: None,
+        },
+    )
+}
 /// SHA-256 of `CALLER`.
 const CALLER_HASH: &str = "d73b98669c1f938ed09ee3d8e81ecdbb58f7bf38c57a4f78c301e7bdadc2fdf2";
 const GUARDRAIL_ROW: &str = "census-block";
@@ -369,6 +386,11 @@ fn census_snapshot() -> AisixSnapshot {
     }))
     .expect("valid api key");
     snap.apikeys.insert(ResourceEntry::new("ak-census", key, 1));
+    let signing_key: aisix_core::models::IdSigningKey =
+        serde_json::from_value(serde_json::json!({ "secret": CENSUS_SIGNING_SECRET }))
+            .expect("valid signing key");
+    snap.id_signing_key
+        .insert(ResourceEntry::new("env-census", signing_key, 1));
 
     let pk: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
         "display_name": "census-openai",
@@ -544,6 +566,30 @@ fn multipart(parts: &[(&str, &str)]) -> String {
     out
 }
 
+/// Every driveable request for a surface: its [`fixture`], and one more for
+/// a method that shares its route.
+fn fixtures(surface: &str) -> Vec<Request<Body>> {
+    let method = surface
+        .strip_suffix("*model_action")
+        .map(|prefix| {
+            prefix
+                .replace(":project", "test")
+                .replace(":location", "us")
+        })
+        .map(|prefix| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("{prefix}census-openai:countTokens"))
+                .header("authorization", format!("Bearer {CALLER}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"contents": [{"parts": [{"text": ""}]}]}).to_string(),
+                ))
+                .unwrap()
+        });
+    fixture(surface).into_iter().chain(method).collect()
+}
+
 /// One driveable request per `Posture::Enforced` surface.
 ///
 /// Bodies are deliberately CONTENTLESS wherever the wire shape allows it —
@@ -638,7 +684,7 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             surface,
             serde_json::json!({ "model": "census-openai", "query": "", "documents": [""] }),
         ),
-        "/v1/responses" => json(
+        "/v1/responses" | "/v1/responses/input_tokens" => json(
             surface,
             serde_json::json!({ "model": "census-openai", "input": "" }),
         ),
@@ -676,12 +722,12 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             }),
         ),
         // The jobs surfaces that still screen: both send a re-serialised
-        // JSON request body, and both route off the encoded file id rather
+        // JSON request body, and both route off the signed file id rather
         // than a `model` field, so neither needs a prior upload to drive.
         "/v1/batches" => json(
             surface,
             serde_json::json!({
-                "input_file_id": crate::jobs::encode_routed_id("file-census", "census-openai"),
+                "input_file_id": census_file_id(),
                 "endpoint": "/v1/chat/completions",
                 "completion_window": "24h",
             }),
@@ -690,7 +736,7 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
             surface,
             serde_json::json!({
                 "model": "gpt-4o-mini-2024-07-18",
-                "training_file": crate::jobs::encode_routed_id("file-census", "census-openai"),
+                "training_file": census_file_id(),
             }),
         ),
         // `tasks/get` carries no message at all.
@@ -728,22 +774,25 @@ async fn enforced_surfaces_refuse_a_blocking_guardrail() {
         if !matches!(posture, Posture::Enforced) {
             continue;
         }
-        let Some(request) = fixture(surface) else {
+        let requests = fixtures(surface);
+        if requests.is_empty() {
             missing_fixture.push(*surface);
-            continue;
-        };
-        let response = router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("router must answer");
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("body must read");
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        if !refused_by_guardrail(&body) {
-            not_refused.push(format!("{surface} -> {status}: {body}"));
+        }
+        for request in requests {
+            let uri = request.uri().clone();
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("router must answer");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body must read");
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            if !refused_by_guardrail(&body) {
+                not_refused.push(format!("{uri} -> {status}: {body}"));
+            }
         }
     }
 
@@ -782,56 +831,55 @@ async fn an_enforced_surface_reports_the_refusal_it_makes() {
         if !matches!(posture, Posture::Enforced) {
             continue;
         }
-        let Some(request) = fixture(surface) else {
-            // `enforced_surfaces_refuse_a_blocking_guardrail` owns the
-            // missing-fixture complaint; do not duplicate it here.
-            continue;
-        };
-        let (router, mut rx) = census_router_with_usage();
-        let response = router.oneshot(request).await.expect("router must answer");
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("body must read");
-        if !refused_by_guardrail(&String::from_utf8_lossy(&bytes)) {
-            // Ditto: a surface that did not refuse is the sibling test's
-            // finding, and reporting it twice buries the new one.
-            continue;
-        }
+        // `enforced_surfaces_refuse_a_blocking_guardrail` owns the
+        // missing-fixture complaint; do not duplicate it here.
+        for request in fixtures(surface) {
+            let (router, mut rx) = census_router_with_usage();
+            let response = router.oneshot(request).await.expect("router must answer");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body must read");
+            if !refused_by_guardrail(&String::from_utf8_lossy(&bytes)) {
+                // Ditto: a surface that did not refuse is the sibling test's
+                // finding, and reporting it twice buries the new one.
+                continue;
+            }
 
-        // Drained on a short timeout rather than counted — how many events
-        // a surface emits is its own business, and pinning it here would
-        // make this file fail for reasons that are not the flag.
-        let mut events = Vec::new();
-        while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
-        {
-            events.push(event);
-        }
+            // Drained on a short timeout rather than counted — how many events
+            // a surface emits is its own business, and pinning it here would
+            // make this file fail for reasons that are not the flag.
+            let mut events = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await
+            {
+                events.push(event);
+            }
 
-        if events.is_empty() {
-            wrong.push(format!("{surface}: refused but emitted no usage event"));
-            continue;
-        }
-        if !events.iter().any(|e| e.guardrail_blocked) {
-            wrong.push(format!(
-                "{surface}: emitted {} usage event(s), none marked guardrail_blocked",
-                events.len(),
-            ));
-            continue;
-        }
-        // No surface is exempt here, `/a2a` included —
-        // `guardrail_blocked_telemetry` has to exempt it because its
-        // counters are the gateway's own reading of the request text,
-        // filled before the chain runs, and that file's fixtures carry
-        // real text. These are contentless by construction, so zero is
-        // the honest answer on every one of them and an exemption would
-        // protect nothing while hiding a surface that started billing.
-        for event in &events {
-            if event.prompt_tokens != 0 || event.completion_tokens != 0 {
+            if events.is_empty() {
+                wrong.push(format!("{surface}: refused but emitted no usage event"));
+                continue;
+            }
+            if !events.iter().any(|e| e.guardrail_blocked) {
                 wrong.push(format!(
-                    "{surface}: refused request billed {}+{} tokens",
-                    event.prompt_tokens, event.completion_tokens,
+                    "{surface}: emitted {} usage event(s), none marked guardrail_blocked",
+                    events.len(),
                 ));
+                continue;
+            }
+            // No surface is exempt here, `/a2a` included —
+            // `guardrail_blocked_telemetry` has to exempt it because its
+            // counters are the gateway's own reading of the request text,
+            // filled before the chain runs, and that file's fixtures carry
+            // real text. These are contentless by construction, so zero is
+            // the honest answer on every one of them and an exemption would
+            // protect nothing while hiding a surface that started billing.
+            for event in &events {
+                if event.prompt_tokens != 0 || event.completion_tokens != 0 {
+                    wrong.push(format!(
+                        "{surface}: refused request billed {}+{} tokens",
+                        event.prompt_tokens, event.completion_tokens,
+                    ));
+                }
             }
         }
     }

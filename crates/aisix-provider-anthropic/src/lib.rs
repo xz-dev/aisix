@@ -13,11 +13,13 @@
 #![deny(rust_2018_idioms)]
 
 mod bridge;
-pub mod json_tool;
 pub mod platform;
 pub mod wire;
 
-pub use bridge::{AnthropicBridge, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_VERSION};
+pub use bridge::{
+    count_tokens_body, retain_counted_fields, AnthropicBridge, ANTHROPIC_DEFAULT_BASE,
+    ANTHROPIC_VERSION,
+};
 
 /// Inbound Anthropic-protocol translation surface — used by the
 /// proxy's `/v1/messages` handler when the targeted Model points at
@@ -40,9 +42,11 @@ pub use bridge::{AnthropicBridge, ANTHROPIC_DEFAULT_BASE, ANTHROPIC_VERSION};
 ///   Anthropic's own API rejects before a body is sent there.
 pub use bridge::map_http_error;
 pub use wire::{
-    chat_response_into_anthropic_json, parse_inbound_request, parse_inbound_request_for_scan,
+    chat_response_into_anthropic_json, chat_response_into_anthropic_json_with,
+    messages_turn_envelope, parse_inbound_request, parse_inbound_request_for_scan,
+    parse_inbound_request_replaying, replay_envelopes, seal_reasoning_blocks, seal_reasoning_event,
     strip_billing_header_attribution, strip_unsigned_thinking_blocks,
     translate_anthropic_tool_choice_to_openai, translate_anthropic_tools_to_openai,
     translate_extras_to_openai_shape, AnthropicInboundError, AnthropicSseEncoder,
-    AnthropicSseEvent,
+    AnthropicSseEvent, EnvelopeReplay, EnvelopeTarget,
 };

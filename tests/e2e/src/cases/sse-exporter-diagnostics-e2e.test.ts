@@ -25,6 +25,7 @@ const a2aBearer = "agent-bearer-test-only";
 const a2aApiKey = "agent-api-key-test-only";
 const a2aBasic = Buffer.from("agent-user:fake+basic-password").toString("base64");
 const a2aForwarded = "forwarded-agent-credential-test-only";
+const chatBaseToken = "chat-base-query-test-only";
 const prompt = "private-request-prompt";
 const startFrame = ": provider comment café\r\n\r\n";
 const done = "data: [DONE]\n\n";
@@ -73,6 +74,8 @@ async function listen(handler: (req: IncomingMessage, res: ServerResponse, body:
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => handler(req, res, Buffer.concat(chunks)));
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("missing server address");
@@ -156,6 +159,11 @@ describe("SSE exporter diagnostics", () => {
             parts: [{ kind: "text", text: `echo ${credential} / ${url.searchParams.get("token")} / ${req.headers["x-agent-secret"]}` }],
           },
         }));
+        return;
+      }
+      if (url.pathname.startsWith("/chat-base/")) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(chat({ content: `chat base echo ${url.searchParams.get("token")}` }, "stop") + done);
         return;
       }
       const model = (JSON.parse(body.toString("utf8")) as { model: string }).model;
@@ -245,6 +253,13 @@ describe("SSE exporter diagnostics", () => {
     const good = await addModel("chat-direct", "standard");
     await addModel("chat-slow", "slow");
     await addModel("chat-split-secret", "split");
+    const chatBaseKey = await seed.createProviderKey({
+      display_name: "chat-base-query-key", api_key: upstreamKey, provider: "openai", adapter: "openai",
+      api_base: `${upstream.url}/v1`,
+      apis: { chat_completions: { base: `${upstream.url}/chat-base/v1?token=${chatBaseToken}` } },
+    });
+    await seed.createModel({ display_name: "chat-base-query", model_name: "standard", provider: "openai",
+      provider_key_id: chatBaseKey.id });
     const retry = await addModel("chat-retry", "retry-sse");
     await seed.createModel({
       display_name: "chat-failover", kind: "routing",
@@ -653,6 +668,21 @@ describe("SSE exporter diagnostics", () => {
     const splitCapture = JSON.parse(String((await spanRow(debug!, splitId, "sse-debug")).sse_capture)) as Capture;
     for (const side of [splitCapture.upstream, splitCapture.downstream]) {
       expect(side).toMatchObject({ omission: "credential_redaction", frames: [] });
+    }
+  });
+
+  test("removes a Chat Completions base query credential from raw exports", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const id = "sse-chat-base-query";
+    const response = await request("/v1/chat/completions", id, "chat-base-query");
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(chatBaseToken);
+    const { capture } = fields(await slsRow(id));
+    for (const name of ["upstream", "downstream"] as const) {
+      const side = capture[name];
+      expect(side.frames.some((event) => event.redacted && event.bytes.includes("chat base echo ***")),
+        `${name}: ${JSON.stringify(side)}`).toBe(true);
+      expect(JSON.stringify(side)).not.toContain(chatBaseToken);
     }
   });
 

@@ -17,7 +17,7 @@
 //! Returns typed [`ProxyError`] variants so the caller's `?`
 //! plumbing flows naturally.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aisix_core::resource::ResourceEntry;
@@ -68,6 +68,62 @@ pub(crate) fn resolve_bridge(hub: &Hub, provider_key: &ProviderKey) -> Option<Ar
     hub.dispatch_two_tier(provider_key)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatUpstream {
+    DefaultBridge,
+    Gemini,
+    /// The key's OpenAI Responses API, through
+    /// [`crate::responses_upstream`].
+    Responses,
+    Unavailable,
+}
+
+/// Decide from the key of the concrete target, including every fallback attempt.
+///
+/// A key with Chat Completions disabled serves chat through Gemini when it
+/// declares `gemini`, else through the Responses API when it declares
+/// `responses`. An `azure-openai` key reads only
+/// `apis.chat_completions.enabled`: disabled, it serves chat through Azure's
+/// v1 Responses API, which it always serves.
+pub(crate) fn chat_upstream(key: &ProviderKey) -> ChatUpstream {
+    if is_azure_key(key) {
+        let disabled = key
+            .apis
+            .as_ref()
+            .and_then(|apis| apis.chat_completions.as_ref())
+            .is_some_and(|api| !api.enabled);
+        return if disabled {
+            ChatUpstream::Responses
+        } else {
+            ChatUpstream::DefaultBridge
+        };
+    }
+    if key.openai_chat_endpoint().is_none_or(|api| api.enabled) {
+        ChatUpstream::DefaultBridge
+    } else if key.apis.as_ref().is_some_and(|apis| apis.gemini.is_some()) {
+        ChatUpstream::Gemini
+    } else if key
+        .apis
+        .as_ref()
+        .is_some_and(|apis| apis.responses.is_some())
+    {
+        ChatUpstream::Responses
+    } else {
+        ChatUpstream::Unavailable
+    }
+}
+
+pub(crate) fn resolve_chat_bridge(hub: &Hub, key: &ProviderKey) -> Option<Arc<dyn Bridge>> {
+    static GEMINI: LazyLock<Arc<dyn Bridge>> =
+        LazyLock::new(|| Arc::new(crate::gemini::native::ChatBridge));
+    match chat_upstream(key) {
+        ChatUpstream::DefaultBridge => resolve_bridge(hub, key),
+        ChatUpstream::Gemini => Some(Arc::clone(&GEMINI)),
+        ChatUpstream::Responses => Some(crate::responses_upstream::bridge(is_azure_key(key))),
+        ChatUpstream::Unavailable => None,
+    }
+}
+
 /// Look up the `ProviderKey` a given `Model` references. Returns a
 /// 400 if the Model is a virtual router (those don't dispatch
 /// directly — caller should walk `routing.targets` first), or if the
@@ -105,6 +161,7 @@ pub(crate) fn resolve_provider_key(
 pub(crate) enum CredentialSurface {
     #[default]
     Bridge,
+    Chat,
     Embeddings,
     OpenAiOperation,
     Bearer,
@@ -118,7 +175,7 @@ pub(crate) enum CredentialSurface {
 }
 
 impl CredentialSurface {
-    fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
+    pub(crate) fn slot(self, model: &Model, key: &ProviderKey) -> Option<&'static str> {
         let azure_slot = || {
             if aisix_provider_azure_openai::uses_entra_credentials(&key.api_key) {
                 "authorization"
@@ -133,9 +190,18 @@ impl CredentialSurface {
             Self::Responses { additional_tools }
                 if responses_served_natively_with(model, Some(key), additional_tools) =>
             {
-                Some("authorization")
+                Some(if is_azure_key(key) {
+                    azure_slot()
+                } else {
+                    "authorization"
+                })
             }
             Self::Gemini if serves_natively_with(model, Some(key), ApiSurface::Gemini) => {
+                Some("x-goog-api-key")
+            }
+            Self::Chat | Self::Gemini | Self::Messages | Self::Responses { .. }
+                if chat_upstream(key) == ChatUpstream::Gemini =>
+            {
                 Some("x-goog-api-key")
             }
             Self::OpenAiOperation if is_azure_key(key) => Some(azure_slot()),
@@ -236,8 +302,7 @@ pub(crate) fn check_ip_access(model: &Model, source_ip: &str) -> Result<(), Prox
 /// self-hosted or proxied Anthropic endpoint, and such an upstream serves
 /// both routes exactly like the catalog vendor does. Gating on the vendor id
 /// alone made `/v1/messages` bridge a body that needed no translation (which
-/// drops caller-owned fields such as `cache_control`) and made
-/// `/v1/messages/count_tokens` reject the model outright.
+/// drops caller-owned fields such as `cache_control`).
 ///
 /// `model.provider` is still honoured so a ProviderKey written without an
 /// adapter — cp-api's AdapterMap-absent degenerate boot — keeps dispatching
@@ -245,6 +310,24 @@ pub(crate) fn check_ip_access(model: &Model, source_ip: &str) -> Result<(), Prox
 /// id, leaving the dispatch path (not this gate) to report it.
 pub(crate) fn speaks_anthropic(snapshot: &AisixSnapshot, model: &Model) -> bool {
     serves_natively(snapshot, model, ApiSurface::Messages)
+}
+
+/// Let the target's bridge learn what its upstream model id names before
+/// [`anthropic_platform_bridge`] and the bridge's other synchronous
+/// decisions read it ([`aisix_gateway::Bridge::prepare_model`]).
+pub(crate) async fn prepare_target_model(hub: &Hub, snapshot: &AisixSnapshot, model: &Model) {
+    let Some(pk) = model
+        .provider_key_id
+        .as_deref()
+        .and_then(|id| snapshot.provider_keys.get_by_id(id))
+    else {
+        return;
+    };
+    let (Some(bridge), Some(name)) = (resolve_bridge(hub, &pk.value), model.model_name.as_deref())
+    else {
+        return;
+    };
+    bridge.prepare_model(&pk.value, name).await;
 }
 
 /// The platform bridge that serves `/v1/messages` (and its
@@ -296,6 +379,45 @@ pub(crate) fn is_first_party_anthropic(snapshot: &AisixSnapshot, model: &Model) 
     model.provider.as_deref() == Some("anthropic") && speaks_anthropic(snapshot, model)
 }
 
+/// Whether a Messages body forwarded natively to this target reaches an
+/// official Claude publisher, which refuses any thinking signature or
+/// redacted data it did not issue: Claude on a platform's own Messages
+/// routes, an `anthropic` key, or any key whose Messages base is
+/// Anthropic's own API host.
+pub(crate) fn messages_reach_claude(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+    platform: bool,
+) -> bool {
+    platform
+        || is_first_party_anthropic(snapshot, model)
+        || resolve_provider_key(snapshot, model)
+            .ok()
+            .and_then(|pk| resolve_base_url_for(&pk.value, ApiSurface::Messages).ok())
+            .and_then(|base| reqwest::Url::parse(&base).ok())
+            .is_some_and(|url| url.host_str() == Some("api.anthropic.com"))
+}
+
+/// The history of a Messages body forwarded natively to this target, with
+/// the reasoning-state envelopes it carries restored or removed
+/// ([`aisix_provider_anthropic::replay_envelopes`]).
+pub(crate) fn replay_native_envelopes<'a>(
+    state: &crate::state::ProxyState,
+    snapshot: &AisixSnapshot,
+    model: &Model,
+    platform: bool,
+    body: &'a serde_json::Value,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    let key = crate::job_ids::envelope_key(state, snapshot);
+    let provider_key = model.provider_key_id.as_deref().unwrap_or_default();
+    let target = if messages_reach_claude(snapshot, model, platform) {
+        aisix_provider_anthropic::EnvelopeTarget::Claude
+    } else {
+        aisix_provider_anthropic::EnvelopeTarget::Other { provider_key }
+    };
+    aisix_provider_anthropic::replay_envelopes(body, key.as_ref(), target)
+}
+
 /// Whether this Model's upstream serves `surface` natively — i.e. whether
 /// the caller's body may be forwarded verbatim instead of being translated
 /// through a provider bridge.
@@ -315,6 +437,7 @@ pub(crate) fn is_first_party_anthropic(snapshot: &AisixSnapshot, model: &Model) 
 /// itself is assumed to serve it — and once the map exists it is the
 /// answer, so an operator whose OpenAI-compatible endpoint has no
 /// `/v1/responses` gets the request translated rather than 404'd upstream.
+/// An `azure-openai` key always serves it, on Azure's v1 Responses API.
 pub(crate) fn serves_natively(
     snapshot: &AisixSnapshot,
     model: &Model,
@@ -332,12 +455,14 @@ pub(crate) fn serves_natively_with(
     pk: Option<&ProviderKey>,
     surface: ApiSurface,
 ) -> bool {
-    // A platform adapter reaches every surface translated — its own
+    // A platform adapter reaches every other surface translated — its own
     // routes are Bedrock's `/model/{id}/converse`, Vertex's
     // `:generateContent` and Azure's deployment-scoped paths, none of
     // which these entries can name — and its credential is a JSON tuple
     // the verbatim paths would send as a bearer token to a URL that does
-    // not exist.
+    // not exist. The one native surface a platform serves is Azure's v1
+    // Responses API, which the `/v1/responses` passthrough addresses with
+    // the Azure route and credential itself.
     //
     // This gates the whole answer rather than just the declaration.
     // cp-api pairs an adapter with a vendor id from its own catalog, but
@@ -356,7 +481,8 @@ pub(crate) fn serves_natively_with(
         Some(aisix_core::Adapter::Openai) | Some(aisix_core::Adapter::Anthropic) | None => false,
     });
     if platform {
-        return false;
+        return surface == ApiSurface::Responses
+            && pk.is_some_and(|p| p.adapter == Some(aisix_core::Adapter::AzureOpenai));
     }
     let declared = pk.and_then(|p| p.apis.as_ref());
     match surface {
@@ -494,6 +620,7 @@ const API_BASE_ENDPOINT_SUFFIXES: &[&str] = &[
     "/images/generations",
     "/completions",
     "/embeddings",
+    "/responses/input_tokens",
     "/responses",
     // Longest first: `/messages` would otherwise never match a pasted
     // count_tokens URL, and stripping it from the middle is not what a
@@ -678,24 +805,25 @@ pub(crate) fn build_openai_url(base: &str, path: &str) -> String {
 
 /// Rewrite every multipart `prompt` field through the chain's mask rules.
 pub(crate) fn mask_prompt_fields(
-    chain: &aisix_guardrails::GuardrailChain,
+    chain: &dyn aisix_guardrails::Guardrail,
     fields: &mut [(String, Option<String>, Option<String>, bytes::Bytes)],
-    redactions: &mut crate::redact::RedactionCounts,
-) {
-    if !aisix_guardrails::Guardrail::redacts_input(chain) {
-        return;
+) -> crate::redact::RedactionCounts {
+    let mut redactions = crate::redact::RedactionCounts::new();
+    if !chain.redacts_input() {
+        return redactions;
     }
-    for (name, _, _, data) in fields.iter_mut() {
-        if name != "prompt" {
-            continue;
-        }
+    for (.., data) in fields
+        .iter_mut()
+        .filter(|(name, .., data)| name == "prompt" && !data.is_empty())
+    {
         if let Ok(text) = std::str::from_utf8(data) {
-            if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, text) {
+            if let Some(r) = chain.redact_input_text(text) {
                 *data = bytes::Bytes::from(r.text.into_bytes());
-                crate::redact::merge_counts(redactions, r.counts);
+                crate::redact::merge_counts(&mut redactions, r.counts);
             }
         }
     }
+    redactions
 }
 
 /// Reject a multipart `prompt` field that is not valid UTF-8 (#1016).
@@ -778,6 +906,22 @@ pub(crate) fn resolve_base_url_for(
     }
 }
 
+/// The native Gemini API root next to `base`, which may name Google's
+/// OpenAI-compatible API (`…/v1beta/openai`) or one of its endpoints.
+pub(crate) fn gemini_api_root(base: &str) -> &str {
+    let base = strip_endpoint_suffix(base);
+    match base.strip_suffix("/openai") {
+        Some(root)
+            if ["/v1beta", "/v1alpha", "/v1"]
+                .iter()
+                .any(|version| root.ends_with(version)) =>
+        {
+            root
+        }
+        _ => base,
+    }
+}
+
 fn gemini_base(key: &ProviderKey) -> &str {
     surface_base(key, ApiSurface::Gemini)
         .or_else(|| {
@@ -785,6 +929,7 @@ fn gemini_base(key: &ProviderKey) -> &str {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(gemini_api_root)
         })
         .unwrap_or("https://generativelanguage.googleapis.com/v1beta")
 }
@@ -809,7 +954,7 @@ fn falls_back_to_anthropic_default(provider_key: &ProviderKey) -> bool {
 /// The raw per-surface `base` override, if this key declares a non-empty
 /// one. Shared by [`resolve_base_url_for`] and the cache fingerprint so
 /// the two can never read different inputs.
-fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
+pub(crate) fn surface_base(provider_key: &ProviderKey, surface: ApiSurface) -> Option<&str> {
     provider_key
         .apis
         .as_ref()
@@ -1075,15 +1220,11 @@ mod tests {
     /// two stay distinguishable by variant as well as by message.
     #[tokio::test]
     async fn non_timeout_transport_error_stays_transport() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
         let err = reqwest::Client::new()
-            .post(format!("http://{addr}/"))
+            .post("http://127.0.0.1:1/")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
         assert!(!err.is_timeout());
 
         match reqwest_error_to_bridge(&err, Instant::now()) {
@@ -1305,7 +1446,8 @@ mod tests {
 
     /// A platform adapter never takes a native path, declaration or not:
     /// its own routes are not these paths, and its credential is a JSON
-    /// tuple the verbatim dispatch would send as a bearer token.
+    /// tuple the verbatim dispatch would send as a bearer token. Azure's
+    /// v1 Responses API is the one exception, covered below.
     #[test]
     fn a_platform_adapter_never_serves_a_declared_surface() {
         for adapter in ["bedrock", "vertex", "azure-openai"] {
@@ -1321,11 +1463,37 @@ mod tests {
                 ApiSurface::Messages,
                 ApiSurface::Gemini,
             ] {
-                assert!(
-                    !serves_natively(&snap, &m, surface),
-                    "{adapter} must not dispatch {surface:?} natively"
+                assert_eq!(
+                    serves_natively(&snap, &m, surface),
+                    adapter == "azure-openai" && surface == ApiSurface::Responses,
+                    "{adapter} on {surface:?}"
                 );
             }
+        }
+    }
+
+    /// An `azure-openai` key serves `/v1/responses` natively whatever its
+    /// vendor id, and keeps Codex's `additional_tools` requests native on
+    /// the vendor ids the control plane pairs with that adapter.
+    #[test]
+    fn an_azure_key_serves_responses_natively() {
+        for vendor in ["azure", "byo"] {
+            let snap = snapshot_with_pk_json(
+                "pk-1",
+                &format!(
+                    r#"{{"display_name":"p","api_key":"k","api_base":"https://acme.openai.azure.com","provider":"{vendor}","adapter":"azure-openai"}}"#
+                ),
+            );
+            let m = model_on(vendor, "pk-1");
+            assert!(
+                serves_natively(&snap, &m, ApiSurface::Responses),
+                "{vendor}"
+            );
+            assert!(responses_served_natively(&snap, &m, true), "{vendor}");
+            assert!(
+                !serves_natively(&snap, &m, ApiSurface::Messages),
+                "{vendor}"
+            );
         }
     }
 
@@ -1338,7 +1506,7 @@ mod tests {
     #[test]
     fn a_platform_adapter_is_not_rescued_by_the_vendor_fallback() {
         for (adapter, vendor, surface) in [
-            ("azure-openai", "openai", ApiSurface::Responses),
+            ("azure-openai", "anthropic", ApiSurface::Messages),
             ("bedrock", "openai", ApiSurface::Responses),
             ("vertex", "anthropic", ApiSurface::Messages),
         ] {

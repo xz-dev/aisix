@@ -221,10 +221,10 @@ impl ApiKey {
     /// function — test fixtures and the `aisix-proxy::auth`
     /// extractor both call through here.
     pub fn hash_bearer(plaintext: &str) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(plaintext.as_bytes());
-        hex::encode(h.finalize())
+        hex::encode(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            plaintext.as_bytes(),
+        ))
     }
 
     /// True if the key's `expires_at` deadline has passed at `now`.
@@ -275,6 +275,37 @@ impl ApiKey {
                 .iter()
                 .any(|n| crate::wildcard::wildcard_matches(n, model_name)),
         }
+    }
+
+    /// The names and single-`*` globs [`Self::can_access`] matches a model
+    /// name against.
+    pub fn granted_names(&self, snapshot: &super::AisixSnapshot) -> Vec<String> {
+        if self.allow_all_models {
+            return vec!["*".to_owned()];
+        }
+        match &self.allowed_model_ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| snapshot.models.get_by_id(id))
+                .map(|m| m.value.name().to_owned())
+                .collect(),
+            None => self.allowed_models.clone(),
+        }
+    }
+
+    /// True if this key may use every model name, so [`Self::can_access`]
+    /// cannot refuse one.
+    pub fn can_access_all_models(&self, snapshot: &super::AisixSnapshot) -> bool {
+        self.allow_all_models
+            || match &self.allowed_model_ids {
+                Some(ids) => ids.iter().any(|id| {
+                    snapshot
+                        .models
+                        .get_by_id(id)
+                        .is_some_and(|m| m.value.name() == "*")
+                }),
+                None => self.allowed_models.iter().any(|n| n == "*"),
+            }
     }
 
     /// The limits this key carries for one MCP server, named as it is
@@ -462,6 +493,8 @@ mod tests {
         h.update(SAMPLE_PLAINTEXT.as_bytes());
         let got = hex::encode(h.finalize());
         assert_eq!(got, SAMPLE_HASH);
+        // The stored hashes keep matching what the gateway computes.
+        assert_eq!(ApiKey::hash_bearer(SAMPLE_PLAINTEXT), SAMPLE_HASH);
     }
 
     #[test]
@@ -778,6 +811,26 @@ mod tests {
             serde_json::from_str(r#"{"key_hash":"h","allowed_model_ids":["m-1"]}"#).unwrap();
         assert!(k.can_access(&snap, "gpt-4o"));
         assert!(!k.can_access(&snap, "claude-sonnet"));
+    }
+
+    #[test]
+    fn a_key_is_unrestricted_only_when_no_name_could_be_refused() {
+        let snap = snapshot_with_models(&[("m-all", "*"), ("m-1", "my-*")]);
+        for (grant, all) in [
+            (r#""allow_all_models":true"#, true),
+            (r#""allowed_models":["a","*"]"#, true),
+            (r#""allowed_model_ids":["m-1","m-all"]"#, true),
+            (r#""allowed_models":["my-*"]"#, false),
+            (
+                r#""allowed_models":["*"],"allowed_model_ids":["m-1"]"#,
+                false,
+            ),
+            (r#""allowed_model_ids":["m-gone"]"#, false),
+        ] {
+            let key: ApiKey =
+                serde_json::from_str(&format!(r#"{{"key_hash":"h",{grant}}}"#)).unwrap();
+            assert_eq!(key.can_access_all_models(&snap), all, "{grant}");
+        }
     }
 
     #[test]

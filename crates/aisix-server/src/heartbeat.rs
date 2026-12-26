@@ -80,7 +80,7 @@ pub type ConfigHashFetcher = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Per-tick source of the supervisor's partially-compatible aggregate:
 /// resources served with unknown fields ignored, per (kind, field) with
-/// row counts (#871, `Supervisor::recent_partial_compat`). Reported as
+/// row counts and ids (#871, `Supervisor::recent_partial_compat`). Reported as
 /// `partially_compatible_resources` so cp-api can tell an operator
 /// "these DPs load your documents but do not enforce field X" — the
 /// signal that a fleet is mid-rollout behind a newer control plane.
@@ -379,7 +379,7 @@ struct HeartbeatBody<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejected_resources: Vec<RejectedResourceWire>,
     /// Resources served with unknown fields ignored, aggregated per
-    /// (kind, field) with row counts (#871). Omitted when empty for the
+    /// (kind, field) with row counts and ids (#871). Omitted when empty for the
     /// same historical-shape tolerance as `rejected_resources`; cp-api's
     /// heartbeat handler accepts unknown fields, so an older CP simply
     /// ignores this until AISIX-Cloud#1227 surfaces it.
@@ -466,12 +466,15 @@ impl From<&ConfigRejectionSnapshot> for RejectedResourceWire {
 /// loader's internal representation can evolve without a wire bump.
 /// `kind` is the plural resource kind; `field` a dotted document path
 /// with array indices normalized to `[]`; `count` the number of served
-/// rows of that kind carrying the field.
+/// rows of that kind carrying the field; `resource_ids` their sorted ids,
+/// where `count > len(resource_ids)` tells cp-api the list was cut.
 #[derive(Debug, Serialize)]
 struct PartialCompatWire {
     kind: String,
     field: String,
     count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resource_ids: Vec<String>,
 }
 
 impl From<PartialCompatEntry> for PartialCompatWire {
@@ -480,6 +483,7 @@ impl From<PartialCompatEntry> for PartialCompatWire {
             kind: e.kind,
             field: e.field,
             count: e.count,
+            resource_ids: e.resource_ids,
         }
     }
 }
@@ -586,49 +590,37 @@ pub(crate) fn build_client(mtls: &MtlsBundle) -> anyhow::Result<reqwest::Client>
     let key_pem = std::fs::read(&mtls.client_key_path)
         .with_context(|| format!("read {}", mtls.client_key_path.display()))?;
 
-    // reqwest::Identity::from_pem expects a single PEM blob containing
-    // BOTH the private key and the cert chain. Concatenate in that
-    // order — rustls is order-tolerant but it's the convention.
-    // Ensure a newline separates the two blocks; PEM files from env
-    // vars (dashboard deploy scripts) may lack a trailing newline.
-    let mut identity_pem = Vec::with_capacity(cert_pem.len() + key_pem.len() + 1);
-    identity_pem.extend_from_slice(&key_pem);
-    if !key_pem.ends_with(b"\n") {
-        identity_pem.push(b'\n');
-    }
-    identity_pem.extend_from_slice(&cert_pem);
-    let identity = reqwest::Identity::from_pem(&identity_pem)
-        .context("build mTLS Identity from client cert + key")?;
-
-    let ca = reqwest::Certificate::from_pem(&ca_pem).context("parse CA certificate")?;
-
-    let mut builder = aisix_gateway::client_builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
-        .identity(identity)
-        .add_root_certificate(ca)
-        // Pin HTTP/1.1 for the dp-manager REST calls. dp-manager
-        // multiplexes gRPC (kine/etcd, HTTP/2) and the REST surface
-        // (/dp/*) on one TLS port via cmux, which routes by the
-        // negotiated ALPN protocol. When the observability cloud-sink
-        // crates pulled reqwest's `http2` feature into the workspace
-        // (Cargo feature unification), this client began advertising `h2`
-        // in ALPN, so cmux handed these REST requests to the gRPC handler
-        // and every POST failed with "error sending request". Forcing
-        // http/1.1 keeps ALPN at `http/1.1` so cmux routes to the REST
-        // mux. The etcd/gRPC client is a separate tonic h2 connection and
-        // is unaffected.
-        .http1_only()
-        .use_rustls_tls();
+    let mut ca_pems: Vec<&[u8]> = vec![ca_pem.as_slice()];
     // Operator-supplied extra root (e2e / on-prem). Covers the dp-
     // manager server cert when it's signed by a CA distinct from the
     // cert-manager-issued client-cert CA.
     if let Some(extra) = mtls.extra_ca_pem.as_ref() {
-        let extra_ca = reqwest::Certificate::from_pem(extra)
-            .context("parse managed.cp_ca_cert_file as PEM certificate")?;
-        builder = builder.add_root_certificate(extra_ca);
+        ca_pems.push(extra.as_slice());
     }
-    builder.build().context("build reqwest client with mTLS")
+
+    // Pin HTTP/1.1 for the dp-manager REST calls. dp-manager
+    // multiplexes gRPC (kine/etcd, HTTP/2) and the REST surface
+    // (/dp/*) on one TLS port via cmux, which routes by the
+    // negotiated ALPN protocol. When the observability cloud-sink
+    // crates pulled reqwest's `http2` feature into the workspace
+    // (Cargo feature unification), this client began advertising `h2`
+    // in ALPN, so cmux handed these REST requests to the gRPC handler
+    // and every POST failed with "error sending request". Forcing
+    // http/1.1 keeps ALPN at `http/1.1` so cmux routes to the REST
+    // mux. The etcd/gRPC client is a separate tonic h2 connection and
+    // is unaffected.
+    aisix_gateway::upstream_tls::client_builder_with_mtls_override(
+        &ca_pems,
+        &cert_pem,
+        &key_pem,
+        vec![b"http/1.1".to_vec()],
+    )
+    .map_err(|e| anyhow::anyhow!(e))?
+    .timeout(Duration::from_secs(10))
+    .user_agent(format!("aisix-dp/{}", &*aisix_core::BUILD_VERSION))
+    .http1_only()
+    .build()
+    .context("build reqwest client with mTLS")
 }
 
 #[cfg(test)]
@@ -948,11 +940,20 @@ managed:
         let mtls = write_test_bundle(dir.path());
         let cfg = cfg_with_bundle(format!("{}/dp/heartbeat", server.uri()), mtls)
             .with_partial_compat_fetcher(Arc::new(|| {
-                vec![aisix_etcd::loader::PartialCompatEntry {
-                    kind: "api_keys".into(),
-                    field: "quota_profile".into(),
-                    count: 3,
-                }]
+                vec![
+                    PartialCompatEntry {
+                        kind: "api_keys".into(),
+                        field: "quota_profile".into(),
+                        count: 3,
+                        resource_ids: vec!["k-1".into(), "k-2".into(), "k-3".into()],
+                    },
+                    PartialCompatEntry {
+                        kind: "models".into(),
+                        field: "future_knob".into(),
+                        count: 2,
+                        resource_ids: Vec::new(),
+                    },
+                ]
             }));
         send(&plain_client(), &cfg, 7).await.unwrap();
 
@@ -961,7 +962,13 @@ managed:
         assert_eq!(
             body["partially_compatible_resources"],
             serde_json::json!([
-                {"kind": "api_keys", "field": "quota_profile", "count": 3}
+                {
+                    "kind": "api_keys",
+                    "field": "quota_profile",
+                    "count": 3,
+                    "resource_ids": ["k-1", "k-2", "k-3"],
+                },
+                {"kind": "models", "field": "future_knob", "count": 2},
             ]),
         );
     }
@@ -1326,9 +1333,7 @@ managed:
     #[tokio::test]
     async fn a_failed_heartbeat_logs_its_cause() {
         let dir = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/dp/heartbeat", listener.local_addr().unwrap());
-        drop(listener);
+        let url = "http://127.0.0.1:1/dp/heartbeat".to_string();
         let cfg = cfg_with_bundle(url, write_test_bundle(dir.path()));
         let (_keep, mut cancel) = watch::channel(false);
         // The first tick fires at once; `run` never returns on its own.

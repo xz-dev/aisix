@@ -104,10 +104,18 @@ use etcd_client::{Certificate, ConnectOptions, Identity, TlsOptions};
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// What `--version` reports: the build version, and in the FIPS build the
+/// FIPS module it runs on.
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| match aisix_gateway::tls_policy::fips_module() {
+        Some(module) => format!("{} ({module})", *aisix_core::BUILD_VERSION),
+        None => aisix_core::BUILD_VERSION.clone(),
+    });
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aisix",
-    version = aisix_core::BUILD_VERSION.as_str(),
+    version = VERSION.as_str(),
     about = "AISIX gateway",
     subcommand_negates_reqs = true
 )]
@@ -177,20 +185,19 @@ const CONTROL_RUNTIME_THREADS: usize = 2;
 /// every time.
 const LOG_FLUSH_DEADLINE: Duration = Duration::from_secs(5);
 
-fn main() -> anyhow::Result<()> {
-    // Install the process-level rustls CryptoProvider before anything
-    // else touches TLS. rustls 0.23 dropped implicit provider selection
-    // and panics at first use when both `aws-lc-rs` and `ring` features
-    // are reachable (or neither is) — which is the case here through
-    // transitive deps on reqwest + etcd-client + tokio-rustls.
-    //
-    // We pick aws-lc-rs because it's the upstream default as of
-    // rustls 0.23, FIPS-capable, and what every compiled-in crate
-    // already depends on transitively. Falls back to ring only if
-    // the process somehow has a provider installed already (idempotent).
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
+pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Every path installs the process-level rustls CryptoProvider before
+    // anything touches TLS. rustls 0.23 dropped implicit provider
+    // selection and panics at first use when both `aws-lc-rs` and `ring`
+    // features are reachable (or neither is) — which is the case here
+    // through transitive deps on reqwest + etcd-client + tokio-rustls.
+    // The subcommands take the library default; the gateway takes the one
+    // `upstream.tls` configures, once the config is read.
+    if cli.command.is_some() {
+        let _ = aisix_gateway::tls_policy::base_provider().install_default();
+    }
 
     // Subcommands run without loading the bootstrap config or booting
     // any listener.
@@ -225,6 +232,8 @@ fn main() -> anyhow::Result<()> {
     // the runtime serving proxy traffic at all.
     let cfg = Config::load_from_path(Some(&config_path))
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
+    aisix_gateway::tls_policy::install_process_default(&cfg)
+        .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
@@ -241,6 +250,13 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
     // `observability_exporters` entry (kind = otlp_http) resolved from the
     // live resource snapshot, not a boot-time pipeline.
     init_tracing(&cfg.observability).map_err(|e| anyhow::anyhow!("tracing init failed: {e}"))?;
+    if let Some(module) = aisix_gateway::tls_policy::fips_module() {
+        tracing::info!(
+            target: aisix_obs::FIPS_STATUS_TARGET,
+            module = %module,
+            "FIPS 140-3 mode is on: TLS and the gateway's own cryptography run on {module}"
+        );
+    }
 
     // Keys that name no setting, and setting values that do nothing. Warned
     // about only now, because the subscriber above is what makes a warning
@@ -980,6 +996,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 "connecting shared rate-limit backend"
             );
             aisix_redis::warn_on_credential_shadowing(redis_cfg);
+            aisix_redis::warn_on_unapplied_tls_settings(redis_cfg);
             // A Redis that is unreachable HERE does not stop the boot: the
             // listeners must bind whether or not the shared counters are
             // reachable, and the store degrades to per-replica counting
@@ -1099,6 +1116,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let exact_slot = aisix_redis::ConnSlot::empty();
     if let Some(redis_cfg) = cache_redis.as_ref() {
         aisix_redis::warn_on_credential_shadowing(redis_cfg.0);
+        aisix_redis::warn_on_unapplied_tls_settings(redis_cfg.0);
     }
     let redis_cache: Option<Arc<dyn Cache>> = cache_redis.as_ref().map(|_| {
         Arc::new(
@@ -1205,6 +1223,19 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let cache = Some(cache_backends);
 
     aisix_proxy::configure_estimate_pool(&cfg.proxy);
+    // Live guardrail index: resolves per-request chains from
+    // attachment scope + priority, rebuilt as part of each configuration
+    // apply that changes a guardrail or an attachment. Dashboard
+    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
+    // take effect within one watch tick. Empty attachment table →
+    // every resolved chain is empty (no-op). See
+    // `aisix_guardrails::LiveGuardrailIndex`.
+    //
+    // `bedrock_endpoint_url` is the deployment-wide override for
+    // kind=bedrock guardrails; empty string is normalized to
+    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
+    // doesn't accidentally redirect Bedrock calls into thin air.
+    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
     let mut proxy_state = ProxyState::with_components(
         snapshot_handle.clone(),
         hub.clone(),
@@ -1212,12 +1243,22 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         metrics.clone(),
         cache.clone(),
         &cfg.proxy,
+        |embedder| {
+            aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
+                snapshot_handle.clone(),
+                bedrock_endpoint_url,
+                Some(metrics.clone()),
+                embedder,
+                Some(config_status.clone()),
+            )
+        },
     );
     proxy_state.managed = cfg.managed.is_managed();
     // Wire the prometheus emit/drop counters into the sink (#408)
     // so a real DP scrape surfaces UsageEvent throughput without
     // needing cp-api or an OTLP receiver in the loop.
     proxy_state = proxy_state.with_usage_sink(usage_sink.with_metrics((*metrics).clone()));
+    proxy_state = proxy_state.with_id_signing_key(cfg.id_signing_key.clone());
     // With no dp-manager, per-user MCP tokens and semantic session pins stay in
     // this process and do not survive a restart.
     if let Some(h) = heartbeat_cfg.as_ref() {
@@ -1249,30 +1290,6 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let body_spool = aisix_proxy::spooled_json::BodySpool::from_config(&cfg.body_spool)
         .map_err(|e| anyhow::anyhow!("body_spool: {e}"))?;
     proxy_state = proxy_state.with_body_spool(body_spool);
-    // Live guardrail index: resolves per-request chains from
-    // attachment scope + priority, rebuilding lazily whenever the
-    // etcd watch supervisor stores a fresh snapshot. Dashboard
-    // mutations (`/guardrails` and `/guardrail_attachments` CRUD)
-    // take effect within one watch tick. Empty attachment table →
-    // every resolved chain is empty (no-op). See
-    // `aisix_guardrails::LiveGuardrailIndex`.
-    //
-    // `bedrock_endpoint_url` is the deployment-wide override for
-    // kind=bedrock guardrails; empty string is normalized to
-    // `None` so a `docker run -e AISIX_BEDROCK_ENDPOINT_URL=`
-    // doesn't accidentally redirect Bedrock calls into thin air.
-    let bedrock_endpoint_url = cfg.bedrock_endpoint_url.clone().filter(|s| !s.is_empty());
-    let guardrail_metrics_sink = proxy_state.metrics.clone();
-    let guardrail_embedder = proxy_state.guardrail_embedder();
-    proxy_state = proxy_state.with_guardrail_index(
-        aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
-            snapshot_handle.clone(),
-            bedrock_endpoint_url,
-            Some(guardrail_metrics_sink),
-            guardrail_embedder,
-            Some(config_status.clone()),
-        ),
-    );
     // Heartbeat worker — spawned after proxy_state exists so it can read
     // the exporter fan-out's delivery counters. Each tick reports:
     //   - rejected_resources: loader + runtime-build rejections (#115, #1084)
@@ -1355,6 +1372,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     );
 
     // Clone shared trackers before consuming proxy_state in build_router.
+    let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
@@ -1668,6 +1686,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Step 10: shutdown coordinator. Whichever of (signal, proxy, admin)
     // completes first triggers the rest.
+    let background_usage = livez_state.clone();
     let signal_task = tokio::spawn(wait_for_signal(
         cancel_tx.clone(),
         retire_tx,
@@ -1675,9 +1694,25 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         Duration::from_secs(cfg.shutdown.min_drain_secs),
     ));
 
-    telemetry::stop_after(proxy_serve, &usage_stop_tx)
+    // Work a request handed off to emit its usage later (a completed
+    // batch's attribution) still owes that event to both usage streams, so
+    // they close only once it has finished or its bound has passed. Under
+    // `proxy.thread_per_core` the workers already waited for it before
+    // their runtimes stopped, and this returns at once.
+    let serving = async move {
+        let served = proxy_serve.await;
+        background_usage.finish_background().await;
+        served
+    };
+    telemetry::stop_after(serving, &usage_stop_tx)
         .await
         .map_err(|e| anyhow::anyhow!("proxy serve error: {e}"))?;
+    // Same moment as the control-plane usage stream above, and for the same
+    // reason: a request served during the drain, or a Realtime session that
+    // closed in it, has only just handed its event to an exporter pipeline,
+    // and pipelines flush on an interval. Awaited with the other workers
+    // below, so its bound overlaps theirs rather than adding to them.
+    let exporters_drained = tokio::spawn(async move { exporter_fan_out.shutdown().await });
     if let Some(handle) = admin_serve_handle {
         match handle.await {
             Ok(Ok(())) => {}
@@ -1703,6 +1738,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     if let Some(task) = telemetry_task {
         let _ = task.await;
     }
+    let _ = exporters_drained.await;
     let _ = metrics_upkeep_task.await;
     let _ = background_check_task.await;
     tracing::info!("aisix shut down cleanly");
@@ -2291,8 +2327,8 @@ fn upstream_http_config(
     fn secs(v: u64) -> Option<Duration> {
         (v > 0).then(|| Duration::from_secs(v))
     }
-    let tls = aisix_gateway::TlsSettings::load("upstream.tls", &cfg.tls)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tls =
+        aisix_gateway::TlsSettings::load_upstream(&cfg.tls).map_err(|e| anyhow::anyhow!("{e}"))?;
     if !tls.verify {
         tracing::warn!(
             "upstream.tls.verify is false: upstream certificates are NOT checked, so any \
@@ -2522,7 +2558,7 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Rewind<I> {
 /// A TLS listener never reaches here — ALPN has already answered.
 async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
     mut stream: I,
-    first_bytes_timeout: Option<Duration>,
+    first_bytes_timeout: Duration,
 ) -> std::io::Result<(Downstream, Rewind<I>)> {
     use tokio::io::AsyncReadExt;
 
@@ -2540,21 +2576,18 @@ async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
         Ok::<(), std::io::Error>(())
     };
 
-    match first_bytes_timeout {
-        // The same window `downstream.idle_timeout_secs` gives a request
-        // head, applied here because this read happens BEFORE hyper has
-        // a connection to arm its own timer on. hyper's version read has
-        // no timer of its own, so without this a peer that connects and
-        // then says nothing holds its slot until the platform reclaims
-        // the socket (AISIX-Cloud#1126).
-        Some(d) => tokio::time::timeout(d, read).await.map_err(|_| {
+    // Bounded because this read happens BEFORE hyper has a connection to
+    // arm its own timer on, and hyper's version read has no timer of its
+    // own: without it a peer that connects and then says nothing holds its
+    // slot until the platform reclaims the socket (AISIX-Cloud#1126).
+    tokio::time::timeout(first_bytes_timeout, read)
+        .await
+        .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "downstream opened a connection and sent nothing",
             )
-        })??,
-        None => read.await?,
-    }
+        })??;
 
     let version = if head[..filled] == *PREFACE_HEAD {
         Downstream::Http2
@@ -2562,6 +2595,26 @@ async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
         Downstream::Http1
     };
     Ok((version, Rewind::new(head[..filled].to_vec(), stream)))
+}
+
+/// Wait up to `window` for the first bytes of a connection whose protocol
+/// is already known, and hand back a stream that still starts at them.
+async fn first_bytes<I: tokio::io::AsyncRead + Unpin>(
+    mut stream: I,
+    window: Duration,
+) -> std::io::Result<Rewind<I>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = [0u8; 1];
+    let n = tokio::time::timeout(window, stream.read(&mut head))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "downstream opened a connection and sent nothing",
+            )
+        })??;
+    Ok(Rewind::new(head[..n].to_vec(), stream))
 }
 
 /// A dual-stack (`[::]`) listener reports an IPv4 client as
@@ -2887,13 +2940,80 @@ async fn downstream_tls_acceptor(
         .map_err(|e| failed(e.to_string()))?
         .ok_or_else(|| failed("no private key in key_file".to_string()))?;
 
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| failed(e.to_string()))?;
+    let policy = aisix_gateway::tls_policy::TlsPolicy::for_listener(field, tls)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        policy.provider_arc(tls.post_quantum_key_exchange),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| failed(e.to_string()))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| failed(e.to_string()))?;
+    aisix_gateway::tls_policy::require_fips(field, config.fips())
+        .map_err(|e| anyhow::anyhow!(e))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
 }
+
+/// Canonical TLS protocol version string for access logging (`#1496`).
+fn tls_protocol_label(version: rustls::ProtocolVersion) -> &'static str {
+    match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        rustls::ProtocolVersion::TLSv1_1 => "TLSv1.1",
+        rustls::ProtocolVersion::TLSv1_0 => "TLSv1.0",
+        rustls::ProtocolVersion::SSLv3 => "SSLv3",
+        rustls::ProtocolVersion::SSLv2 => "SSLv2",
+        rustls::ProtocolVersion::DTLSv1_0 => "DTLSv1.0",
+        rustls::ProtocolVersion::DTLSv1_2 => "DTLSv1.2",
+        rustls::ProtocolVersion::DTLSv1_3 => "DTLSv1.3",
+        _ => "unknown",
+    }
+}
+
+/// Canonical IANA/rustls key-exchange group string for access logging (`#1496`).
+fn tls_group_label(group: rustls::NamedGroup) -> Option<&'static str> {
+    match group {
+        rustls::NamedGroup::X25519MLKEM768 => Some("X25519MLKEM768"),
+        rustls::NamedGroup::secp256r1MLKEM768 => Some("secp256r1MLKEM768"),
+        rustls::NamedGroup::MLKEM512 => Some("MLKEM512"),
+        rustls::NamedGroup::MLKEM768 => Some("MLKEM768"),
+        rustls::NamedGroup::MLKEM1024 => Some("MLKEM1024"),
+        rustls::NamedGroup::X25519 => Some("X25519"),
+        rustls::NamedGroup::X448 => Some("X448"),
+        rustls::NamedGroup::secp256r1 => Some("secp256r1"),
+        rustls::NamedGroup::secp384r1 => Some("secp384r1"),
+        rustls::NamedGroup::secp521r1 => Some("secp521r1"),
+        rustls::NamedGroup::FFDHE2048 => Some("FFDHE2048"),
+        rustls::NamedGroup::FFDHE3072 => Some("FFDHE3072"),
+        rustls::NamedGroup::FFDHE4096 => Some("FFDHE4096"),
+        rustls::NamedGroup::FFDHE6144 => Some("FFDHE6144"),
+        rustls::NamedGroup::FFDHE8192 => Some("FFDHE8192"),
+        _ => None,
+    }
+}
+
+/// Extract negotiated TLS protocol version and key-exchange group from an
+/// accepted downstream TLS connection.
+fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::DownstreamTlsInfo> {
+    let protocol = tls_protocol_label(conn.protocol_version()?);
+    let group = conn
+        .negotiated_key_exchange_group()
+        .and_then(|g| tls_group_label(g.name()));
+    Some(aisix_proxy::DownstreamTlsInfo { protocol, group })
+}
+
+/// How long a newly accepted connection may take to send its first bytes
+/// (the PROXY header, if any, and the start of its first request), or
+/// `downstream.idle_timeout_secs` when that is shorter. A connection that has not started
+/// a request holds a slot and nothing else; the bound is the common server
+/// default for a request head. Once a request has started, nothing here
+/// applies: an established connection stays the client's to close.
+const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a TLS listener waits for a client to complete its handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
@@ -2940,8 +3060,9 @@ async fn accept_loop(
     // held idle connections forever before AISIX-Cloud#1126.
     //
     // HTTP/2 has no equivalent knob in hyper; h2 connections are
-    // unaffected. `sniff_downstream_version` covers the one window that
-    // precedes either builder.
+    // unaffected. The first-bytes window (`sniff_downstream_version` on a
+    // plaintext listener, `first_bytes` after a TLS handshake) covers the
+    // one window that precedes either builder.
     let mut http1 = hyper::server::conn::http1::Builder::new();
     if let Some(d) = idle_timeout {
         http1
@@ -3041,12 +3162,18 @@ async fn accept_loop(
             // task: a client that stalls in any must not hold up the
             // accept loop.
             // One first-bytes window covers the PROXY header and the
-            // version sniff together, not one each.
-            let first_bytes_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+            // version sniff (or the ClientHello) together, not one each. On
+            // a TLS listener the handshake then has its own timeout, and the
+            // first request bytes after it a fresh window.
+            let first_bytes_window =
+                idle_timeout.map_or(FIRST_BYTES_TIMEOUT, |d| d.min(FIRST_BYTES_TIMEOUT));
+            let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
             let (peer, stream) = match proxy_protocol {
                 None => (peer, Rewind::new(Vec::new(), stream)),
                 Some(trusted) => {
-                    match read_proxy_header(stream, peer, &trusted, idle_timeout, label).await {
+                    match read_proxy_header(stream, peer, &trusted, Some(first_bytes_window), label)
+                        .await
+                    {
                         Some((peer, stream)) => (canonical_peer(peer), stream),
                         None => return,
                     }
@@ -3065,27 +3192,69 @@ async fn accept_loop(
                 Err(never) => match never {},
             };
             match tls {
-                Some(tls) => match tls.accept(stream).await {
-                    Ok(stream) => {
-                        let version = match stream.get_ref().1.alpn_protocol() {
-                            Some(proto) if proto == b"h2" => Downstream::Http2,
-                            _ => Downstream::Http1,
+                Some(tls) => {
+                    // The ClientHello is the connection's first bytes, so it
+                    // owes them within the same window as a plaintext one;
+                    // the handshake that follows has its own timeout.
+                    let stream = match first_bytes(
+                        stream,
+                        first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await
+                    {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            tracing::debug!(label, error = %e, "reading the TLS handshake failed");
+                            return;
+                        }
+                    };
+                    let stream =
+                        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await
+                        {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(e)) => {
+                                tracing::debug!(label, error = %e, "TLS handshake failed");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(label, "TLS handshake timed out");
+                                return;
+                            }
                         };
-                        serve_connection(stream, version, service, &http1, &http2, shutdown, label)
+                    let conn = stream.get_ref().1;
+                    let version = match conn.alpn_protocol() {
+                        Some(proto) if proto == b"h2" => Downstream::Http2,
+                        _ => Downstream::Http1,
+                    };
+                    let tls_info = downstream_tls_info(conn);
+                    // ALPN has settled the version. A client that completes
+                    // the handshake and then says nothing gets a fresh
+                    // first-bytes window for its first request, which hyper's
+                    // own timer does not cover while `idle_timeout` is unset
+                    // (and h2 never does).
+                    match first_bytes(stream, first_bytes_window).await {
+                        Ok(stream) => {
+                            serve_connection(
+                                stream, version, service, tls_info, &http1, &http2, shutdown, label,
+                            )
                             .await;
+                        }
+                        Err(e) => {
+                            tracing::debug!(label, error = %e, "reading the first request failed")
+                        }
                     }
-                    Err(e) => tracing::debug!(label, error = %e, "TLS handshake failed"),
-                },
+                }
                 None => match sniff_downstream_version(
                     stream,
-                    first_bytes_deadline
-                        .map(|at| at.saturating_duration_since(tokio::time::Instant::now())),
+                    first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
                 )
                 .await
                 {
                     Ok((version, stream)) => {
-                        serve_connection(stream, version, service, &http1, &http2, shutdown, label)
-                            .await;
+                        serve_connection(
+                            stream, version, service, None, &http1, &http2, shutdown, label,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         tracing::debug!(label, error = %e, "reading the request preface failed")
@@ -3104,8 +3273,7 @@ async fn accept_loop(
     // what is left here is idle pooled connections, which end as soon as
     // `serve_connection` hands them the cancel signal, and connections that
     // have not sent a request yet, which are served first and so are held
-    // for up to `downstream.idle_timeout_secs` (unbounded when it is 0; a
-    // TLS handshake that stalls is not bounded by it either).
+    // until their first-bytes window (or TLS handshake timeout) runs out.
     drop(alive);
     let _ = all_connections_ended.recv().await;
     // A connection that upgraded ends its task at the 101, but its session
@@ -3147,10 +3315,12 @@ async fn accept_loop(
 ///   that same instant loses the request. AISIX-Cloud#1394 ruled that
 ///   out: a long connection is the client's to close, and the server's
 ///   job is only to say so.
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection<I, S>(
     io: I,
     version: Downstream,
     service: S,
+    tls_info: Option<aisix_proxy::DownstreamTlsInfo>,
     http1: &hyper::server::conn::http1::Builder,
     http2: &hyper::server::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
     mut shutdown: ShutdownWatch,
@@ -3168,6 +3338,13 @@ async fn serve_connection<I, S>(
 {
     let io = hyper_util::rt::TokioIo::new(io);
     let service = hyper_util::service::TowerToHyperService::new(service);
+    let service =
+        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+            if let Some(info) = tls_info {
+                req.extensions_mut().insert(info);
+            }
+            hyper::service::Service::call(&service, req)
+        });
 
     let served = match version {
         Downstream::Http1 => {
@@ -3180,9 +3357,10 @@ async fn serve_connection<I, S>(
             // owed an answer like any other (AISIX-Cloud#1394), so a
             // connection is retired only between requests, once it has
             // answered one: the request that arrives is served with
-            // `Connection: close`, and a connection that never sends one
-            // is bounded by `downstream.idle_timeout_secs` exactly as the
-            // version sniff bounds a plaintext one. A pooled connection
+            // `Connection: close`. A connection that sends nothing never
+            // gets here — the first-bytes window closes it in the accept
+            // loop — and one whose request head stalls is bounded by
+            // `downstream.idle_timeout_secs`. A pooled connection
             // idle when the drain ends is retired then, as before.
             //
             // Waiting for the answer is also what keeps an upgrade intact:
@@ -3482,6 +3660,12 @@ fn run_tpc_worker(
         // reported rather than parked.
         if served.is_ok() && *shutdown.cancel.borrow() {
             all_served.wait().await;
+            // A task a request spawned to emit its usage later runs on this
+            // runtime; it would die with it. Every worker waits for all of
+            // them, for the same shared-connection reason as above.
+            if let Some(drain) = &drain {
+                drain.finish_background().await;
+            }
         }
         served
     })
@@ -4558,7 +4742,7 @@ managed:
         client.write_all(PREFACE).await.expect("write preface");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, None)
+        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http2);
@@ -4659,7 +4843,7 @@ managed:
         client.write_all(HEAD).await.expect("write head");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, None)
+        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http1);
@@ -4681,7 +4865,7 @@ managed:
         let (accepted, _peer) = listener.accept().await.expect("accept");
         drop(client);
 
-        let (version, _stream) = sniff_downstream_version(accepted, None)
+        let (version, _stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
             .await
             .expect("sniff");
         assert_eq!(version, Downstream::Http1);
@@ -4700,7 +4884,7 @@ managed:
         let _client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let err = match sniff_downstream_version(accepted, Some(Duration::from_millis(50))).await {
+        let err = match sniff_downstream_version(accepted, Duration::from_millis(50)).await {
             Ok(_) => panic!("a silent peer must not be waited on forever"),
             Err(e) => e,
         };
@@ -5178,5 +5362,335 @@ managed:
 
         cancel.send(true).expect("cancel");
         let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    }
+
+    /// Real end-to-end inbound TLS 1.3 handshake + access-log verification
+    /// (`api7/aisix#1495` + `#1496`):
+    /// 1. Default `proxy.tls` (`post_quantum_key_exchange = true`) + PQ client
+    ///    -> negotiates `X25519MLKEM768` and emits `tls_protocol=TLSv1.3` +
+    ///    `tls_group=X25519MLKEM768` in the `"proxy request completed"` line.
+    /// 2. Default `proxy.tls` + classical-only client -> negotiates `X25519`
+    ///    and logs `tls_group=X25519`.
+    /// 3. `proxy.tls.post_quantum_key_exchange = false` + PQ-capable client ->
+    ///    negotiates `X25519` and logs `tls_group=X25519`.
+    /// 4. Plaintext HTTP listener -> omits `tls_protocol` and `tls_group`.
+    #[test]
+    fn inbound_tls_pqc_toggle_and_access_log_tls_group() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing_subscriber::fmt::MakeWriter;
+        use tracing_subscriber::{fmt, EnvFilter};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl BufWriter {
+            fn take(&self) -> String {
+                let mut guard = self.0.lock().unwrap();
+                let s = String::from_utf8_lossy(&guard).into_owned();
+                guard.clear();
+                s
+            }
+        }
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for BufWriter {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Generate a real CA + localhost server cert on disk for `downstream_tls_acceptor`.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let leaf_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_kp).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("server.pem");
+        let key_path = dir.path().join("server.key");
+        std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
+        std::fs::write(&key_path, leaf_kp.serialize_pem()).unwrap();
+
+        let mut ca_roots = rustls::RootCertStore::empty();
+        let certs = rustls_pemfile::certs(&mut ca_cert.pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        ca_roots.add_parsable_certificates(certs);
+
+        let pq_client_cfg = {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(ca_roots.clone())
+            .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+        let classical_client_cfg = {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(
+                aisix_gateway::upstream_tls::classical_crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(ca_roots)
+            .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+
+        let writer = BufWriter::default();
+        let subscriber = fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .with_env_filter(EnvFilter::new("info"))
+            .finish();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let make_proxy_router = || {
+                    let proxy_cfg = aisix_core::ProxyConfig {
+                        addr: "127.0.0.1:0".into(),
+                        request_body_limit_bytes: 0,
+                        tls: None,
+                        listeners: Vec::new(),
+                        real_ip: Default::default(),
+                        request_id: Default::default(),
+                        thread_per_core: None,
+                        workers: None,
+                        url_rewrites: Vec::new(),
+                        expose_debug_headers: false,
+                    };
+                    let state = aisix_proxy::ProxyState::new(
+                        aisix_core::SnapshotHandle::new(aisix_core::AisixSnapshot::default()),
+                        Arc::new(aisix_gateway::Hub::new()),
+                        &proxy_cfg,
+                    );
+                    aisix_proxy::build_router(state)
+                };
+
+                async fn send_https_request(
+                    addr: std::net::SocketAddr,
+                    client_cfg: Arc<rustls::ClientConfig>,
+                ) -> Option<rustls::NamedGroup> {
+                    let connector = tokio_rustls::TlsConnector::from(client_cfg);
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    let mut tls = connector.connect(name, tcp).await.unwrap();
+                    let group = tls
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(|g| g.name());
+                    // Unauthenticated request to /v1/chat/completions triggers an
+                    // auth-denial access log line through the real proxy stack.
+                    tls.write_all(
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                    let mut resp = Vec::new();
+                    let _ = tls.read_to_end(&mut resp).await;
+                    assert!(
+                        String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 401"),
+                        "expected 401 from proxy auth, got: {}",
+                        String::from_utf8_lossy(&resp)
+                    );
+                    group
+                }
+
+                // Wait briefly for the server-side connection task to drop its
+                // response body and flush the access-log line. Accumulate chunks
+                // so earlier non-matching log lines never cause a later line to
+                // be discarded, and give slow CI runners a generous 5s deadline.
+                async fn wait_for_access_log(writer: &BufWriter) -> String {
+                    let mut acc = String::new();
+                    for _ in 0..500 {
+                        acc.push_str(&writer.take());
+                        if acc.contains("proxy request completed") {
+                            return acc;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    panic!("timed out waiting for access log line; saw: {acc}");
+                }
+
+                fn assert_log_field(log: &str, key: &str, val: &str) {
+                    let bare = format!("{key}={val}");
+                    let quoted = format!("{key}=\"{val}\"");
+                    assert!(
+                        log.split_whitespace()
+                            .any(|token| token == bare || token == quoted),
+                        "expected exact field {key}={val} in log: {log}"
+                    );
+                }
+
+                // Case 1 & 2: Default proxy.tls (`post_quantum_key_exchange = true`)
+                {
+                    let tls_cfg = aisix_core::TlsConfig {
+                        cert_file: cert_path.to_string_lossy().into_owned(),
+                        key_file: key_path.to_string_lossy().into_owned(),
+                        post_quantum_key_exchange: true,
+                        min_version: None,
+                        key_exchange_groups: None,
+                    };
+                    let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        Some(acceptor),
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-tls-pq",
+                        None,
+                        None,
+                    ));
+
+                    // 1a. PQ client -> X25519MLKEM768
+                    let _ = writer.take();
+                    let group = send_https_request(addr, pq_client_cfg.clone()).await;
+                    assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+                    let log = wait_for_access_log(&writer).await;
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519MLKEM768");
+
+                    // 1b. Classical-only client -> X25519
+                    let group = send_https_request(addr, classical_client_cfg.clone()).await;
+                    assert_eq!(group, Some(rustls::NamedGroup::X25519));
+                    let log = wait_for_access_log(&writer).await;
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519");
+
+                    cancel.send(true).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
+                }
+
+                // Case 3: proxy.tls.post_quantum_key_exchange = false + PQ-capable client
+                {
+                    let tls_cfg = aisix_core::TlsConfig {
+                        cert_file: cert_path.to_string_lossy().into_owned(),
+                        key_file: key_path.to_string_lossy().into_owned(),
+                        post_quantum_key_exchange: false,
+                        min_version: None,
+                        key_exchange_groups: None,
+                    };
+                    let acceptor = downstream_tls_acceptor(&tls_cfg, "proxy.tls").await.unwrap();
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        Some(acceptor),
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-tls-classical",
+                        None,
+                        None,
+                    ));
+
+                    let _ = writer.take();
+                    let group = send_https_request(addr, pq_client_cfg.clone()).await;
+                    assert_eq!(
+                        group,
+                        Some(rustls::NamedGroup::X25519),
+                        "server with post_quantum_key_exchange=false must negotiate classical X25519"
+                    );
+                    let log = wait_for_access_log(&writer).await;
+                    assert_log_field(&log, "tls_protocol", "TLSv1.3");
+                    assert_log_field(&log, "tls_group", "X25519");
+                    assert!(!log.contains("X25519MLKEM768"), "{log}");
+
+                    cancel.send(true).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
+                }
+
+                // Case 4: Plaintext HTTP listener omits tls_protocol and tls_group
+                {
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (_retire, retire_rx) = watch::channel(false);
+                    let (cancel, cancel_rx) = watch::channel(false);
+                    let serving = tokio::spawn(accept_loop(
+                        listener,
+                        make_proxy_router(),
+                        None,
+                        None,
+                        ShutdownWatch {
+                            retire: retire_rx,
+                            cancel: cancel_rx,
+                        },
+                        "test-http",
+                        None,
+                        None,
+                    ));
+
+                    let _ = writer.take();
+                    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    tcp.write_all(
+                        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                    let mut resp = Vec::new();
+                    let _ = tcp.read_to_end(&mut resp).await;
+                    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 401"));
+                    let log = wait_for_access_log(&writer).await;
+                    assert!(!log.contains("tls_protocol"), "{log}");
+                    assert!(!log.contains("tls_group"), "{log}");
+
+                    cancel.send(true).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), serving)
+                        .await
+                        .expect("listener shutdown timed out")
+                        .expect("listener task panicked")
+                        .expect("listener exited with error");
+                }
+            });
+        });
     }
 }

@@ -273,9 +273,8 @@ pub struct ProxyStateInner {
     /// logical embedding batch contains only the prompt.
     pub semantic_cache: Arc<crate::semantic::SemanticVectorCache>,
     /// Per-request guardrail index. Resolves the applicable chain from
-    /// attachment scope + priority on each request. Rebuilds lazily
-    /// when the snapshot version changes. Default is an empty index
-    /// (no-op); the server bootstrap wires a live handle at startup.
+    /// attachment scope + priority on each request. Rebuilt by the
+    /// configuration apply that changes a guardrail or an attachment.
     pub guardrail_index: Arc<LiveGuardrailIndex>,
     /// Prices by `pricing_key`, derived from the two pricing tables and
     /// rebuilt only when one of them changes. Every reader of a model's
@@ -330,7 +329,7 @@ pub struct ProxyStateInner {
     /// Boot-compiled `proxy.url_rewrites` rules, applied in order to every
     /// request before routing (first match wins). Empty = layer no-ops.
     pub url_rewrites: Arc<[crate::rewrite::CompiledRewrite]>,
-    /// `proxy.expose_debug_headers`: whether chat completions carry the
+    /// `proxy.expose_debug_headers`: whether the chat-family routes carry the
     /// `x-aisix-call-id` / `-served-by` / `-route` / `-cache*` headers.
     pub expose_debug_headers: bool,
     /// Optional config-freshness probe for `GET /readyz`: returns the time
@@ -348,6 +347,10 @@ pub struct ProxyStateInner {
     /// by `(env_id, request_id)` — but only while the original row is still
     /// within usage retention, which is why an entry here must not expire.
     pub billed_batches: Arc<dashmap::DashSet<String>>,
+    /// The startup `id_signing_key`, the fallback signing secret of the
+    /// jobs surface when the snapshot carries no `id_signing_key` row
+    /// (`job_ids::IdSigner::resolve`).
+    pub id_signing_key: Option<aisix_core::models::HmacSecret>,
     /// Boot-compiled User-Agent → `client_type` classifier: operator
     /// rules from `observability.metrics.client_type_rules` first, then
     /// the built-in allowlist (AISIX-Cloud#1045). Default = built-ins
@@ -427,12 +430,6 @@ impl ProxyState {
         }
         chain
     }
-
-    /// This state's embedding dispatcher, for callers that rebuild the
-    /// guardrail index and must not drop the embedder while doing so.
-    pub fn guardrail_embedder(&self) -> aisix_guardrails::GuardrailEmbedderSlot {
-        guardrail_embedder_slot(&self.hub, &self.snapshot, &self.semantic_cache)
-    }
 }
 
 impl ProxyState {
@@ -497,6 +494,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -557,6 +555,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -567,6 +566,10 @@ impl ProxyState {
     /// Full constructor used by the server bootstrap — lets the same
     /// Metrics handle be shared with the admin `/metrics` endpoint and
     /// lets the caller supply the configured cache backends.
+    ///
+    /// `guardrail_index` builds the live index around this state's embedding
+    /// dispatcher. Taken here rather than swapped in afterwards, because
+    /// creating an index builds every guardrail of the configuration.
     pub fn with_components(
         snapshot: SnapshotHandle<AisixSnapshot>,
         hub: Arc<Hub>,
@@ -574,16 +577,13 @@ impl ProxyState {
         metrics: Arc<Metrics>,
         cache: Option<CacheBackends>,
         cfg: &ProxyConfig,
+        guardrail_index: impl FnOnce(aisix_guardrails::GuardrailEmbedderSlot) -> Arc<LiveGuardrailIndex>,
     ) -> Self {
         let semantic_cache = Arc::new(crate::semantic::SemanticVectorCache::default());
         let shared_store: Arc<dyn aisix_mcp::SharedStore> =
             Arc::new(aisix_mcp::MemoryStore::default());
-        let guardrail_index = LiveGuardrailIndex::new_with_sink(
-            snapshot.clone(),
-            None,
-            Some(metrics.clone()),
-            guardrail_embedder_slot(&hub, &snapshot, &semantic_cache),
-        );
+        let guardrail_index =
+            guardrail_index(guardrail_embedder_slot(&hub, &snapshot, &semantic_cache));
         // The bootstrap constructor is the one place the tracker gets a
         // metrics sink + snapshot handle, so cooldown transitions emit
         // `aisix_deployment_*`. Clone both before they are moved into the
@@ -631,6 +631,7 @@ impl ProxyState {
             url_rewrites: crate::rewrite::compile(&cfg.url_rewrites),
             expose_debug_headers: cfg.expose_debug_headers,
             billed_batches: Arc::new(dashmap::DashSet::new()),
+            id_signing_key: None,
             client_classifier: Arc::new(ClientTypeClassifier::builtin()),
             default_retries: aisix_core::config::DEFAULT_UPSTREAM_RETRIES,
             default_timeouts: crate::routing::TimeoutDefaults::default(),
@@ -651,8 +652,7 @@ impl ProxyState {
         self
     }
 
-    /// Replace the guardrail index. Used by the server bootstrap to
-    /// wire a live snapshot-backed index; tests can substitute a
+    /// Replace the guardrail index, for tests that substitute a
     /// deterministic one via `LiveGuardrailIndex::new(stub_handle, None)`.
     pub fn with_guardrail_index(mut self, index: Arc<LiveGuardrailIndex>) -> Self {
         Arc::make_mut(&mut self.inner).guardrail_index = index;
@@ -701,6 +701,12 @@ impl ProxyState {
         let inner = Arc::make_mut(&mut self.inner);
         inner.mcp_oauth = Arc::new(aisix_mcp::UserOAuthManager::new(Arc::clone(&store)));
         inner.session_pins = Arc::new(crate::session_affinity::SessionPins::new(store));
+        self
+    }
+
+    /// Apply the startup `id_signing_key`.
+    pub fn with_id_signing_key(mut self, secret: Option<aisix_core::models::HmacSecret>) -> Self {
+        Arc::make_mut(&mut self.inner).id_signing_key = secret;
         self
     }
 

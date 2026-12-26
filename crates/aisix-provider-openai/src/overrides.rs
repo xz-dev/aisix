@@ -3,8 +3,8 @@
 //! Skeleton for [api7/AISIX-Cloud#302](https://github.com/api7/AISIX-Cloud/issues/302)
 //! Phase A. The issue's §5 RuntimeConfig adds a `request` block
 //! (`param_renames` / `param_constraints` / `default_headers` /
-//! `default_body_fields`) and a `response` block (`stream_done_marker` /
-//! `content_list_to_string` / `error_envelope` / `reasoning_field`) so
+//! `default_body_fields`) and a `response` block (`content_list_to_string` /
+//! `reasoning_field`) so
 //! cp-api can capture per-provider quirks without forking a Bridge.
 //!
 //! This module ships the primitive transforms. **Nothing in
@@ -15,12 +15,10 @@
 //! then the public API is exercised by unit tests against
 //! `serde_json::Value` / `http::HeaderMap` inputs.
 //!
-//! The closed schema types ([`ParamConstraints`], [`StreamDoneMarker`])
-//! live in `aisix-core` so cp-api can write them straight into etcd
-//! payloads; this module re-uses those types for its apply-function
-//! signatures so cp-api and the DP agree on a single wire shape.
-//! [`StreamDoneOutcome`] is purely a runtime evaluation result and
-//! stays here — it never serializes.
+//! The closed schema type [`aisix_core::ParamConstraints`] lives in `aisix-core` so
+//! cp-api can write it straight into etcd payloads; this module re-uses
+//! it for its apply-function signatures so cp-api and the DP agree on a
+//! single wire shape.
 //!
 //! Reference implementations consulted:
 //! - Established OpenAI-compatible gateways' content-block flattening
@@ -28,152 +26,13 @@
 //!   string-content config flag they expose.
 //! - DeepSeek reasoning shape (`delta.reasoning_content`) —
 //!   <https://api-docs.deepseek.com/guides/reasoning_model>
-//! - OpenAI SSE `data: [DONE]` terminator —
-//!   <https://platform.openai.com/docs/api-reference/chat/streaming>
 
-use std::collections::HashMap;
+use serde_json::Value;
 
-use aisix_core::{ParamConstraints, StreamDoneMarker};
-use serde_json::{Map, Value};
-
-/// Outcome of evaluating an SSE stream against a
-/// [`StreamDoneMarker`] policy. Runtime-only — never serialized to
-/// etcd, so it stays in the provider crate rather than `aisix-core`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamDoneOutcome {
-    /// Stream complied with the policy.
-    Ok,
-    /// Required terminator was missing.
-    MissingDoneMarker,
-    /// Terminator was forbidden but observed.
-    UnexpectedDoneMarker,
-}
-
-/// Apply `request.param_renames` to a JSON request body.
-///
-/// Rewrites every present top-level key whose name matches a key in
-/// `renames` to the renames-map's value. Absent source keys are
-/// no-ops.
-///
-/// **Collision semantics: source wins.** When both source and target
-/// are present in the body, the source value overwrites the target.
-/// Matches the established source-wins convention used by widely-deployed
-/// OpenAI-compatible gateways — for the canonical
-/// `max_completion_tokens → max_tokens` case the newer (source) value
-/// is what the caller intended; an accidentally-leftover deprecated
-/// `max_tokens` value should not shadow it.
-///
-/// Non-object bodies are no-ops by construction; the function does
-/// not panic on `null` / array / scalar inputs.
-pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) {
-    apply_param_renames_tracking(body, renames, None);
-}
-
-/// Track the original value of a field through renames and collisions.
-pub fn apply_param_renames_tracking<'a>(
-    body: &mut Value,
-    renames: &'a HashMap<String, String>,
-    field: Option<&'a str>,
-) -> Option<&'a str> {
-    let obj = body.as_object_mut()?;
-    let mut field = field.filter(|key| obj.contains_key(*key));
-    for (from, to) in renames {
-        if from == to {
-            continue;
-        }
-        let Some(value) = obj.remove(from) else {
-            continue;
-        };
-        if field == Some(from.as_str()) {
-            field = Some(to);
-        } else if field == Some(to.as_str()) {
-            field = None;
-        }
-        // Source wins: overwrite any pre-existing target value.
-        obj.insert(to.clone(), value);
-    }
-    field
-}
-
-/// Apply `request.param_constraints` to a JSON request body.
-///
-/// Phase A handles `temperature` only — other parameter clamps are
-/// added when a real upstream needs them. If the body has no
-/// `temperature` field, or its value is not a number, the function
-/// is a no-op (the upstream itself will surface invalid types).
-pub fn apply_param_constraints(body: &mut Value, constraints: &ParamConstraints) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    let Some(temp) = obj.get_mut("temperature") else {
-        return;
-    };
-    let Some(current) = temp.as_f64() else {
-        return;
-    };
-    apply_temperature_constraint(temp, current, constraints);
-}
-
-/// Clamp a temperature already decoded from the incoming wire. Leave its
-/// original JSON representation intact when it lies within the configured range.
-pub fn apply_temperature_constraint(
-    temp: &mut Value,
-    current: f64,
-    constraints: &ParamConstraints,
-) {
-    let mut next = current;
-    if let Some(max) = constraints.temperature_max {
-        if next > max {
-            next = max;
-        }
-    }
-    if let Some(min) = constraints.temperature_min {
-        if next < min {
-            next = min;
-        }
-    }
-    if next != current {
-        // serde_json::Number::from_f64 returns None for NaN/Inf —
-        // those aren't valid JSON anyway, so leaving the field
-        // unchanged on the conversion failure is correct.
-        if let Some(num) = serde_json::Number::from_f64(next) {
-            *temp = Value::Number(num);
-        }
-    }
-}
-
-/// Apply `request.default_body_fields` to a JSON request body.
-///
-/// Adds each entry of `defaults` to the body when the key is absent.
-/// Existing keys are left untouched (caller wins). Non-object bodies
-/// are a no-op.
-pub fn apply_default_body_fields(body: &mut Value, defaults: &Map<String, Value>) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    for (key, value) in defaults {
-        obj.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-}
-
-/// Evaluate an SSE stream's terminator against a policy.
-///
-/// `done_marker_seen` reports whether the stream actually emitted
-/// `data: [DONE]`. Returns the resulting [`StreamDoneOutcome`] so
-/// the caller decides whether to emit a synthesized terminator,
-/// surface a wire-shape error, or accept silently.
-pub fn apply_stream_done_marker_policy(
-    policy: StreamDoneMarker,
-    done_marker_seen: bool,
-) -> StreamDoneOutcome {
-    match (policy, done_marker_seen) {
-        (StreamDoneMarker::Required, true) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::Required, false) => StreamDoneOutcome::MissingDoneMarker,
-        (StreamDoneMarker::Optional, _) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::None, false) => StreamDoneOutcome::Ok,
-        (StreamDoneMarker::None, true) => StreamDoneOutcome::UnexpectedDoneMarker,
-    }
-}
+pub use aisix_gateway::body_overrides::{
+    apply_default_body_fields, apply_drop_params, apply_param_constraints, apply_param_renames,
+    apply_param_renames_tracking, apply_request_body_overrides, apply_temperature_constraint,
+};
 
 /// Apply `response.content_list_to_string` to a chat-completions
 /// request body.
@@ -311,7 +170,47 @@ pub fn extract_reasoning_field(chunk: &mut Value, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use aisix_core::ParamConstraints;
+    use serde_json::{json, Map};
+    use std::collections::HashMap;
+
+    // --- apply_drop_params ----------------------------------------
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn drop_params_removes_a_nested_key_and_keeps_its_parent() {
+        let mut body = json!({
+            "output_config": { "effort": "medium", "format": { "type": "json_schema" } },
+            "top_k": 5,
+            "max_tokens": 10
+        });
+        apply_drop_params(&mut body, &paths(&["output_config.effort", "top_k"]));
+        assert_eq!(
+            body,
+            json!({ "output_config": { "format": { "type": "json_schema" } }, "max_tokens": 10 })
+        );
+    }
+
+    #[test]
+    fn drop_params_leaves_an_emptied_parent_in_place() {
+        let mut body = json!({ "output_config": { "effort": "medium" } });
+        apply_drop_params(&mut body, &paths(&["output_config.effort"]));
+        assert_eq!(body, json!({ "output_config": {} }));
+    }
+
+    #[test]
+    fn drop_params_ignores_paths_the_body_does_not_contain() {
+        let original = json!({ "a": { "b": 1 }, "list": [{ "c": 1 }], "s": "x" });
+        let mut body = original.clone();
+        apply_drop_params(
+            &mut body,
+            &paths(&["missing", "a.missing", "a.b.c", "list.c", "s.x"]),
+        );
+        assert_eq!(body, original);
+    }
 
     // --- apply_param_renames --------------------------------------
 
@@ -517,52 +416,6 @@ mod tests {
             serde_json::from_value(json!({ "safe_prompt": true })).unwrap();
         apply_default_body_fields(&mut body, &defaults);
         assert_eq!(body, json!([1, 2, 3]));
-    }
-
-    // --- apply_stream_done_marker_policy --------------------------
-
-    #[test]
-    fn done_required_and_seen_is_ok() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Required, true),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_required_and_missing_is_error() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Required, false),
-            StreamDoneOutcome::MissingDoneMarker
-        );
-    }
-
-    #[test]
-    fn done_optional_accepts_either() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Optional, true),
-            StreamDoneOutcome::Ok
-        );
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::Optional, false),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_none_accepts_absence() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::None, false),
-            StreamDoneOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn done_none_flags_unexpected_marker() {
-        assert_eq!(
-            apply_stream_done_marker_policy(StreamDoneMarker::None, true),
-            StreamDoneOutcome::UnexpectedDoneMarker
-        );
     }
 
     // --- apply_content_list_to_string -----------------------------

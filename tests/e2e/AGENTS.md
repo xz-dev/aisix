@@ -18,13 +18,24 @@ the whole seed set is in the snapshot.
 Two things the gate must not be:
 
 - **A request that exercises the behavior under test.** The gate would then
-  fail by exhausting its 30s timeout instead of by an assertion, hiding what
+  fail by exhausting its timeout instead of by an assertion, hiding what
   actually broke.
 - **Wrapped in a catch-all that swallows every error.** A `401` before the key
   propagates is the normal transient state, but an upstream, transport, or
   invalid-response failure must surface as itself rather than as a timeout.
   Prefer a gate that cannot throw (`ProxyClient.listModels`) over a `try/catch`
   around an SDK call.
+
+## `/status/config` lags the snapshot requests are served from
+
+The supervisor publishes a batch's snapshot before it records that batch in
+`/status/config`, so a request that sees a new row says nothing about the
+status counts. Read `applied.resource_counts` through
+`waitStatusConfigSynced(app.metricsUrl, ...seeds)` (`harness/seed.ts`), passing
+a `SeedClient` for every prefix written to: it returns counts that include
+every write made under those prefixes before the call. Polling a count until
+it reaches an expected value is fine; a baseline read once and later compared
+against is the race.
 
 ## A log line is never readable when the request that produced it returns
 
@@ -49,19 +60,26 @@ barrier that provably follows the last line it is counting, not a wait for
 the first. The barrier is a later request's own access-log line: whatever
 that request's predecessors wrote is ahead of it in the queue.
 
+## A test that waits for an exported event belongs in `test.concurrent`
+
+The gateway's exporters flush on an interval, so a test that reads its usage
+event back waits most of a second for it, and a file with hundreds of them
+runs for minutes one at a time. Give each test its own model, key or request
+id to find its event by, and mark it concurrent; a test that asserts over
+everything a mock received has to stay sequential.
+
 ## etcd is per-fork, and on CI it must be there
 
 CI runs one etcd cluster per vitest fork and hands each fork its own
 (`AISIX_E2E_ETCD_ENDPOINTS`, mapped by `VITEST_POOL_ID`). Two
-consequences a spec author cannot see from the 200-odd call sites they
-would otherwise copy:
+consequences a spec author cannot see from the call sites they would
+otherwise copy:
 
-- **`etcdEndpoint()` is the only permitted way to name an etcd.** Reading
-  `AISIX_E2E_ETCD` / `AISIX_E2E_ETCD_ENDPOINTS`, or writing a
-  `127.0.0.1:2379` literal, pins ONE fork's cluster while the gateway
-  the spec just spawned talks to its own — surfacing as a
-  `waitConfigPropagation` timeout that reads like a product bug.
-  `harness/etcd-endpoint.test.ts` fails the build on it.
+- `etcdEndpoint()` is the only permitted way to name an etcd; any other
+  pins one fork's cluster while the spawned gateway talks to its own.
+  `harness/etcd-endpoint.test.ts` fails the build on reading
+  `AISIX_E2E_ETCD*` or writing a loopback literal on a port CI publishes
+  its etcd clusters on; any other port passes it.
 
 - **`ping()` throws on CI**, so the familiar
   `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape
@@ -69,4 +87,4 @@ would otherwise copy:
   it. The skip exists for a developer with no etcd running. On CI a
   skipped file contributes no assertions while the leg still reports
   green, and with a cluster per fork one dead endpoint would take out
-  only the quarter of the suite bound to it — quietly.
+  only the share of the suite bound to it — quietly.

@@ -33,11 +33,27 @@ jobs:
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
         run: scripts/is-latest-release-test.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
         with:
-          components: rustfmt, clippy
+          node-version: 22
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11
+      - name: e2e install
+        working-directory: tests/e2e
+        run: pnpm install --frozen-lockfile
+      # vitest strips types without checking them, so a type error in a
+      # case (e.g. a `test.each` callback expecting a context vitest never
+      # passes) would otherwise only surface when that branch runs. Checked
+      # once here rather than in every e2e shard.
+      - name: e2e typecheck
+        working-directory: tests/e2e
+        run: pnpm exec tsc --noEmit
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -56,7 +72,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          tool: cargo-deny
       - name: cargo deny check advisories
         run: cargo deny --locked check -W unmaintained -W unsound -W notice advisories
 
@@ -65,9 +83,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      # Restores the cache openapi-generate saves; see there.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: false
       - name: regenerate schemas
         run: |
           # The dump only ever writes, so a file it STOPPED emitting (a
@@ -95,9 +117,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      # One cache for the plain dev builds of the workspace's tools: this
+      # job, schema-drift, mcp-conformance and docker-image.yml's OpenAPI
+      # publish build overlapping dependency sets, and the admin binary
+      # here is the largest of them, so it is the one saved. The key is
+      # this job's own default one, which the caches already on main use.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: generate Admin API OpenAPI
         run: |
           cargo run -p aisix-admin --bin dump-openapi > /tmp/admin-api.openapi.json
@@ -162,8 +192,8 @@ jobs:
       # (shared cluster-level counters, #798). Same skip-if-unset /
       # no-AISIX_-prefix rules as CACHE_TEST_REDIS_URL above.
       RATELIMIT_TEST_REDIS_URL: redis://127.0.0.1:6379
-      # Redis Cluster + Sentinel topologies started by the "Start Redis
-      # Cluster + Sentinel" step below — exercise the `mode: cluster` /
+      # Redis Cluster + Sentinel topologies started by
+      # scripts/rust-unit-services.sh — exercise the `mode: cluster` /
       # `mode: sentinel` connection paths in both cache + ratelimit
       # integration tests. Same skip-if-unset / no-AISIX_-prefix rules.
       RATELIMIT_TEST_REDIS_CLUSTER_NODES: redis://127.0.0.1:7000,redis://127.0.0.1:7001,redis://127.0.0.1:7002
@@ -217,131 +247,49 @@ jobs:
       # store, which stales every token the cluster has handed out. The
       # container and this short-lifetime approach come from community PR
       # api7/aisix#763 (okaybase). `ETCD_AUTH_TTL_TEST_SECS` must match
-      # the `ttl=` below — the tests sleep past it.
+      # the `ttl=` in scripts/rust-unit-services.sh — the tests sleep past
+      # it.
       ETCD_AUTH_TTL_TEST_URL: http://127.0.0.1:2579
       ETCD_AUTH_TTL_TEST_USER: root
       ETCD_AUTH_TTL_TEST_PASSWORD: aisix-ci-etcd
       ETCD_AUTH_TTL_TEST_SECS: 5
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
+      # The servers beyond the service containers above come up while the
+      # toolchain and cache are set up; "Wait for the test servers" joins
+      # them before the tests.
+      - name: Start the test servers
+        run: |
+          nohup bash -c 'scripts/rust-unit-services.sh > /tmp/rust-unit-services.log 2>&1; echo $? > /tmp/rust-unit-services.rc' \
+            > /dev/null 2>&1 &
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Start the authenticated etcds
-        # Not service containers: a user has to be created and
-        # `auth enable` called after the server is up, which service
-        # containers cannot do.
-        #
-        # Two of them, on 2479 and 2579. The second issues JWT tokens
-        # with a lifetime short enough for a test to sit out a real
-        # expiry. It is a cluster of its own so that neither that
-        # lifetime, nor the auth-store changes those tests make, can
-        # reach the first.
+        uses: taiki-e/install-action@v2.90.19
+        with:
+          tool: cargo-llvm-cov
+      - name: Wait for the test servers
         run: |
-          # Signing key for the JWT cluster below. Generated per run and
-          # thrown away with the runner: it authenticates nothing outside
-          # this job.
-          mkdir -p /tmp/etcd-jwt
-          openssl genpkey -algorithm RSA -out /tmp/etcd-jwt/jwt.key -pkeyopt rsa_keygen_bits:2048
-          openssl rsa -in /tmp/etcd-jwt/jwt.key -pubout -out /tmp/etcd-jwt/jwt.pub
-          start_auth_etcd() {
-            name=$1
-            client=$2
-            peer=$3
-            shift 3
-            docker run -d --name "$name" -p "$client:$client" -v /tmp/etcd-jwt:/keys \
-              ghcr.io/api7/etcd:v3.5.18 \
-              /usr/local/bin/etcd --name "$name" "$@" \
-              --listen-client-urls "http://0.0.0.0:$client" \
-              --advertise-client-urls "http://127.0.0.1:$client" \
-              --listen-peer-urls "http://0.0.0.0:$peer" \
-              --initial-advertise-peer-urls "http://127.0.0.1:$peer" \
-              --initial-cluster "$name=http://127.0.0.1:$peer"
-            etcdctl() {
-              docker exec -e ETCDCTL_API=3 -e ETCDCTL_ENDPOINTS="http://127.0.0.1:$client" \
-                "$name" etcdctl "$@"
-            }
-            for _ in $(seq 30); do
-              etcdctl endpoint health && break
-              sleep 1
-            done
-            # Fail here rather than let the three `etcdctl` calls below
-            # fail one at a time with a connection error that says
-            # nothing about which cluster never came up.
-            etcdctl endpoint health \
-              || { echo "::error::$name never became ready on $client"; exit 1; }
-            etcdctl user add root:aisix-ci-etcd
-            etcdctl user grant-role root root
-            etcdctl auth enable
-          }
-          start_auth_etcd etcd-auth 2479 2480
-          # Keep `ttl=` in step with ETCD_AUTH_TTL_TEST_SECS above.
-          start_auth_etcd etcd-auth-ttl 2579 2580 \
-            --auth-token 'jwt,pub-key=/keys/jwt.pub,priv-key=/keys/jwt.key,sign-method=RS256,ttl=5s'
-      - name: Start Redis Cluster + Sentinel
-        # The `redis` service above covers single-node. Here we bring up a
-        # 3-node cluster (7000-7002) and a sentinel (26379) monitoring the
-        # 6379 service as `mymaster`, so the cache + ratelimit integration
-        # tests exercise the cluster/sentinel connection modes. Host
-        # networking + announce-ip keep the advertised addresses reachable
-        # from the test process.
-        run: |
-          for p in 7000 7001 7002; do
-            docker run -d --name rediscl-$p --network host redis:7-alpine \
-              redis-server --port $p --cluster-enabled yes --cluster-config-file nodes.conf \
-              --cluster-node-timeout 5000 --cluster-announce-ip 127.0.0.1 --appendonly no
-          done
-          sleep 2
-          docker exec rediscl-7000 redis-cli --cluster create \
-            127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-replicas 0 --cluster-yes
-          for i in $(seq 1 30); do
-            state=$(docker exec rediscl-7000 redis-cli -p 7000 cluster info | tr -d '\r' | grep -oP 'cluster_state:\K\w+')
-            [ "$state" = "ok" ] && break
+          # Longer than registry-retry.sh can take over the Redis image.
+          for _ in $(seq 900); do
+            [ -s /tmp/rust-unit-services.rc ] && break
             sleep 1
           done
-          # Fail fast if the cluster never formed, instead of letting the
-          # integration tests surface it later as confusing connection errors.
-          [ "$state" = "ok" ] || { echo "::error::Redis cluster did not become ready"; exit 1; }
-          printf 'port 26379\nsentinel monitor mymaster 127.0.0.1 6379 1\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 10000\n' > /tmp/sentinel.conf
-          docker run -d --name redis-sentinel --network host -v /tmp/sentinel.conf:/data/sentinel.conf \
-            redis:7-alpine redis-sentinel /data/sentinel.conf
-          sleep 2
-          # get-master-addr-by-name prints host and port on separate lines;
-          # join them so the IP+port match isn't defeated by grep's per-line
-          # matching.
-          docker exec redis-sentinel redis-cli -p 26379 sentinel get-master-addr-by-name mymaster | tr -d '\r' | tr '\n' ' ' | grep -qE '127\.0\.0\.1 +6379' \
-            || { echo "::error::Sentinel 26379 did not resolve mymaster"; exit 1; }
-          # Failover topology: master (6381) + replica (6382) + sentinel
-          # (26380) monitoring `myfo`, so the failover/reconnect test can
-          # force a real promotion. The sentinel conf dir is mounted (not a
-          # single file) so sentinel can rewrite it on failover.
-          docker run -d --name redis-fo-master --network host redis:7-alpine redis-server --port 6381
-          docker run -d --name redis-fo-replica --network host redis:7-alpine \
-            redis-server --port 6382 --replicaof 127.0.0.1 6381 --replica-announce-ip 127.0.0.1
-          sleep 2
-          mkdir -p /tmp/sentinel-fo
-          printf 'port 26380\nsentinel monitor myfo 127.0.0.1 6381 1\nsentinel down-after-milliseconds myfo 5000\nsentinel failover-timeout myfo 10000\nsentinel parallel-syncs myfo 1\n' > /tmp/sentinel-fo/sentinel.conf
-          docker run -d --name redis-fo-sentinel --network host -v /tmp/sentinel-fo:/data \
-            redis:7-alpine redis-sentinel /data/sentinel.conf
-          sleep 2
-          docker exec redis-fo-sentinel redis-cli -p 26380 sentinel get-master-addr-by-name myfo | tr -d '\r' | tr '\n' ' ' | grep -qE '127\.0\.0\.1 +6381' \
-            || { echo "::error::Failover sentinel 26380 did not resolve myfo to the master"; exit 1; }
-          # A password-protected Redis for the credential-refusal tests.
-          # Its own server because `requirepass` is server-wide.
-          docker run -d --name redis-auth --network host redis:7-alpine \
-            redis-server --port 6390 --requirepass aisix-ci-redis
-          for _ in $(seq 30); do
-            docker exec redis-auth redis-cli -p 6390 -a aisix-ci-redis ping 2>/dev/null | grep -q PONG && break
-            sleep 1
-          done
-          docker exec redis-auth redis-cli -p 6390 -a aisix-ci-redis ping | grep -q PONG \
-            || { echo "::error::Authenticated Redis 6390 did not come up"; exit 1; }
+          cat /tmp/rust-unit-services.log
+          if [ "$(cat /tmp/rust-unit-services.rc 2>/dev/null)" != 0 ]; then
+            # Still running, or failed: show how far each topology got.
+            cat /tmp/rust-unit-etcd.log /tmp/rust-unit-redis.log 2>/dev/null || true
+            echo "::error::scripts/rust-unit-services.sh did not finish cleanly"
+            exit 1
+          fi
+      # The default build: every other feature is on by default or through
+      # the workspace's own dependencies. `--all-features` would also turn
+      # on `fips`, a different build with its own job (`fips` below).
       - name: unit tests with coverage
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov-unit.info
+        run: cargo llvm-cov --workspace --lcov --output-path lcov-unit.info
       - uses: actions/upload-artifact@v7
         with:
           name: coverage-unit
@@ -362,13 +310,36 @@ jobs:
       RUSTFLAGS: "-C instrument-coverage"
       LLVM_PROFILE_FILE: "coverage/aisix-%p-%m.profraw"
       AISIX_BUILD_VERSION: 0.0.0-ci
+    outputs:
+      e2e-timings: ${{ steps.e2e-timings.outputs.cache-matched-key }}
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      # The e2e shards split the suite by the durations the latest main run
+      # recorded (e2e-gate saves them). Restored once, here, and handed to
+      # the shards as an artifact: shards planning from different timings
+      # would run some files twice and others never, and the cache entry can
+      # be evicted before the shards start.
+      - name: restore the e2e shard timings
+        id: e2e-timings
+        uses: actions/cache/restore@v6
         with:
-          components: llvm-tools-preview
+          path: tests/e2e/.shard-timings
+          key: e2e-shard-timings-${{ github.run_id }}
+          restore-keys: e2e-shard-timings-
+      - uses: actions/upload-artifact@v7
+        if: steps.e2e-timings.outputs.cache-matched-key != ''
+        with:
+          name: e2e-shard-timings
+          path: tests/e2e/.shard-timings
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: cargo build -p aisix-server --bin aisix
       - uses: actions/upload-artifact@v7
@@ -379,8 +350,62 @@ jobs:
           # keep only as long as the downstream e2e job needs it.
           retention-days: 1
 
+  # The FIPS build (`--features fips`, which the `-fips` images ship): its own
+  # unit tests, and the acceptance spec run against that binary — FIPS mode
+  # on at startup, X25519MLKEM768 negotiated inbound, a TLSv1.3 +
+  # X25519MLKEM768 listener refusing classical-only clients.
+  fips:
+    name: FIPS build (unit + acceptance)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # What scripts/build-image-binary.sh builds the `-fips` images with: the
+      # AWS SDK's own crypto restricted to its AWS-LC FIPS backend.
+      RUSTFLAGS: "--cfg aws_sdk_fips_only"
+    services:
+      etcd:
+        image: ghcr.io/api7/etcd:v3.5.15
+        env:
+          ETCD_LISTEN_CLIENT_URLS: "http://0.0.0.0:2379"
+          ETCD_ADVERTISE_CLIENT_URLS: "http://0.0.0.0:2379"
+        ports: ["2379:2379"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: ./.github/actions/setup-fips-toolchain
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: fips
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build
+        run: cargo build --locked -p aisix-server --bin aisix --features fips
+      # The cases whose behaviour the build changes: sealed values that no
+      # longer open the earlier formats, and the groups the provider offers.
+      - name: unit tests
+        run: >-
+          cargo test --locked --features fips --lib
+          -p aisix-gateway -p aisix-proxy -p aisix-mcp -p aisix-provider-bedrock
+          -- job_ids reasoning_envelope user_oauth::session tls_policy upstream_tls
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11
+      - name: e2e install
+        working-directory: tests/e2e
+        run: pnpm install --frozen-lockfile
+      - name: acceptance
+        working-directory: tests/e2e
+        env:
+          AISIX_BIN: ${{ github.workspace }}/target/debug/aisix
+          AISIX_E2E_FIPS: "1"
+        run: pnpm exec vitest run src/cases/tls-fips-e2e.test.ts
+
   e2e:
-    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}/${{ matrix.shard_total }}) + coverage
+    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
     needs: [build-bin]
     runs-on: ubuntu-latest
     # Explicit, so the job's token stays read-only regardless of the
@@ -399,10 +424,10 @@ jobs:
         serving: [thread-per-core, work-stealing]
         # Each serving mode's suite is split across four jobs with
         # `vitest --shard`; every shard keeps the full per-job setup below
-        # (four etcds, four forks). `shard_total` must equal the length of
-        # `shard`, or part of the suite runs in no job.
+        # (four etcds, four forks). "run e2e" derives the shard count from
+        # the matrix size, and e2e-gate fails the run unless every case
+        # file ran in exactly one shard of each mode.
         shard: [1, 2, 3, 4]
-        shard_total: [4]
         include:
           # The Linux default, and so the one production runs.
           - serving: thread-per-core
@@ -473,7 +498,7 @@ jobs:
           # ERR_UNKNOWN_BUILTIN_MODULE. GitHub is also deprecating Node 20
           # on its runners.
           node-version: 22
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@v6.1.1
         with:
           # CI pins pnpm 11 (lockfile format v9); generate
           # tests/e2e/pnpm-lock.yaml with a pnpm that keeps that format.
@@ -489,12 +514,13 @@ jobs:
       - name: e2e install
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
-      # vitest strips types without checking them, so a type error in a
-      # case (e.g. a `test.each` callback expecting a context vitest never
-      # passes) would otherwise only surface when that branch runs.
-      - name: e2e typecheck
-        working-directory: tests/e2e
-        run: pnpm exec tsc --noEmit
+      # The type check runs once, in the lint job.
+      - name: download the e2e shard timings
+        if: needs.build-bin.outputs.e2e-timings != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: e2e-shard-timings
+          path: tests/e2e/.shard-timings
       - name: run e2e
         working-directory: tests/e2e
         # Read by the harness, which writes it into every spawned
@@ -510,7 +536,20 @@ jobs:
           # from this list (see tests/e2e/vitest.config.ts), and
           # harness/etcd.ts hands each fork its own entry.
           AISIX_E2E_ETCD_ENDPOINTS: http://127.0.0.1:2379,http://127.0.0.1:2380,http://127.0.0.1:2381,http://127.0.0.1:2382
-        run: pnpm test --shard=${{ matrix.shard }}/${{ matrix.shard_total }}
+          # Read by the shard sequencer (src/harness/shard-plan.ts). Without
+          # timings it falls back to vitest's own split.
+          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && format('.shard-timings/{0}.json', matrix.serving) || '' }}
+          E2E_SHARD_REPORT: shard-report/${{ matrix.serving }}/${{ matrix.shard }}.json
+        run: |
+          # The matrix is serving-major, so each mode's shards are a run of
+          # consecutive job indexes; there are two modes.
+          total=$(( ${{ strategy.job-total }} / 2 ))
+          index=$(( ${{ strategy.job-index }} % total + 1 ))
+          if [ "$index" != "${{ matrix.shard }}" ]; then
+            echo "::error::job ${{ strategy.job-index }} of ${{ strategy.job-total }} computed shard $index/$total, but is matrix shard ${{ matrix.shard }}"
+            exit 1
+          fi
+          pnpm test --shard="$index/$total"
       - name: tag coverage by leg
         # The gate downloads every leg with `merge-multiple: true`, which
         # flattens same-named files to one — the legs must upload distinct
@@ -529,6 +568,15 @@ jobs:
           path: tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info
           if-no-files-found: ignore
           retention-days: 7
+      # What this shard was given and ran, for e2e-gate's coverage check. A
+      # shard that wrote none fails here rather than shrink the check.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2e-shard-report-${{ matrix.serving }}-${{ matrix.shard }}
+          path: tests/e2e/shard-report/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   e2e-gate:
     # `main` requires the status check named literally `e2e (vitest) +
@@ -540,7 +588,7 @@ jobs:
     # other open PRs still report the old name and would all break the
     # moment the required contexts were renamed to the two leg names.
     name: e2e (vitest) + coverage
-    needs: [e2e, mcp-conformance]
+    needs: [e2e, mcp-conformance, pii-wasm]
     # A skipped required check counts as satisfied, so this must still run
     # when the matrix fails — otherwise the gate would vanish exactly when
     # it matters.
@@ -561,6 +609,33 @@ jobs:
             echo "::error::mcp conformance result: ${{ needs.mcp-conformance.result }}"
             exit 1
           fi
+      - name: assert the PII WebAssembly module passed
+        # Folded in for the same reason as MCP conformance above.
+        run: |
+          if [ "${{ needs.pii-wasm.result }}" != "success" ]; then
+            echo "::error::pii wasm result: ${{ needs.pii-wasm.result }}"
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/e2e-shard-check.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: e2e-shard-report-*
+          path: shard-report
+          merge-multiple: true
+      # Each shard plans the split on its own, so a green matrix does not by
+      # itself prove the suite ran whole. On main, the durations become the
+      # timings the next runs shard by.
+      - name: assert every e2e file ran in exactly one shard
+        run: node scripts/e2e-shard-check.mjs shard-report ${{ github.event_name == 'push' && 'tests/e2e/.shard-timings' || '' }}
+      - name: save the e2e shard timings
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: tests/e2e/.shard-timings
+          key: e2e-shard-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
   mcp-conformance:
     # The OFFICIAL MCP conformance suite against the shipped /mcp chain
@@ -580,9 +655,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
-      - uses: Swatinem/rust-cache@v2
+      # Restores the cache openapi-generate saves; see there.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: openapi-generate
+          save-if: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -590,6 +669,43 @@ jobs:
         run: cargo build -p aisix-mcp --example conformance_server
       - name: run the applicable server scenarios
         run: bash scripts/mcp-conformance.sh
+
+  pii-wasm:
+    # The kind=pii detection engine built as the WebAssembly module the
+    # console's guardrail test runs (scripts/build-pii-wasm.sh): its gzipped
+    # size against the budget there, and every fixture the native engine
+    # writes answered identically by the module under node. Merge-blocking
+    # through the e2e-gate aggregate.
+    name: pii wasm (size + parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          # Must equal the wasm-bindgen version in Cargo.lock; the build
+          # script installs that version itself when it does not.
+          tool: wasm-bindgen@0.2.118
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: build the module and check its size
+        run: scripts/build-pii-wasm.sh --check-size
+      - name: native answers for the parity fixtures
+        run: |
+          AISIX_PII_PARITY_OUT="$PWD/target/pii-wasm-parity.jsonl" \
+            cargo test --locked -p aisix-guardrails --no-default-features --lib pii::tests::wasm_parity_fixtures
+      - name: the module answers the same
+        run: node crates/aisix-pii-wasm/tests/parity.mjs target/pii-wasm target/pii-wasm-parity.jsonl --bench
 
   coverage-gate:
     name: coverage >= 90%
@@ -628,3 +744,48 @@ jobs:
           name: coverage-combined
           path: cov/combined.info
           retention-days: 7
+
+  rust-cache-prune:
+    # A commit that changes a Cargo.toml or the lockfile saves a full new set
+    # of rust caches. Two sets do not fit in the repository's 10 GB, and
+    # GitHub then evicts by last use, whatever is still needed. The set this
+    # run restored or saved is the live one; older ones have no reader left.
+    name: prune superseded rust caches
+    needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: delete the caches this run did not use
+        shell: bash # with pipefail, so a failed listing fails the step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # An older commit's run, or a re-run of one, does not know the live set.
+          tip="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; its own run prunes"
+            exit 0
+          fi
+          export SINCE
+          SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # Keys end in -<environment hash>-<lockfile hash>. A job that saved a
+          # new cache may have started from the old one, so there only the new
+          # one counts as used. The newest of each job always stays: the image
+          # workflow may not have restored it yet.
+          gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
+              .actions_caches
+              | group_by(.key | split("-")[:-2])[]
+              | sort_by(.created_at)
+              | any(.[]; .created_at >= env.SINCE) as $saved
+              | .[:-1][]
+              | select((if $saved then .created_at else .last_accessed_at end) < env.SINCE)
+              | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "deleting $key"
+              # GitHub may have evicted it meanwhile.
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" || echo "::warning::could not delete $key"
+            done

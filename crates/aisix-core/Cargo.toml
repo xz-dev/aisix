@@ -9,6 +9,8 @@ authors.workspace = true
 description = "aisix: core types (Config, ResourceEntry, Snapshot, errors)"
 
 [dependencies]
+# The PII detector ids the resource schema enumerates.
+aisix-pii-core = { path = "../aisix-pii-core", features = ["schema"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 arc-swap.workspace = true
@@ -32,6 +34,7 @@ rustix.workspace = true
 # against the snapshot's `key_hash` column.
 sha2.workspace = true
 ring.workspace = true
+aws-lc-rs.workspace = true
 hex.workspace = true
 # Trusted-proxy CIDR parsing/validation for proxy.real_ip (#492)
 ipnet.workspace = true
